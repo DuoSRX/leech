@@ -1,0 +1,371 @@
+namespace leech.engine
+
+// The wire state is independent of the carrier. TCP and uTP both feed
+// incremental bytes and drain the same bounded output queue.
+pub struct TcpPeerConn {
+    priv id: u32
+    priv endpoint: leech.core.PeerEndpoint
+    priv target: Option<[u8; 20]>
+    priv handshake: Vec<u8> = []
+    priv remote: Option<leech.proto.Handshake> = .None
+    priv generation: u64 = 0
+    priv frames: leech.proto.FrameDecoder
+    priv tx: std.bytes.Bytes
+    priv last_rx: u64
+    priv last_tx: u64
+    priv started: u64
+    priv rtt: u32 = 0
+    priv have: leech.proto.Bitfield
+    priv sent: leech.proto.Bitfield
+    priv waiting_bits: Vec<u8> = []
+    priv choking: bool = true
+    priv interested: bool = false
+    priv unchoked: bool = false
+    priv wants: bool = false
+    priv uploads: Vec<leech.core.BlockSpec> = []
+    priv pex_id: u8 = 0
+    priv metadata_id: u8 = 0
+    priv meta_size: u64 = 0
+    priv meta: Vec<u8> = []
+    priv pex: PexWindow = PexWindow {}
+    priv pex_due: u64 = 0
+    priv up: u64 = 0
+    priv down: u64 = 0
+    priv up_bps: u64 = 0
+    priv down_bps: u64 = 0
+    priv sampled: u64
+    priv pending_since: u64 = 0
+}
+
+priv fn new_peer(id: u32, endpoint: leech.core.PeerEndpoint, target: Option<[u8; 20]>,
+    me: leech.core.PeerId, now: u64) -> TcpPeerConn {
+    let p = TcpPeerConn { id: id, endpoint: endpoint, target: target,
+        frames: leech.proto.FrameDecoder.new(), tx: std.bytes.Bytes.new(), last_rx: now, last_tx: now,
+        started: now, sampled: now, have: leech.proto.Bitfield.new(0), sent: leech.proto.Bitfield.new(0) }
+    if target is .Some(hash) { p.greet(hash, me) }
+    p
+}
+
+priv fn TcpPeerConn.greet(mut p: TcpPeerConn, hash: [u8; 20], me: leech.core.PeerId) {
+    let h = leech.proto.Handshake.new(hash, me, leech.proto.Extensions { extended: true, dht: true })
+    p.tx.push_bytes(leech.proto.encode_handshake(h))
+}
+
+priv fn TcpPeerConn.queue(mut p: TcpPeerConn, msg: leech.proto.WireMessage) fails { EngineError } {
+    if p.tx.len() > 2621440 { fail .RingFull }
+    p.tx.push_bytes(leech.proto.encode_message(msg) ?? fail EngineError.Protocol)
+}
+
+priv fn TcpPeerConn.extension(mut p: TcpPeerConn, id: u8, move payload: Vec<u8>) fails { EngineError } {
+    p.queue(.Extended { ext_id: id, payload: move payload })?
+}
+
+priv fn TcpPeerConn.welcome(mut p: TcpPeerConn, mut t: Torrent, h: leech.proto.Handshake,
+    port: u16, cap: u32) fails { EngineError }
+{
+    if t.paused || t.joined.len() >= cap.to_u64() { fail .Closed }
+    p.generation = t.generation
+    p.remote = .Some(h)
+    p.target = .Some(h.info_hash)
+    t.joined.push(p.endpoint)
+    p.have = leech.proto.Bitfield.new(t.disk.have.piece_count())
+    p.sent = t.disk.have.clone()
+    if !t.info.is_empty() { p.queue(.Bitfield(p.sent.to_wire()))? }
+    if h.extended() {
+        let ids: Vec<(Vec<u8>, leech.proto.BVal)> = [(bytes(b"ut_metadata"), .Int(1))]
+        if !t.private_swarm { ids.push((bytes(b"ut_pex"), .Int(2))) }
+        let data: Vec<(Vec<u8>, leech.proto.BVal)> = [(bytes(b"m"), .Dict(move ids)),
+            (bytes(b"p"), .Int(port.to_i64())), (bytes(b"v"), blob(b"Leech/0.1.0"))]
+        if !t.info.is_empty() { data.push((bytes(b"metadata_size"), .Int(t.info.len().to_i64()))) }
+        p.extension(0, encode(.Dict(move data))?)?
+    }
+    if h.dht() && !t.private_swarm { p.queue(.Port(port))? }
+}
+
+priv fn TcpPeerConn.ask_metadata(mut p: TcpPeerConn) fails { EngineError } {
+    let part = p.meta.len() / 16384
+    p.extension(p.metadata_id, encode(.Dict([(bytes(b"msg_type"), .Int(0)),
+        (bytes(b"piece"), .Int(part.to_i64()))]))?)?
+}
+
+priv fn TcpPeerConn.negotiate(mut p: TcpPeerConn, t: Torrent, raw: [u8])
+    needs { std.sys.Random } fails { EngineError }
+{
+    if raw.len() > 65536 { fail .Protocol }
+    let d = decode(raw)?
+    let .Dict(pairs) = field(d, b"m")? else { fail .Protocol }
+    let ids = std.SecureMap.new<str, u8>() ?? fail EngineError.Io
+    for entry in pairs {
+        let .Int(id) = entry.1 else { continue }
+        if id < 0 || id > 255 { continue }
+        let name = std.text.from_utf8_slice(entry.0) ?? continue
+        ids.insert(move name, id.to_u8())
+    }
+    p.pex_id = ids.get("ut_pex") ?? p.pex_id
+    p.metadata_id = ids.get("ut_metadata") ?? p.metadata_id
+    if t.info.is_empty() && p.metadata_id > 0 {
+        let n = number(d, b"metadata_size") ?? 0
+        if n == 0 || n > 4194304 { fail .Protocol }
+        p.meta_size = n.to_u64()
+        p.meta.clear()
+        p.ask_metadata()?
+    }
+}
+
+priv fn TcpPeerConn.metadata(mut p: TcpPeerConn, mut t: Torrent, raw: [u8]) fails { EngineError } {
+    if p.metadata_id == 0 || raw.len() > 17408 { fail .Protocol }
+    if raw.len() < 1024 {
+        let request = decode(raw) ?? leech.proto.BVal.Dict([])
+        let kind = number(request, b"msg_type") ?? 3
+        if kind == 2 { fail .Closed }
+        if kind == 0 {
+            let piece = number(request, b"piece")?
+            let start = piece.to_u64() * 16384
+            let ok = start < t.info.len()
+            let reply = encode(.Dict([(bytes(b"msg_type"), .Int(if ok { 1i64 } else { 2i64 })),
+                (bytes(b"piece"), .Int(piece.to_i64())), (bytes(b"total_size"), .Int(t.info.len().to_i64()))]))?
+            if ok { reply.push_bytes(t.info.view_of()[start..smaller(start + 16384, t.info.len())]) }
+            p.extension(p.metadata_id, move reply)?
+            return
+        }
+    }
+    if !t.info.is_empty() { return }
+    let n = smaller(16384, p.meta_size - p.meta.len())
+    if n == 0 || raw.len() <= n { fail .Protocol }
+    let header = decode(raw[0..raw.len() - n])?
+    if number(header, b"msg_type")? != 1 || number(header, b"piece")?.to_u64() != p.meta.len() / 16384 ||
+        number(header, b"total_size")?.to_u64() != p.meta_size { fail .Protocol }
+    p.meta.push_bytes(raw[raw.len() - n..raw.len()])
+    if p.meta.len() < p.meta_size {
+        p.ask_metadata()?
+        return
+    }
+    // Authenticate the entire raw info dictionary before parsing file names.
+    if t.hash.v1_bytes() is .Some(v1) && std.crypto.sha1(p.meta) != v1 { fail .Corrupt }
+    if t.hash.v2_bytes() is .Some(v2) && std.crypto.sha256(p.meta) != v2 { fail .Corrupt }
+    let doc = bytes(b"d4:info")
+    doc.push_bytes(p.meta)
+    doc.push_bytes(b"12:piece layersdee")
+    let meta = leech.proto.parse_torrent(doc) ?? fail EngineError.Protocol
+    t.install(move meta, p.meta)?
+    p.meta = []
+}
+
+priv fn TcpPeerConn.set_bits(mut p: TcpPeerConn, mut t: Torrent, raw: [u8]) fails { EngineError } {
+    if t.info.is_empty() {
+        p.waiting_bits = bytes(raw)
+        return
+    }
+    let have = leech.proto.Bitfield.from_wire(raw, t.disk.have.piece_count()) ?? fail EngineError.Protocol
+    t.availability.remove_bitfield(p.have)
+    p.have = move have
+    t.availability.add_bitfield(p.have)
+}
+
+priv fn TcpPeerConn.receive_block(mut p: TcpPeerConn, mut t: Torrent, piece: u32, offset: u32, data: [u8], now: u64)
+    needs { std.sys.Fs } fails { EngineError }
+{
+    let b = leech.core.BlockSpec { piece: piece, offset: offset, length: data.len().to_u32() }
+    if t.picker.receive(p.id, b).is_none() { return }
+    p.down += data.len()
+    p.pending_since = now
+    t.downloaded += data.len()
+    let complete = try {
+        t.disk.write_block(b, data)?
+    } catch {
+        err => {
+            t.picker.reset_piece(piece)
+            t.states[piece.to_u64()] = 5
+            if err is .Io | .BadPath {
+                t.error = .Some("Cannot write verified piece")
+                t.paused = true
+            }
+            fail err
+        },
+    }
+    if complete {
+        t.picker.reset_piece(piece)
+        t.verified(piece)
+    }
+}
+
+priv fn TcpPeerConn.message(mut p: TcpPeerConn, mut t: Torrent, msg: leech.proto.WireMessage, now: u64)
+    needs { std.sys.Fs, std.sys.Random } fails { EngineError }
+{
+    match msg {
+        .Bitfield(bits) => p.set_bits(mut t, bits)?,
+        .Have(i) => {
+            if i < p.have.piece_count() && !p.have.has(i) {
+                p.have.set(i)
+                t.availability.on_have(i)
+            }
+        },
+        .Choke => {
+            p.choking = true
+            t.picker.release_peer(p.id)
+        },
+        .Unchoke => p.choking = false,
+        .Interested => p.wants = true,
+        .NotInterested => p.wants = false,
+        .Request(b) => {
+            if p.unchoked && t.disk.have.has(b.piece) && p.uploads.len() < 128 { p.uploads.push(b) }
+        },
+        .Cancel(b) => p.uploads.retain { req => req != b },
+        .Piece { piece, offset, data } => p.receive_block(mut t, piece, offset, data, now)?,
+        .Extended { ext_id, payload } => {
+            if ext_id == 0 { p.negotiate(t, payload)? }
+            else if ext_id == 1 { p.metadata(mut t, payload)? }
+            else if ext_id == 2 && !t.private_swarm && now >= p.pex_due {
+                let delta = Pex.unpack(payload)?
+                p.pex_due = now + 60000
+                for peer in delta.added { t.enqueue(peer) }
+                t.candidates.retain { peer => !delta.dropped.contains(peer) }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn in_flight(t: Torrent, id: u32) -> u16 {
+    let count = 0u16
+    for r in t.picker.in_flight() { if r.peer == id { count += 1 } }
+    count
+}
+
+priv fn TcpPeerConn.requests(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traffic, now: u64,
+    mut budget: u64) fails { EngineError }
+{
+    if t.checking > 0 || t.info.is_empty() { return }
+    let want = !t.disk.have.is_complete() && p.have.count_have() > 0
+    if want != p.interested {
+        p.queue(if want { .Interested } else { .NotInterested })?
+        p.interested = want
+    }
+    if !want || p.choking { return }
+    let mode = if t.sequential { leech.proto.PickMode.Sequential { playhead_piece: t.playhead, lookahead: 32 } }
+        else { leech.proto.PickMode.RarestFirst }
+    let active = in_flight(t, p.id)
+    if active > 0 && now - p.pending_since > 30000 { fail .Timeout }
+    for _ in active..8u16 {
+        if rates.limits.down_limit_bps != 0 && rates.download.available_tokens(now * 1000000) < 16384 { break }
+        // Restrict the picker before it takes a reservation. When the
+        // ring fills, finish already staged pieces without losing requests.
+        let chosen = if budget >= t.disk.meta.piece_length.to_u64() {
+            t.picker.pick(p.id, t.disk.have, p.have, t.availability, mode)
+        } else {
+            let eligible = leech.proto.Bitfield.new(p.have.piece_count())
+            for slot in t.disk.slots {
+                if !slot.data.is_empty() && p.have.has(slot.piece) { eligible.set(slot.piece) }
+            }
+            if eligible.count_have() == 0 { break }
+            t.picker.pick(p.id, t.disk.have, eligible, t.availability, mode)
+        }
+        let .Some(b) = chosen else { break }
+        let n = t.disk.length(b.piece).to_u64()
+        if !has_slot(t.disk, b.piece) {
+            let _ = t.disk.reserve(b.piece)?
+            budget -= n
+        }
+        let _ = rates.download.allow_n(now * 1000000, b.length.to_u64())
+        if active == 0 { p.pending_since = now }
+        p.queue(.Request(b))?
+    }
+}
+
+priv fn TcpPeerConn.drive(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traffic, now: u64,
+    mut budget: u64) needs { std.sys.Fs } fails { EngineError }
+{
+    if p.generation != t.generation || t.paused { fail .Closed }
+    if p.sent.piece_count() != t.disk.have.piece_count() {
+        p.sent = leech.proto.Bitfield.new(t.disk.have.piece_count())
+        p.have = leech.proto.Bitfield.new(t.disk.have.piece_count())
+        if !p.waiting_bits.is_empty() {
+            let bits = move p.waiting_bits
+            p.waiting_bits = []
+            p.set_bits(mut t, bits)?
+        }
+    }
+    if p.sent.count_have() != t.disk.have.count_have() {
+        for i in 0u32..t.disk.have.piece_count() {
+            if t.disk.have.has(i) && !p.sent.has(i) {
+                p.queue(.Have(i))?
+                p.sent.set(i)
+            }
+        }
+    }
+    if p.pex_id != 0 && !t.private_swarm && now >= p.pex.next_ms {
+        let list = Vec.new<leech.core.PeerEndpoint>()
+        for endpoint in t.joined {
+            if endpoint != p.endpoint && endpoint.addr.port() != 0 { list.push(endpoint) }
+        }
+        if p.pex.update(now, list) is .Some(delta) { p.extension(p.pex_id, delta.pack()?)? }
+    }
+    if p.wants && !p.unchoked && t.slots < rates.limits.upload_slots {
+        p.queue(.Unchoke)?
+        t.slots += 1
+        p.unchoked = true
+    } else if !p.wants && p.unchoked {
+        t.slots -= 1
+        p.unchoked = false
+        p.uploads.clear()
+        p.queue(.Choke)?
+    }
+    while !p.uploads.is_empty() && p.tx.len() < 131072 {
+        let b = p.uploads[0]
+        if !rates.upload.allow_n(now * 1000000, b.length.to_u64()) { break }
+        let data = t.disk.read_block(b)?
+        p.queue(.Piece { piece: b.piece, offset: b.offset, data: move data })?
+        t.uploaded += b.length.to_u64()
+        p.up += b.length.to_u64()
+        p.uploads.drop_front(1)
+    }
+    p.requests(mut t, mut rates, now, mut budget)?
+    if p.tx.len() == 0 && now - p.last_tx >= 90000 { p.queue(.KeepAlive)? }
+}
+
+priv fn peer_view(mut p: TcpPeerConn, t: Torrent, now: u64) -> leech.core.PeerView {
+    let dt = now - p.sampled
+    if dt >= 500 {
+        p.up_bps = p.up * 1000 / dt
+        p.down_bps = p.down * 1000 / dt
+        p.sampled = now
+        p.up = 0
+        p.down = 0
+    }
+    let a = p.endpoint.addr
+    let id = if p.remote is .Some(h) { h.peer_id.to_hex() } else { "" }
+    leech.core.PeerView { id: move id, addr: if a.port() == 0 { "incoming" } else { "${a.ip().text()}:${a.port()}" },
+        client: if p.metadata_id > 0 { "BEP 10" } else { "BitTorrent" }, country: "", transport: p.endpoint.transport,
+        down_bps: p.down_bps, up_bps: p.up_bps, progress_milli: (p.have.count_have().to_u64() * 1000 /
+            larger(1, p.have.piece_count().to_u64())).to_u16(), am_choking: !p.unchoked, peer_choking: p.choking,
+        am_interested: p.interested, peer_interested: p.wants, is_seed: p.have.piece_count() > 0 && p.have.is_complete(),
+        rtt_ms: p.rtt, in_flight_blocks: in_flight(t, p.id) }
+}
+
+priv fn process_peer(mut p: TcpPeerConn, mut e: SwarmEngine, data: [u8], port: u16, now: u64,
+    mut budget: u64) needs { std.sys.Fs, std.sys.Random } fails { EngineError }
+{
+    if data.len() > 0 { p.last_rx = now }
+    if now - p.last_rx > 180000 { fail .Timeout }
+    let pos = 0u64
+    if p.remote.is_none() {
+        if now - p.started > 15000 { fail .Timeout }
+        pos = smaller(68 - p.handshake.len(), data.len())
+        p.handshake.push_bytes(data[0..pos])
+        if p.handshake.len() < 68 { return }
+        let h = leech.proto.decode_handshake(p.handshake) ?? fail EngineError.Protocol
+        if h.peer_id == e.peer_id || (p.target.is_some() && p.target != .Some(h.info_hash)) { fail .Protocol }
+        let .Some(i) = e.find(h.info_hash) else { fail .Protocol }
+        if p.target.is_none() { p.greet(h.info_hash, e.peer_id) }
+        p.rtt = (now - p.started).to_u32()
+        p.welcome(mut e.torrents[i], h, port, e.rates.limits.max_peers_per_torrent)?
+    }
+    let .Some(h) = p.remote else { fail .Closed }
+    let .Some(i) = e.find(h.info_hash) else { fail .Closed }
+    if e.torrents[i].generation != p.generation || e.torrents[i].paused { fail .Closed }
+    let msgs = p.frames.feed(data[pos..data.len()]) ?? fail EngineError.Protocol
+    for msg in msgs { p.message(mut e.torrents[i], msg, now)? }
+    p.drive(mut e.torrents[i], mut e.rates, now, mut budget)?
+    let row = peer_view(mut p, e.torrents[i], now)
+    e.torrents[i].peers.push(move row)
+}

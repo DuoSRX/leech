@@ -1,0 +1,421 @@
+namespace leech.engine
+
+priv struct TrackerState {
+    view_data: leech.core.TrackerView
+    due: u64 = 0
+    event: AnnounceEvent = .Started
+    busy: bool = false
+}
+
+pub struct Torrent {
+    hash: leech.core.InfoHash
+    key: str
+    info: Vec<u8> = []
+    disk: DiskRing
+    picker: leech.proto.Picker
+    priorities: Vec<leech.core.FilePriority> = []
+    selection: Vec<u32> = []
+    availability: leech.proto.Availability
+    states: Vec<u8> = []
+    sequential: bool
+    playhead: u32 = 0
+    paused: bool = false
+    checking: u32 = 0
+    generation: u64 = 0
+    trackers: Vec<TrackerState> = []
+    candidates: Vec<leech.core.PeerEndpoint> = []
+    peers: Vec<leech.core.PeerView> = []
+    joined: Vec<leech.core.PeerEndpoint> = []
+    slots: u32 = 0
+    uploaded: u64 = 0
+    downloaded: u64 = 0
+    done: u64 = 0
+    total: u64 = 0
+    down: u64 = 0
+    up: u64 = 0
+    prev_down: u64 = 0
+    prev_up: u64 = 0
+    error: Option<str> = .None
+    private_swarm: bool = false
+    dht_due: u64 = 0
+}
+
+priv fn Torrent.add_tracker(mut t: Torrent, url: str) {
+    if t.trackers.len() >= 32 { return }
+    for entry in t.trackers { if entry.view_data.url == url { return } }
+    t.trackers.push(TrackerState { view_data: leech.core.TrackerView { url: url.clone(),
+        status: "Waiting", seeders: 0, leechers: 0, next_announce_secs: 0, last_error: .None } })
+}
+
+priv fn Torrent.empty(hash: leech.core.InfoHash, name: str, root: str, sequential: bool)
+    -> Torrent fails { EngineError }
+{
+    let meta = leech.proto.Metainfo { info_hash: hash, name: name.clone(), piece_length: 16384,
+        files: [], pieces: [], file_roots: [], piece_layers: [], trackers: [], web_seeds: [],
+        is_private: false }
+    Torrent { hash: hash, key: hash.to_hex(), disk: DiskRing.new(move meta, root)?,
+        picker: leech.proto.Picker.new([], 16384) ?? fail EngineError.Protocol,
+        sequential: sequential, availability: leech.proto.Availability.new(0) }
+}
+
+pub fn Torrent.install(mut t: Torrent, move meta: leech.proto.Metainfo, info: [u8]) fails { EngineError } {
+    if t.hash.v1_bytes() is .Some(h) && meta.info_hash.v1_bytes() != .Some(h) { fail .Corrupt }
+    if t.hash.v2_bytes() is .Some(h) && meta.info_hash.v2_bytes() != .Some(h) { fail .Corrupt }
+    let d = DiskRing.new(move meta, t.disk.root)?
+    if d.meta.piece_length.to_u64() > d.cap_bytes() { fail .RingFull }
+    let picker = leech.proto.Picker.new(d.meta.files, d.meta.piece_length) ?? fail EngineError.Protocol
+    let n = picker.piece_count()
+    t.private_swarm = (number(decode(info)?, b"private") ?? 0) == 1
+    t.info = bytes(info)
+    t.states = Vec.filled(n.to_u64(), 0u8)
+    t.availability = leech.proto.Availability.new(n)
+    t.total = 0
+    for file in d.meta.files {
+        if !file.is_padding { t.total += file.length }
+        let skip = file.is_padding || (!t.selection.is_empty() && !t.selection.contains(file.index))
+        if skip { let _ = picker.set_file_priority(file.index, .Skip) }
+        t.priorities.push(if skip { .Skip } else { .Normal })
+    }
+    for tier in d.meta.trackers { for url in tier.urls { t.add_tracker(url) } }
+    t.disk = move d
+    t.picker = move picker
+    t.checking = n
+}
+
+pub fn Torrent.enqueue(mut t: Torrent, peer: leech.core.PeerEndpoint) {
+    if peer.addr.port() == 0 || t.candidates.len() >= 512 || t.candidates.contains(peer) ||
+        t.joined.contains(peer) { return }
+    t.candidates.push(peer)
+}
+
+pub fn Torrent.verified(mut t: Torrent, piece: u32) {
+    t.states[piece.to_u64()] = 4
+    let start = piece.to_u64() * t.disk.meta.piece_length.to_u64()
+    let end = start + t.disk.length(piece).to_u64()
+    for i in t.disk.first_file(start)..t.disk.meta.files.len() {
+        let file = t.disk.meta.files[i]
+        if file.offset >= end { break }
+        if !file.is_padding { t.done += smaller(file.offset + file.length, end) - larger(file.offset, start) }
+    }
+    if t.disk.have.is_complete() && t.downloaded > 0 {
+        for tracker in mut t.trackers {
+            tracker.event = .Completed
+            tracker.due = 0
+        }
+    }
+}
+
+priv fn limiter(rate: u64) -> ratelimit.Limiter {
+    let r = if rate == 0 { ratelimit.Rate.unlimited() } else { ratelimit.Rate.per_second(rate) }
+    ratelimit.Limiter.new(ratelimit.Config { rate: r, burst: larger(rate, 131072) })
+}
+
+priv struct Traffic {
+    limits: leech.core.FlowLimits
+    download: ratelimit.Limiter
+    upload: ratelimit.Limiter
+}
+
+priv fn traffic(preset: leech.core.FlowPreset) -> Traffic {
+    let limits = preset.limits()
+    Traffic { limits: limits, download: limiter(limits.down_limit_bps), upload: limiter(limits.up_limit_bps) }
+}
+
+pub struct SwarmEngine {
+    pub peer_id: leech.core.PeerId
+    pub dht: Dht
+    priv torrents: Vec<Torrent> = []
+    priv selected: str = ""
+    priv preset: leech.core.FlowPreset = .OpenVein
+    priv rates: Traffic
+    priv root: str
+    priv seq: u64 = 0
+    priv last: u64 = 0
+    priv history: Vec<leech.core.EcgSample> = []
+    priv serial: u32 = 2
+    priv bootstrap_nodes: Vec<std.sys.SocketAddr> = []
+}
+
+pub fn SwarmEngine.new(root: str) -> SwarmEngine needs { std.sys.Random } fails { EngineError } {
+    let data = std.sys.Random.bytes(12) ?? fail EngineError.Io
+    let seed = [0u8; 12]
+    for i in 0u64..12u64 { seed[i] = data[i] }
+    SwarmEngine { peer_id: leech.core.PeerId.generate(seed), root: root.clone(),
+        dht: Dht.new()?, rates: traffic(.OpenVein) }
+}
+
+pub fn SwarmEngine.bootstrap(mut e: SwarmEngine, addr: std.sys.SocketAddr) { e.bootstrap_nodes.push(addr) }
+
+pub fn SwarmEngine.find(e: SwarmEngine, hash: [u8; 20]) -> Option<u64> {
+    for i in 0u64..e.torrents.len() {
+        if e.torrents[i].hash.announce_hash() == hash { return .Some(i) }
+    }
+    .None
+}
+
+pub fn SwarmEngine.add_peer(mut e: SwarmEngine, hash: leech.core.InfoHash, peer: leech.core.PeerEndpoint) {
+    if e.find(hash.announce_hash()) is .Some(i) { e.torrents[i].enqueue(peer) }
+}
+
+priv fn SwarmEngine.insert(mut e: SwarmEngine, move t: Torrent) fails { EngineError } {
+    if e.find(t.hash.announce_hash()).is_some() { fail .Protocol }
+    e.selected = t.key.clone()
+    e.torrents.push(move t)
+}
+
+pub fn SwarmEngine.add_torrent(mut e: SwarmEngine, raw: [u8], root: str, sequential: bool)
+    -> leech.core.InfoHash fails { EngineError }
+{
+    let meta = leech.proto.parse_torrent(raw) ?? fail EngineError.Protocol
+    let (start, end) = leech.proto.extract_info_span(raw) ?? fail EngineError.Protocol
+    let hash = meta.info_hash
+    let t = Torrent.empty(hash, meta.name, root, sequential)?
+    t.install(move meta, raw[start..end])?
+    e.insert(move t)?
+    hash
+}
+
+pub fn SwarmEngine.add_magnet(mut e: SwarmEngine, uri: str, root: str, sequential: bool)
+    -> leech.core.InfoHash fails { EngineError }
+{
+    let m = leech.proto.parse_magnet(uri) ?? fail EngineError.Protocol
+    let hash = m.info_hash
+    let t = Torrent.empty(hash, m.display_name.unwrap_or(hash.to_hex()), root, sequential)?
+    t.selection = move m.selected_files
+    for url in m.trackers { t.add_tracker(url) }
+    // Explicit numeric peer hints allow private or trackerless magnets.
+    for part in std.text.split(uri, "&") {
+        let raw = std.text.strip_prefix(part, "x.pe=") ?? continue
+        let text = ""
+        std.enc.push_percent_decode_form(mut text, raw) ?? continue
+        let host = http.parse_url("http://${text}") ?? continue
+        let ip = std.sys.IpAddr.parse(host.host) ?? continue
+        t.enqueue(leech.core.PeerEndpoint { addr: std.sys.SocketAddr.from_ip(ip, host.port) })
+    }
+    e.insert(move t)?
+    hash
+}
+
+priv fn Torrent.reset_connections(mut t: Torrent) {
+    t.generation += 1
+    t.picker.release_all()
+    t.availability = leech.proto.Availability.new(t.disk.have.piece_count())
+    t.slots = 0
+    for endpoint in t.joined {
+        if endpoint.addr.port() != 0 && !t.candidates.contains(endpoint) { t.candidates.push(endpoint) }
+    }
+    t.joined.clear()
+    t.peers.clear()
+}
+
+priv fn Torrent.remove_files(t: Torrent) needs { std.sys.Fs } fails { EngineError } {
+    for f in t.disk.meta.files {
+        if f.is_padding { continue }
+        let name = checked_path(t.disk.root, f.path)?
+        if std.sys.Fs.exists(name) ?? false { std.sys.Fs.remove(name) ?? fail EngineError.Io }
+    }
+}
+
+priv fn directory(root: str, save: Option<str>) -> str {
+    if save is .Some(path) { path.clone() } else { root.clone() }
+}
+
+pub fn SwarmEngine.apply(mut e: SwarmEngine, cmd: leech.core.UiCommand)
+    needs { std.sys.Fs } fails { EngineError }
+{
+    let key = match cmd {
+        .AddTorrentBytes { bencode_base64, save_dir, sequential } => {
+            let raw = std.enc.base64_decode_vec(bencode_base64, .Standard) ?? fail EngineError.Protocol
+            let _ = e.add_torrent(raw, directory(e.root, save_dir), sequential)?
+            return
+        },
+        .AddMagnet { uri, save_dir, sequential } => {
+            let _ = e.add_magnet(uri, directory(e.root, save_dir), sequential)?
+            return
+        },
+        .SetFlowPreset { preset } => {
+            e.preset = preset
+            e.rates = traffic(preset)
+            for t in mut e.torrents { t.reset_connections() }
+            return
+        },
+        .Tick { .. } => return,
+        .SwitchHost { host_id } => {
+            if host_id != "local" { fail .Protocol }
+            return
+        },
+        .Pause { info_hash } | .Resume { info_hash } | .Recheck { info_hash } |
+        .Reannounce { info_hash } | .SelectTorrent { info_hash } | .Remove { info_hash, .. } |
+        .SetSequential { info_hash, .. } | .SetFilePriority { info_hash, .. } => info_hash.clone(),
+    }
+    for i in 0u64..e.torrents.len() {
+        if e.torrents[i].key != key { continue }
+        if cmd is .Remove { delete_files, .. } {
+            if delete_files { e.torrents[i].remove_files()? }
+            let _ = e.torrents.remove(i) ?? fail EngineError.Range
+            if e.selected == key {
+                e.selected = if e.torrents.is_empty() { "" } else { e.torrents[0].key.clone() }
+            }
+        } else if cmd is .SelectTorrent { .. } { e.selected = move key }
+        else { e.torrents[i].command(cmd)? }
+        return
+    }
+    fail .Range
+}
+
+priv fn Torrent.command(mut t: Torrent, cmd: leech.core.UiCommand) fails { EngineError } {
+    match cmd {
+        .Pause { .. } => {
+            t.paused = true
+            t.reset_connections()
+            // Paused transfers cannot retain the shared ring indefinitely.
+            for slot in t.disk.slots {
+                if !slot.data.is_empty() { t.picker.reset_piece(slot.piece) }
+            }
+            t.disk.clear_pending()
+        },
+        .Resume { .. } => {
+            t.paused = false
+            t.error = .None
+        },
+        .Recheck { .. } => {
+            t.reset_connections()
+            t.done = 0
+            t.checking = t.disk.have.piece_count()
+            t.disk.have = leech.proto.Bitfield.new(t.checking)
+            t.disk.clear_pending()
+            for i in 0u32..t.checking {
+                t.picker.reset_piece(i)
+                t.states[i.to_u64()] = 0
+            }
+        },
+        .Reannounce { .. } => {
+            for tracker in mut t.trackers { tracker.due = 0 }
+            t.dht_due = 0
+        },
+        .SetSequential { enabled, playhead_piece, .. } => {
+            t.sequential = enabled
+            if playhead_piece is .Some(piece) { t.playhead = piece }
+        },
+        .SetFilePriority { file_index, priority, .. } => {
+            let idx = file_index.to_u64()
+            if idx >= t.priorities.len() || t.disk.meta.files[idx].is_padding { fail .Range }
+            t.priorities[idx] = priority
+            let _ = t.picker.set_file_priority(file_index, priority)
+            for i in 0u32..t.disk.have.piece_count() {
+                if t.picker.priority(i) is .Skip {
+                    t.disk.discard(i)
+                    t.picker.reset_piece(i)
+                }
+            }
+        },
+        _ => fail EngineError.Protocol,
+    }
+}
+
+priv struct TrackerJob {
+    url: str
+    request: Announce
+}
+
+priv struct TrackerResult {
+    url: str
+    hash: [u8; 20]
+    reply: TrackerReply
+}
+
+// DNS, TLS and tracker retries run outside the peer reactor. Both queues
+// are bounded. A closed receiver or cancelled scope terminates the worker.
+priv fn tracker_worker(jobs: std.sync.Channel<TrackerJob>, results: std.sync.Channel<TrackerResult>,
+    stop: std.tasks.CancelSource)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots }
+{
+    while !stop.is_cancelled() {
+        let job = jobs.recv() ?? break
+        let reply = announce(job.url, job.request, stop) ?? TrackerReply { failure: .Some("Tracker request failed"), interval: 60 }
+        if results.send(TrackerResult { url: move job.url, hash: job.request.hash, reply: move reply }) is .Err(_) {
+            break
+        }
+    }
+}
+
+priv fn Torrent.update_tracker(mut t: Torrent, result: TrackerResult, now: u64) {
+    let r = result.reply
+    for tr in mut t.trackers {
+        if tr.view_data.url != result.url { continue }
+        tr.busy = false
+        tr.view_data.status = if r.failure.is_some() { "Error" } else { "Online" }
+        tr.view_data.last_error = r.failure.clone()
+        tr.view_data.seeders = r.complete
+        tr.view_data.leechers = r.incomplete
+        if tr.event is .Regular { tr.due = now + larger(30, r.interval.to_u64()) * 1000 }
+    }
+    if r.failure.is_none() { for peer in r.peers { t.enqueue(peer) } }
+}
+
+priv fn SwarmEngine.schedule(mut e: SwarmEngine, jobs: std.sync.Channel<TrackerJob>,
+    results: std.sync.Channel<TrackerResult>, port: u16, now: u64)
+{
+    while results.try_recv() is .Ok(result) {
+        if e.find(result.hash) is .Some(i) { e.torrents[i].update_tracker(result, now) }
+    }
+    for t in mut e.torrents {
+        if t.paused || t.checking > 0 { continue }
+        for tr in mut t.trackers {
+            if tr.busy || tr.due > now { continue }
+            let a = Announce { hash: t.hash.announce_hash(), peer: e.peer_id, port: port, uploaded: t.uploaded,
+                downloaded: t.downloaded, left: if t.info.is_empty() { 1u64 } else { t.total - t.done }, event: tr.event }
+            if jobs.try_send(TrackerJob { url: tr.view_data.url.clone(), request: move a }) is .Err(_) { return }
+            tr.busy = true
+            tr.event = .Regular
+            tr.view_data.status = "Announcing"
+        }
+    }
+}
+
+priv fn SwarmEngine.reactor(mut e: SwarmEngine, mut net: Network, handle: EngineHandle,
+    jobs: std.sync.Channel<TrackerJob>, results: std.sync.Channel<TrackerResult>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    fails { EngineError }
+{
+    let publish = 0u64
+    while !handle.stop.is_cancelled() {
+        for _ in 0u64..32u64 {
+            let .Ok(cmd) = handle.commands.try_recv() else { break }
+            publish = 0
+            e.apply(cmd) ?? continue
+        }
+        e.step(mut net)?
+        let now = std.sys.Clock.now() / 1000000
+        e.schedule(jobs, results, net.port(), now)
+        if now >= publish {
+            let snapshot = e.snapshot(now)
+            std.sync.Shared.with_mutex(handle.latest) { mut frame => frame = move snapshot }
+            publish = now + 250
+        }
+    }
+}
+
+pub fn SwarmEngine.run(mut e: SwarmEngine, addr: std.sys.SocketAddr, handle: EngineHandle)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Dns,
+        std.sys.TlsRoots, std.tasks.Tasks } fails { EngineError }
+{
+    let net = Network.bind(addr)?
+    defer net.close()
+    let jobs = std.sync.Channel.new<TrackerJob>(32)
+    defer jobs.release()
+    let results = std.sync.Channel.new<TrackerResult>(32)
+    defer results.release()
+    let cancel = handle.stop.share()
+    defer cancel.close()
+    scope {
+        let worker = fork { tracker_worker(jobs, results, cancel) }
+        defer {
+            handle.shutdown()
+            jobs.close()
+            results.close()
+            worker.join_ok()
+        }
+        e.reactor(mut net, handle, jobs, results)?
+    }
+}
