@@ -49,14 +49,19 @@ pub struct Ledbat {
     priv epoch: u64 = 0
     priv srtt: u64 = 0
     priv variance: u64 = 0
+    priv primed: bool = false
 }
 
+// The delay is a difference of two unsynchronised 32-bit clocks. Only its
+// signed distance from the base means anything: drift can carry either one
+// across zero, and a plain comparison would then read an hour of queueing.
 pub fn Ledbat.ack(mut c: Ledbat, now: u64, delay: u32, rtt: u64, n: u64) {
-    if now - c.epoch >= 600000000 || delay < c.base_us {
+    if !c.primed || now - c.epoch >= 600000000 || delay.wrapping_sub(c.base_us) > 2147483647 {
+        c.primed = true
         c.base_us = delay
         c.epoch = now
     }
-    let queue = (delay - c.base_us).to_u64()
+    let queue = delay.wrapping_sub(c.base_us).to_u64()
     let gap = if queue < 100000 { 100000 - queue } else { smaller(queue - 100000, 100000) }
     let step = MSS * smaller(n, c.cwnd) * gap / c.cwnd / 100000
     if queue < 100000 { c.cwnd = smaller(c.cwnd + step, 1048576) }
@@ -97,23 +102,27 @@ pub struct UtpStream {
     priv ready: Vec<u8> = []
     priv finishing: bool = false
     priv window_update: bool = false
+    priv heard: u64 = 0
 }
 
+// A full socket buffer (EAGAIN, or ENOBUFS on Darwin) or an unreachable
+// network loses this datagram and nothing more. `retry` sends it again and
+// gives up on the stream if that never helps.
 priv fn UtpStream.emit(s: UtpStream, fd: std.os.Fd, kind: u8, seq: u16, data: [u8], now: u64)
-    needs { std.sys.Net } fails { EngineError }
+    needs { std.sys.Net }
 {
     let h = UtpHeader { kind: kind, connection_id: if kind == ST_SYN { s.recv_id } else { s.send_id },
         seq_nr: seq, ack_nr: s.ack, timestamp_microseconds: (now & 4294967295).to_u32(),
         timestamp_difference_microseconds: s.delay, wnd_size: (RX_LIMIT - s.buffered).to_u32() }
     let packet = h.pack()
     packet.push_bytes(data)
-    let _ = std.sys.Net.send_to(fd, s.remote, packet) ?? fail EngineError.Io
+    let _ = std.sys.Net.send_to(fd, s.remote, packet) ?? 0
 }
 
 priv fn UtpStream.send_segment(mut s: UtpStream, fd: std.os.Fd, kind: u8, data: [u8], now: u64)
-    needs { std.sys.Net } fails { EngineError }
+    needs { std.sys.Net }
 {
-    s.emit(fd, kind, s.next_seq, data, now)?
+    s.emit(fd, kind, s.next_seq, data, now)
     s.flight.push(Segment { seq: s.next_seq, kind: kind, data: bytes(data), sent_us: now })
     s.outstanding += data.len()
     s.next_seq = s.next_seq.wrapping_add(1)
@@ -124,11 +133,17 @@ pub fn UtpStream.write(mut s: UtpStream, fd: std.os.Fd, data: [u8], now_us: u64)
 {
     if s.closed || s.finishing { fail .Closed }
     if !s.established { return 0 }
-    let limit = smaller(s.window, s.congestion.cwnd)
+    // The update that reopens a closed window is not retransmitted. Probe
+    // after a silence so that losing it cannot wedge the stream.
+    let window = if s.window < MSS && s.flight.is_empty() && now_us - s.heard > 3000000 { MSS } else { s.window }
+    let limit = smaller(window, s.congestion.cwnd)
     let pos = 0u64
     while pos < data.len() && s.outstanding < limit && s.flight.len() < 256 {
         let n = smaller(smaller(MSS, limit - s.outstanding), data.len() - pos)
-        s.send_segment(fd, ST_DATA, data[pos..pos + n], now_us)?
+        // Never dribble tiny segments into a sliver of window: a peer could
+        // otherwise have us send a 48 byte header for each byte of payload.
+        if n < MSS && n < data.len() - pos && s.outstanding > 0 { break }
+        s.send_segment(fd, ST_DATA, data[pos..pos + n], now_us)
         pos += n
     }
     pos
@@ -137,8 +152,9 @@ pub fn UtpStream.write(mut s: UtpStream, fd: std.os.Fd, data: [u8], now_us: u64)
 pub fn UtpStream.finish(mut s: UtpStream, fd: std.os.Fd, now_us: u64)
     needs { std.sys.Net } fails { EngineError }
 {
-    if s.finishing || s.closed { return }
-    s.send_segment(fd, ST_FIN, b"", now_us)?
+    if s.closed { fail .Closed }
+    if s.finishing { return }
+    s.send_segment(fd, ST_FIN, b"", now_us)
     s.finishing = true
 }
 
@@ -156,7 +172,7 @@ pub fn UtpStream.retry(mut s: UtpStream, fd: std.os.Fd, now_us: u64)
 {
     if s.closed { return }
     if s.window_update {
-        s.emit(fd, ST_STATE, s.next_seq, b"", now_us)?
+        s.emit(fd, ST_STATE, s.next_seq, b"", now_us)
         s.window_update = false
     }
     if s.flight.is_empty() || now_us - s.flight[0].sent_us < s.congestion.rto_us { return }
@@ -166,7 +182,7 @@ pub fn UtpStream.retry(mut s: UtpStream, fd: std.os.Fd, now_us: u64)
     }
     s.congestion.cwnd = larger(MSS, s.congestion.cwnd / 2)
     s.congestion.rto_us = smaller(60000000, s.congestion.rto_us * 2)
-    s.emit(fd, s.flight[0].kind, s.flight[0].seq, s.flight[0].data, now_us)?
+    s.emit(fd, s.flight[0].kind, s.flight[0].seq, s.flight[0].data, now_us)
     s.flight[0].sent_us = now_us
     s.flight[0].retries += 1
 }
@@ -187,19 +203,34 @@ priv fn UtpStream.on_ack(mut s: UtpStream, h: UtpHeader, now: u64) {
     s.flight.drop_front(count)
 }
 
+// Source addresses are trivially forged and a connection id has 16 bits.
+// Require an ack number that this stream could have provoked, so that a blind
+// attacker cannot reset the stream or splice data into it.
+priv fn UtpStream.plausible(s: UtpStream, h: UtpHeader) -> bool {
+    if h.kind == ST_RESET {
+        // Echoes the sequence number of one of our packets. A STATE carries
+        // the next unused number.
+        return s.next_seq.wrapping_sub(h.ack_nr).to_u64() <= s.flight.len() + 1
+    }
+    // Leave room for packets the network delivered out of order.
+    s.next_seq.wrapping_sub(1).wrapping_sub(h.ack_nr) <= 259
+}
+
 priv fn UtpStream.receive(mut s: UtpStream, fd: std.os.Fd, h: UtpHeader, payload: [u8], now: u64)
     needs { std.sys.Net } fails { EngineError }
 {
-    s.delay = (now & 4294967295).to_u32().wrapping_sub(h.timestamp_microseconds)
-    s.window = h.wnd_size.to_u64()
+    if h.kind == ST_SYN {
+        s.emit(fd, ST_STATE, s.next_seq, b"", now)
+        return
+    }
+    if !s.plausible(h) { fail .Protocol }
     if h.kind == ST_RESET {
         s.closed = true
         return
     }
-    if h.kind == ST_SYN {
-        s.emit(fd, ST_STATE, s.next_seq, b"", now)?
-        return
-    }
+    s.delay = (now & 4294967295).to_u32().wrapping_sub(h.timestamp_microseconds)
+    s.window = h.wnd_size.to_u64()
+    s.heard = now
     if !s.established {
         if h.kind != ST_STATE || h.ack_nr != s.next_seq.wrapping_sub(1) { fail .Protocol }
         s.ack = h.seq_nr.wrapping_sub(1)
@@ -229,7 +260,7 @@ priv fn UtpStream.receive(mut s: UtpStream, fd: std.os.Fd, h: UtpHeader, payload
             i = 0
         }
     }
-    s.emit(fd, ST_STATE, s.next_seq, b"", now)?
+    s.emit(fd, ST_STATE, s.next_seq, b"", now)
 }
 
 pub struct UtpMux {
@@ -242,8 +273,8 @@ pub fn UtpMux.connect(mut m: UtpMux, fd: std.os.Fd, addr: std.sys.SocketAddr, id
 {
     if m.streams.len() >= m.limit { fail .RingFull }
     for s in m.streams { if s.remote == addr && s.recv_id == id { fail .Protocol } }
-    let s = UtpStream { remote: addr, recv_id: id, send_id: id.wrapping_add(1), next_seq: 1 }
-    s.send_segment(fd, ST_SYN, b"", now)?
+    let s = UtpStream { remote: addr, recv_id: id, send_id: id.wrapping_add(1), next_seq: 1, heard: now }
+    s.send_segment(fd, ST_SYN, b"", now)
     m.streams.push(move s)
 }
 
@@ -261,7 +292,9 @@ pub fn UtpMux.ingest(mut m: UtpMux, fd: std.os.Fd, addr: std.sys.SocketAddr, raw
     }
     let id = if h.kind == ST_SYN { h.connection_id.wrapping_add(1) } else { h.connection_id }
     for s in mut m.streams {
-        if s.remote == addr && s.recv_id == id {
+        // A reset echoes the id of the packet that provoked it, which is the
+        // id we send with and not the one we receive on.
+        if s.remote == addr && (s.recv_id == id || (h.kind == ST_RESET && s.send_id == id)) {
             s.receive(fd, h, raw[pos..raw.len()], now)?
             return
         }
@@ -270,13 +303,14 @@ pub fn UtpMux.ingest(mut m: UtpMux, fd: std.os.Fd, addr: std.sys.SocketAddr, raw
         if h.kind != ST_RESET {
             let reset = UtpHeader { kind: ST_RESET, connection_id: h.connection_id, seq_nr: 0,
                 timestamp_microseconds: (now & 4294967295).to_u32(), ack_nr: h.seq_nr }
-            let _ = std.sys.Net.send_to(fd, addr, reset.pack()) ?? fail EngineError.Io
+            let _ = std.sys.Net.send_to(fd, addr, reset.pack()) ?? 0
         }
         return
     }
     let seed = std.sys.Random.bytes(2) ?? fail EngineError.Io
     let s = UtpStream { remote: addr, recv_id: id, send_id: h.connection_id,
-        next_seq: std.bytes.load_u16_be(seed, 0), ack: h.seq_nr, established: true }
+        next_seq: std.bytes.load_u16_be(seed, 0), ack: h.seq_nr, established: true, heard: now,
+        delay: (now & 4294967295).to_u32().wrapping_sub(h.timestamp_microseconds), window: h.wnd_size.to_u64() }
     s.receive(fd, h, b"", now)?
     m.streams.push(move s)
 }

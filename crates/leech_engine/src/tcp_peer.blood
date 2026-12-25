@@ -1,5 +1,23 @@
 namespace leech.engine
 
+// All in milliseconds.
+priv const REQUEST_TIMEOUT: u64 = 30000
+priv const METADATA_TIMEOUT: u64 = 15000
+priv const STALL_TIMEOUT: u64 = 60000
+priv const IDLE_TIMEOUT: u64 = 600000
+priv const UPLOAD_TURN: u64 = 30000
+priv const MAX_WINDOW: u16 = 8
+
+// An info dictionary has at most 4 MiB, and each piece takes 20 bytes of it.
+// A longer bitfield can never turn out to be valid.
+priv const MAX_EARLY_BITS: u64 = 26216
+
+@derive(Copy)
+priv struct Asked {
+    block: leech.core.BlockSpec
+    at: u64
+}
+
 // The wire state is independent of the carrier. TCP and uTP both feed
 // incremental bytes and drain the same bounded output queue.
 pub struct TcpPeerConn {
@@ -13,11 +31,27 @@ pub struct TcpPeerConn {
     priv tx: std.bytes.Bytes
     priv last_rx: u64
     priv last_tx: u64
+    // When the output queue last shrank or was empty.
+    priv progress: u64
     priv started: u64
     priv rtt: u32 = 0
     priv have: leech.proto.Bitfield
     priv sent: leech.proto.Bitfield
     priv waiting_bits: Vec<u8> = []
+    priv waiting_all: bool = false
+    priv waiting_haves: Vec<u32> = []
+    // BEP 3 and BEP 6 allow one Bitfield, HaveAll or HaveNone.
+    priv announced: bool = false
+    priv fast: bool = false
+    priv allowed: Vec<u32> = []
+    priv inbound: bool
+    priv settled: bool = false
+    priv asked: Vec<Asked> = []
+    priv window: u16 = MAX_WINDOW
+    // No new requests before this time.
+    priv hold: u64 = 0
+    priv unchoked_at: u64 = 0
+    priv useful: u64
     priv choking: bool = true
     priv interested: bool = false
     priv unchoked: bool = false
@@ -27,6 +61,9 @@ pub struct TcpPeerConn {
     priv metadata_id: u8 = 0
     priv meta_size: u64 = 0
     priv meta: Vec<u8> = []
+    priv meta_active: bool = false
+    priv meta_since: u64 = 0
+    priv meta_wanted: Vec<u32> = []
     priv pex: PexWindow = PexWindow {}
     priv pex_due: u64 = 0
     priv up: u64 = 0
@@ -38,16 +75,18 @@ pub struct TcpPeerConn {
 }
 
 priv fn new_peer(id: u32, endpoint: leech.core.PeerEndpoint, target: Option<[u8; 20]>,
-    me: leech.core.PeerId, now: u64) -> TcpPeerConn {
+    me: leech.core.PeerId, now: u64, private_swarm: bool = false) -> TcpPeerConn {
     let p = TcpPeerConn { id: id, endpoint: endpoint, target: target,
-        frames: leech.proto.FrameDecoder.new(), tx: std.bytes.Bytes.new(), last_rx: now, last_tx: now,
-        started: now, sampled: now, have: leech.proto.Bitfield.new(0), sent: leech.proto.Bitfield.new(0) }
-    if target is .Some(hash) { p.greet(hash, me) }
+        frames: leech.proto.FrameDecoder.new(), tx: std.bytes.Bytes.new(), last_rx: now, last_tx: now, progress: now,
+        started: now, sampled: now, useful: now, inbound: target.is_none(),
+        have: leech.proto.Bitfield.new(0), sent: leech.proto.Bitfield.new(0) }
+    if target is .Some(hash) { p.greet(hash, me, private_swarm) }
     p
 }
 
-priv fn TcpPeerConn.greet(mut p: TcpPeerConn, hash: [u8; 20], me: leech.core.PeerId) {
-    let h = leech.proto.Handshake.new(hash, me, leech.proto.Extensions { extended: true, dht: true })
+priv fn TcpPeerConn.greet(mut p: TcpPeerConn, hash: [u8; 20], me: leech.core.PeerId, private_swarm: bool) {
+    let h = leech.proto.Handshake.new(hash, me,
+        leech.proto.Extensions { extended: true, fast: true, dht: !private_swarm })
     p.tx.push_bytes(leech.proto.encode_handshake(h))
 }
 
@@ -63,14 +102,20 @@ priv fn TcpPeerConn.extension(mut p: TcpPeerConn, id: u8, move payload: Vec<u8>)
 priv fn TcpPeerConn.welcome(mut p: TcpPeerConn, mut t: Torrent, h: leech.proto.Handshake,
     port: u16, cap: u32) fails { EngineError }
 {
-    if t.paused || t.joined.len() >= cap.to_u64() { fail .Closed }
+    if t.paused || t.joined.len() >= cap.to_u64() || is_banned(t, p.endpoint.addr) { fail .Closed }
+    // Two clients that dial each other at once have one connection in each
+    // direction. A second in the same direction only takes up a place.
+    for m in t.joined { if m.id == h.peer_id && m.inbound == p.inbound { fail .Closed } }
     p.generation = t.generation
     p.remote = .Some(h)
     p.target = .Some(h.info_hash)
-    t.joined.push(p.endpoint)
+    p.fast = h.fast()
+    t.joined.push(Member { endpoint: p.endpoint, id: h.peer_id, inbound: p.inbound })
     p.have = leech.proto.Bitfield.new(t.disk.have.piece_count())
     p.sent = t.disk.have.clone()
-    if !t.info.is_empty() { p.queue(.Bitfield(p.sent.to_wire()))? }
+    if p.fast && p.sent.count_have() == 0 { p.queue(.HaveNone)? }
+    else if p.fast && p.sent.is_complete() { p.queue(.HaveAll)? }
+    else if !t.info.is_empty() { p.queue(.Bitfield(p.sent.to_wire()))? }
     if h.extended() {
         let ids: Vec<(Vec<u8>, leech.proto.BVal)> = [(bytes(b"ut_metadata"), .Int(1))]
         if !t.private_swarm { ids.push((bytes(b"ut_pex"), .Int(2))) }
@@ -93,7 +138,9 @@ priv fn TcpPeerConn.negotiate(mut p: TcpPeerConn, t: Torrent, raw: [u8])
 {
     if raw.len() > 65536 { fail .Protocol }
     let d = decode(raw)?
-    let .Dict(pairs) = field(d, b"m")? else { fail .Protocol }
+    // BEP 10: every key is optional, `m` included.
+    let empty = leech.proto.BVal.Dict([])
+    let .Dict(pairs) = field(d, b"m") ?? empty else { fail .Protocol }
     let ids = std.SecureMap.new<str, u8>() ?? fail EngineError.Io
     for entry in pairs {
         let .Int(id) = entry.1 else { continue }
@@ -103,126 +150,293 @@ priv fn TcpPeerConn.negotiate(mut p: TcpPeerConn, t: Torrent, raw: [u8])
     }
     p.pex_id = ids.get("ut_pex") ?? p.pex_id
     p.metadata_id = ids.get("ut_metadata") ?? p.metadata_id
-    if t.info.is_empty() && p.metadata_id > 0 {
+    if t.info.is_empty() && p.metadata_id > 0 && !p.meta_active {
+        // No size means that this peer is waiting for the metadata as well.
         let n = number(d, b"metadata_size") ?? 0
-        if n == 0 || n > 4194304 { fail .Protocol }
+        if n > 4194304 { fail .Protocol }
         p.meta_size = n.to_u64()
-        p.meta.clear()
-        p.ask_metadata()?
     }
 }
 
-priv fn TcpPeerConn.metadata(mut p: TcpPeerConn, mut t: Torrent, raw: [u8]) fails { EngineError } {
+// Every fetch buffers up to 4 MiB, so only a few peers send it at a time.
+// One that goes quiet gives up its turn.
+priv fn TcpPeerConn.fetch_metadata(mut p: TcpPeerConn, mut t: Torrent, now: u64) fails { EngineError } {
+    if !t.info.is_empty() {
+        if !p.meta.is_empty() { p.meta = [] }
+        p.meta_active = false
+        return
+    }
+    if p.meta_active {
+        if now - p.meta_since > METADATA_TIMEOUT { p.abandon_metadata(mut t) }
+        return
+    }
+    if p.meta_size == 0 || p.metadata_id == 0 || t.fetchers.len() >= 4 { return }
+    t.fetchers.push(p.id)
+    p.meta_active = true
+    p.meta_since = now
+    p.meta.clear()
+    p.ask_metadata()?
+}
+
+priv fn TcpPeerConn.abandon_metadata(mut p: TcpPeerConn, mut t: Torrent) {
+    t.fetchers.retain { id => id != p.id }
+    p.meta_active = false
+    p.meta_size = 0
+    p.meta = []
+}
+
+// The info dictionary counts against the upload limit like anything else.
+priv fn TcpPeerConn.serve_metadata(mut p: TcpPeerConn, t: Torrent, mut rates: Traffic, now: u64) fails { EngineError } {
+    while !p.meta_wanted.is_empty() && p.tx.len() < 131072 {
+        let start = p.meta_wanted[0].to_u64() * 16384
+        let end = smaller(start + 16384, t.info.len())
+        if !rates.upload.allow_n(now * 1000000, end - start) { break }
+        let reply = encode(.Dict([(bytes(b"msg_type"), .Int(1)), (bytes(b"piece"), .Int(p.meta_wanted[0].to_i64())),
+            (bytes(b"total_size"), .Int(t.info.len().to_i64()))]))?
+        reply.push_bytes(t.info.view_of()[start..end])
+        p.meta_wanted.drop_front(1)
+        p.extension(p.metadata_id, move reply)?
+    }
+}
+
+priv fn TcpPeerConn.metadata(mut p: TcpPeerConn, mut t: Torrent, raw: [u8], now: u64) fails { EngineError } {
     if p.metadata_id == 0 || raw.len() > 17408 { fail .Protocol }
     if raw.len() < 1024 {
         let request = decode(raw) ?? leech.proto.BVal.Dict([])
         let kind = number(request, b"msg_type") ?? 3
-        if kind == 2 { fail .Closed }
+        if kind == 2 {
+            // It has none yet. It may still be useful later.
+            if p.meta_active { p.abandon_metadata(mut t) }
+            return
+        }
         if kind == 0 {
             let piece = number(request, b"piece")?
-            let start = piece.to_u64() * 16384
-            let ok = start < t.info.len()
-            let reply = encode(.Dict([(bytes(b"msg_type"), .Int(if ok { 1i64 } else { 2i64 })),
-                (bytes(b"piece"), .Int(piece.to_i64())), (bytes(b"total_size"), .Int(t.info.len().to_i64()))]))?
-            if ok { reply.push_bytes(t.info.view_of()[start..smaller(start + 16384, t.info.len())]) }
-            p.extension(p.metadata_id, move reply)?
+            if piece.to_u64() * 16384 < t.info.len() && p.meta_wanted.len() < 256 {
+                p.meta_wanted.push(piece)
+                return
+            }
+            p.extension(p.metadata_id, encode(.Dict([(bytes(b"msg_type"), .Int(2)),
+                (bytes(b"piece"), .Int(piece.to_i64()))]))?)?
             return
         }
     }
-    if !t.info.is_empty() { return }
+    // Late, or for a request that was given up.
+    if !t.info.is_empty() || !p.meta_active { return }
     let n = smaller(16384, p.meta_size - p.meta.len())
     if n == 0 || raw.len() <= n { fail .Protocol }
     let header = decode(raw[0..raw.len() - n])?
     if number(header, b"msg_type")? != 1 || number(header, b"piece")?.to_u64() != p.meta.len() / 16384 ||
         number(header, b"total_size")?.to_u64() != p.meta_size { fail .Protocol }
     p.meta.push_bytes(raw[raw.len() - n..raw.len()])
+    p.meta_since = now
     if p.meta.len() < p.meta_size {
         p.ask_metadata()?
         return
     }
     // Authenticate the entire raw info dictionary before parsing file names.
-    if t.hash.v1_bytes() is .Some(v1) && std.crypto.sha1(p.meta) != v1 { fail .Corrupt }
-    if t.hash.v2_bytes() is .Some(v2) && std.crypto.sha256(p.meta) != v2 { fail .Corrupt }
-    let doc = bytes(b"d4:info")
-    doc.push_bytes(p.meta)
-    doc.push_bytes(b"12:piece layersdee")
-    let meta = leech.proto.parse_torrent(doc) ?? fail EngineError.Protocol
-    t.install(move meta, p.meta)?
-    p.meta = []
+    let forged = (t.hash.v1_bytes() is .Some(v1) && std.crypto.sha1(p.meta) != v1) ||
+        (t.hash.v2_bytes() is .Some(v2) && std.crypto.sha256(p.meta) != v2)
+    if forged {
+        ban_peer(mut t, p.endpoint)
+        fail .Corrupt
+    }
+    // This is the real metadata. Every other peer would send the same bytes,
+    // so do not download them over and over.
+    unpack_info(mut t, p.meta) ?? stop_with_error(mut t, "Unsupported or unsafe torrent metadata")
+    p.abandon_metadata(mut t)
 }
 
-priv fn TcpPeerConn.set_bits(mut p: TcpPeerConn, mut t: Torrent, raw: [u8]) fails { EngineError } {
-    if t.info.is_empty() {
-        p.waiting_bits = bytes(raw)
-        return
-    }
-    let have = leech.proto.Bitfield.from_wire(raw, t.disk.have.piece_count()) ?? fail EngineError.Protocol
+priv fn unpack_info(mut t: Torrent, info: [u8]) fails { EngineError } {
+    let doc = bytes(b"d4:info")
+    doc.push_bytes(info)
+    // Leave out `piece layers`. An empty dictionary would claim that a
+    // hybrid torrent has them, and then no hybrid magnet could start.
+    doc.push('e')
+    t.install(leech.proto.parse_torrent(doc) ?? fail EngineError.Protocol, info)?
+}
+
+priv fn full_bits(n: u32) -> leech.proto.Bitfield {
+    let bits = leech.proto.Bitfield.new(n)
+    for i in 0u32..n { bits.set(i) }
+    bits
+}
+
+priv fn TcpPeerConn.adopt(mut p: TcpPeerConn, mut t: Torrent, move have: leech.proto.Bitfield) {
     t.availability.remove_bitfield(p.have)
     p.have = move have
     t.availability.add_bitfield(p.have)
+    p.hold = 0
+}
+
+priv fn TcpPeerConn.set_bits(mut p: TcpPeerConn, mut t: Torrent, raw: [u8]) fails { EngineError } {
+    if p.announced { fail .Protocol }
+    p.announced = true
+    if t.info.is_empty() {
+        if raw.len() > MAX_EARLY_BITS { fail .Protocol }
+        p.waiting_bits = bytes(raw)
+        return
+    }
+    p.adopt(mut t, leech.proto.Bitfield.from_wire(raw, t.disk.have.piece_count()) ?? fail EngineError.Protocol)
+}
+
+priv fn TcpPeerConn.set_all(mut p: TcpPeerConn, mut t: Torrent, all: bool) fails { EngineError } {
+    if !p.fast || p.announced { fail .Protocol }
+    p.announced = true
+    if t.info.is_empty() { p.waiting_all = all }
+    else if all { p.adopt(mut t, full_bits(t.disk.have.piece_count())) }
+}
+
+priv fn TcpPeerConn.add_have(mut p: TcpPeerConn, mut t: Torrent, i: u32) {
+    if t.info.is_empty() {
+        let at = i.to_u64() / 8
+        if at < p.waiting_bits.len() { p.waiting_bits[at] = p.waiting_bits[at] | (128u8 >> (i % 8).to_u8()) }
+        else if !p.waiting_all && p.waiting_haves.len() < 8192 { p.waiting_haves.push(i) }
+        return
+    }
+    if i < p.have.piece_count() && !p.have.has(i) {
+        p.have.set(i)
+        t.availability.on_have(i)
+        p.hold = 0
+    }
+}
+
+// The metadata of a magnet can arrive in the middle of a batch of messages.
+// Apply what the peer announced before it to the real piece count.
+priv fn TcpPeerConn.sync(mut p: TcpPeerConn, mut t: Torrent) fails { EngineError } {
+    let n = t.disk.have.piece_count()
+    if p.sent.piece_count() == n { return }
+    p.sent = leech.proto.Bitfield.new(n)
+    p.have = leech.proto.Bitfield.new(n)
+    if p.waiting_all { p.adopt(mut t, full_bits(n)) }
+    if !p.waiting_bits.is_empty() {
+        let raw = move p.waiting_bits
+        p.waiting_bits = []
+        p.adopt(mut t, leech.proto.Bitfield.from_wire(raw, n) ?? fail EngineError.Protocol)
+    }
+    let early = move p.waiting_haves
+    p.waiting_haves = []
+    for i in early { p.add_have(mut t, i) }
 }
 
 priv fn TcpPeerConn.receive_block(mut p: TcpPeerConn, mut t: Torrent, piece: u32, offset: u32, data: [u8], now: u64)
     needs { std.sys.Fs } fails { EngineError }
 {
     let b = leech.core.BlockSpec { piece: piece, offset: offset, length: data.len().to_u32() }
-    if t.picker.receive(p.id, b).is_none() { return }
+    p.asked.retain { a => a.block != b }
+    let .Some(others) = t.picker.receive(p.id, b) else { return }
+    t.cancels.append_move(move others)
     p.down += data.len()
     p.pending_since = now
+    p.hold = 0
+    if p.window < MAX_WINDOW { p.window += 1 }
     t.downloaded += data.len()
+    credit_source(mut t, piece, p.id)
     let complete = try {
         t.disk.write_block(b, data)?
     } catch {
         err => {
-            t.picker.reset_piece(piece)
+            let guilty = is_sole_source(t, piece, p.id)
+            drop_piece(mut t, piece)
             t.states[piece.to_u64()] = 5
-            if err is .Io | .BadPath {
-                t.error = .Some("Cannot write verified piece")
-                t.paused = true
+            if err is .Corrupt {
+                // Whoever sends the last block is not to blame for the rest.
+                if !guilty {
+                    isolate_piece(mut t, piece)
+                    return
+                }
+                ban_peer(mut t, p.endpoint)
             }
+            if err is .Io | .BadPath { stop_with_error(mut t, "Cannot write verified piece") }
+            if err is .Protocol { stop_with_error(mut t, "Torrent has data in its padding") }
             fail err
         },
     }
     if complete {
         t.picker.reset_piece(piece)
         t.verified(piece)
+        if t.disk.have.is_complete() {
+            t.disk.create_empty_files() ?? stop_with_error(mut t, "Cannot create empty files")
+            announce_completion(mut t)
+        }
     }
+}
+
+priv fn TcpPeerConn.serve(mut p: TcpPeerConn, t: Torrent, b: leech.core.BlockSpec) fails { EngineError } {
+    if p.unchoked && t.disk.have.has(b.piece) && p.uploads.len() < 128 {
+        if b.offset.to_u64() + b.length.to_u64() > t.disk.length(b.piece).to_u64() { fail .Protocol }
+        p.uploads.push(b)
+    } else if p.fast { p.queue(.Reject(b))? }
+}
+
+// BEP 6: every request gets either its data or a reject.
+priv fn TcpPeerConn.cancel_upload(mut p: TcpPeerConn, b: leech.core.BlockSpec) fails { EngineError } {
+    if !p.uploads.contains(b) { return }
+    p.uploads.retain { req => req != b }
+    if p.fast { p.queue(.Reject(b))? }
+}
+
+priv fn TcpPeerConn.choke(mut p: TcpPeerConn, mut t: Torrent) fails { EngineError } {
+    t.slots -= 1
+    p.unchoked = false
+    let dropped = move p.uploads
+    p.uploads = []
+    p.queue(.Choke)?
+    if p.fast { for b in dropped { p.queue(.Reject(b))? } }
 }
 
 priv fn TcpPeerConn.message(mut p: TcpPeerConn, mut t: Torrent, msg: leech.proto.WireMessage, now: u64)
     needs { std.sys.Fs, std.sys.Random } fails { EngineError }
 {
+    p.sync(mut t)?
     match msg {
         .Bitfield(bits) => p.set_bits(mut t, bits)?,
-        .Have(i) => {
-            if i < p.have.piece_count() && !p.have.has(i) {
-                p.have.set(i)
-                t.availability.on_have(i)
-            }
-        },
+        .HaveAll => p.set_all(mut t, true)?,
+        .HaveNone => p.set_all(mut t, false)?,
+        .Have(i) => p.add_have(mut t, i),
         .Choke => {
             p.choking = true
-            t.picker.release_peer(p.id)
+            // With BEP 6 each open request is rejected or served instead.
+            if !p.fast {
+                t.picker.release_peer(p.id)
+                p.asked.clear()
+                release_solo(mut t, p.id)
+            }
         },
-        .Unchoke => p.choking = false,
+        .Unchoke => {
+            p.choking = false
+            p.hold = 0
+        },
         .Interested => p.wants = true,
         .NotInterested => p.wants = false,
-        .Request(b) => {
-            if p.unchoked && t.disk.have.has(b.piece) && p.uploads.len() < 128 { p.uploads.push(b) }
+        .Request(b) => p.serve(t, b)?,
+        .Cancel(b) => p.cancel_upload(b)?,
+        .Reject(b) => {
+            if !p.fast { fail .Protocol }
+            p.asked.retain { a => a.block != b }
+            // Asking again at once would be rejected again at once.
+            if t.picker.release_block(p.id, b) {
+                p.hold = now + 2000
+                release_solo(mut t, p.id)
+            }
         },
-        .Cancel(b) => p.uploads.retain { req => req != b },
+        .AllowedFast(i) => {
+            if !p.fast { fail .Protocol }
+            if p.allowed.len() < 64 && !p.allowed.contains(i) { p.allowed.push(i) }
+        },
+        .Suggest(_) => { if !p.fast { fail .Protocol } },
         .Piece { piece, offset, data } => p.receive_block(mut t, piece, offset, data, now)?,
         .Extended { ext_id, payload } => {
             if ext_id == 0 { p.negotiate(t, payload)? }
-            else if ext_id == 1 { p.metadata(mut t, payload)? }
+            else if ext_id == 1 { p.metadata(mut t, payload, now)? }
             else if ext_id == 2 && !t.private_swarm && now >= p.pex_due {
+                // Only additions count. Honouring `dropped` would let any
+                // peer strike the others off our list.
                 let delta = Pex.unpack(payload)?
                 p.pex_due = now + 60000
-                for peer in delta.added { t.enqueue(peer) }
-                t.candidates.retain { peer => !delta.dropped.contains(peer) }
+                for peer in delta.added { learn_peer(mut t, peer, is_loopback(p.endpoint.addr)) }
             }
         },
-        _ => {},
+        .KeepAlive | .Port(_) => {},
     }
 }
 
@@ -230,6 +444,67 @@ priv fn in_flight(t: Torrent, id: u32) -> u16 {
     let count = 0u16
     for r in t.picker.in_flight() { if r.peer == id { count += 1 } }
     count
+}
+
+// A peer that trickles one block every few seconds must not sit on the
+// others. Give each request its own deadline and let someone else try.
+priv fn TcpPeerConn.expire(mut p: TcpPeerConn, mut t: Torrent, now: u64) fails { EngineError } {
+    let late = Vec.new<leech.core.BlockSpec>()
+    for a in p.asked { if now - a.at > REQUEST_TIMEOUT { late.push(a.block) } }
+    if late.is_empty() { return }
+    p.asked.retain { a => now - a.at <= REQUEST_TIMEOUT }
+    let lost = false
+    for b in late {
+        // It may have come from another peer, or its piece been dropped.
+        if !t.picker.release_block(p.id, b) { continue }
+        lost = true
+        p.queue(.Cancel(b))?
+    }
+    if !lost { return }
+    if !p.choking && now - p.pending_since > REQUEST_TIMEOUT { fail .Timeout }
+    p.window = 1
+    release_solo(mut t, p.id)
+}
+
+// The pieces to choose from when not simply everything the peer has: those
+// allowed while choked, those the full ring already holds, and none that
+// another peer has to itself.
+priv fn TcpPeerConn.offer(p: TcpPeerConn, t: Torrent, full: bool) -> leech.proto.Bitfield {
+    let bits = if p.choking || full { leech.proto.Bitfield.new(p.have.piece_count()) } else { p.have.clone() }
+    if p.choking {
+        for i in p.allowed { if p.have.has(i) && (!full || has_slot(t.disk, i)) { bits.set(i) } }
+    } else if full {
+        for slot in t.disk.slots { if !slot.data.is_empty() && p.have.has(slot.piece) { bits.set(slot.piece) } }
+    }
+    for s in t.solo { if s.owner != 0 && s.owner != p.id { bits.clear(s.piece) } }
+    bits
+}
+
+// Every piece still wanted is under way. From here, ask several peers for
+// the same block, or the slowest one decides when the transfer finishes.
+priv fn is_endgame(t: Torrent) -> bool {
+    for i in 0u32..t.disk.have.piece_count() {
+        if !t.disk.have.has(i) && t.picker.priority(i) != .Skip && !has_slot(t.disk, i) { return false }
+    }
+    true
+}
+
+priv fn TcpPeerConn.choose(p: TcpPeerConn, mut t: Torrent, budget: u64) -> Option<leech.core.BlockSpec> {
+    let mode = if t.sequential { leech.proto.PickMode.Sequential { playhead_piece: t.playhead, lookahead: 32 } }
+        else { leech.proto.PickMode.RarestFirst }
+    // Restrict the picker before it takes a reservation. When the ring
+    // fills, finish already staged pieces without losing requests.
+    let full = budget < t.disk.meta.piece_length.to_u64()
+    if !full && !p.choking && t.solo.is_empty() {
+        let b = t.picker.pick(p.id, t.disk.have, p.have, t.availability, mode)
+        if b.is_some() || !is_endgame(t) { return b }
+        return t.picker.pick(p.id, t.disk.have, p.have, t.availability, .Endgame)
+    }
+    let bits = p.offer(t, full)
+    if bits.count_have() == 0 { return .None }
+    let b = t.picker.pick(p.id, t.disk.have, bits, t.availability, mode)
+    if b.is_some() || !is_endgame(t) { return b }
+    t.picker.pick(p.id, t.disk.have, bits, t.availability, .Endgame)
 }
 
 priv fn TcpPeerConn.requests(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traffic, now: u64,
@@ -241,26 +516,18 @@ priv fn TcpPeerConn.requests(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traf
         p.queue(if want { .Interested } else { .NotInterested })?
         p.interested = want
     }
-    if !want || p.choking { return }
-    let mode = if t.sequential { leech.proto.PickMode.Sequential { playhead_piece: t.playhead, lookahead: 32 } }
-        else { leech.proto.PickMode.RarestFirst }
+    if !want { return }
+    p.expire(mut t, now)?
+    if now < p.hold || (p.choking && p.allowed.is_empty()) { return }
     let active = in_flight(t, p.id)
-    if active > 0 && now - p.pending_since > 30000 { fail .Timeout }
-    for _ in active..8u16 {
+    for _ in active..p.window {
         if rates.limits.down_limit_bps != 0 && rates.download.available_tokens(now * 1000000) < 16384 { break }
-        // Restrict the picker before it takes a reservation. When the
-        // ring fills, finish already staged pieces without losing requests.
-        let chosen = if budget >= t.disk.meta.piece_length.to_u64() {
-            t.picker.pick(p.id, t.disk.have, p.have, t.availability, mode)
-        } else {
-            let eligible = leech.proto.Bitfield.new(p.have.piece_count())
-            for slot in t.disk.slots {
-                if !slot.data.is_empty() && p.have.has(slot.piece) { eligible.set(slot.piece) }
-            }
-            if eligible.count_have() == 0 { break }
-            t.picker.pick(p.id, t.disk.have, eligible, t.availability, mode)
+        let .Some(b) = p.choose(mut t, budget) else {
+            // Choosing walks all pieces. Do not do that on every turn.
+            p.hold = now + 100
+            break
         }
-        let .Some(b) = chosen else { break }
+        for s in mut t.solo { if s.piece == b.piece { s.owner = p.id } }
         let n = t.disk.length(b.piece).to_u64()
         if !has_slot(t.disk, b.piece) {
             let _ = t.disk.reserve(b.piece)?
@@ -268,6 +535,7 @@ priv fn TcpPeerConn.requests(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traf
         }
         let _ = rates.download.allow_n(now * 1000000, b.length.to_u64())
         if active == 0 { p.pending_since = now }
+        p.asked.push(Asked { block: b, at: now })
         p.queue(.Request(b))?
     }
 }
@@ -276,14 +544,15 @@ priv fn TcpPeerConn.drive(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traffic
     mut budget: u64) needs { std.sys.Fs } fails { EngineError }
 {
     if p.generation != t.generation || t.paused { fail .Closed }
-    if p.sent.piece_count() != t.disk.have.piece_count() {
-        p.sent = leech.proto.Bitfield.new(t.disk.have.piece_count())
-        p.have = leech.proto.Bitfield.new(t.disk.have.piece_count())
-        if !p.waiting_bits.is_empty() {
-            let bits = move p.waiting_bits
-            p.waiting_bits = []
-            p.set_bits(mut t, bits)?
-        }
+    if t.private_swarm && t.gossip.contains(p.endpoint.addr) { fail .Closed }
+    p.sync(mut t)?
+    p.fetch_metadata(mut t, now)?
+    let moot = Vec.new<leech.core.BlockSpec>()
+    for r in t.cancels { if r.peer == p.id { moot.push(r.block) } }
+    if !moot.is_empty() {
+        t.cancels.retain { r => r.peer != p.id }
+        p.asked.retain { a => !moot.contains(a.block) }
+        for b in moot { p.queue(.Cancel(b))? }
     }
     if p.sent.count_have() != t.disk.have.count_have() {
         for i in 0u32..t.disk.have.piece_count() {
@@ -295,21 +564,22 @@ priv fn TcpPeerConn.drive(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traffic
     }
     if p.pex_id != 0 && !t.private_swarm && now >= p.pex.next_ms {
         let list = Vec.new<leech.core.PeerEndpoint>()
-        for endpoint in t.joined {
-            if endpoint != p.endpoint && endpoint.addr.port() != 0 { list.push(endpoint) }
+        for m in t.joined {
+            if m.endpoint != p.endpoint && m.endpoint.addr.port() != 0 { list.push(m.endpoint) }
         }
         if p.pex.update(now, list) is .Some(delta) { p.extension(p.pex_id, delta.pack()?)? }
     }
-    if p.wants && !p.unchoked && t.slots < rates.limits.upload_slots {
+    // While others wait, a slot is only lent. Otherwise the first few peers
+    // to ask would keep every slot, whether or not they use it.
+    if p.unchoked && (!p.wants || (t.contended && now - p.unchoked_at >= UPLOAD_TURN)) {
+        p.choke(mut t)?
+    } else if p.wants && !p.unchoked && t.slots < rates.limits.upload_slots {
         p.queue(.Unchoke)?
         t.slots += 1
         p.unchoked = true
-    } else if !p.wants && p.unchoked {
-        t.slots -= 1
-        p.unchoked = false
-        p.uploads.clear()
-        p.queue(.Choke)?
+        p.unchoked_at = now
     }
+    p.serve_metadata(t, mut rates, now)?
     while !p.uploads.is_empty() && p.tx.len() < 131072 {
         let b = p.uploads[0]
         if !rates.upload.allow_n(now * 1000000, b.length.to_u64()) { break }
@@ -320,8 +590,24 @@ priv fn TcpPeerConn.drive(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traffic
         p.uploads.drop_front(1)
     }
     p.requests(mut t, mut rates, now, mut budget)?
+    // A keepalive every two minutes is not a reason to hold a place.
+    if p.interested || p.wants || t.info.is_empty() { p.useful = now }
+    if now - p.useful > IDLE_TIMEOUT { fail .Closed }
     if p.tx.len() == 0 && now - p.last_tx >= 90000 { p.queue(.KeepAlive)? }
 }
+
+// Call after every attempt to send. A peer that stops reading but keeps
+// writing would otherwise pin its buffers for as long as it likes.
+priv fn note_sent(mut p: TcpPeerConn, n: u64, now: u64) fails { EngineError } {
+    p.tx.consume(n)
+    if n > 0 { p.last_tx = now }
+    if n > 0 || p.tx.len() == 0 { p.progress = now }
+    if now - p.progress > STALL_TIMEOUT { fail .Timeout }
+}
+
+// Whether this inbound connection has yet to say what it wants. These cost
+// a stranger nothing, so they may not take every place.
+priv fn is_half_open(p: TcpPeerConn) -> bool { p.inbound && !p.settled }
 
 priv fn peer_view(mut p: TcpPeerConn, t: Torrent, now: u64) -> leech.core.PeerView {
     let dt = now - p.sampled
@@ -354,9 +640,10 @@ priv fn process_peer(mut p: TcpPeerConn, mut e: SwarmEngine, data: [u8], port: u
         p.handshake.push_bytes(data[0..pos])
         if p.handshake.len() < 68 { return }
         let h = leech.proto.decode_handshake(p.handshake) ?? fail EngineError.Protocol
+        p.settled = true
         if h.peer_id == e.peer_id || (p.target.is_some() && p.target != .Some(h.info_hash)) { fail .Protocol }
         let .Some(i) = e.find(h.info_hash) else { fail .Protocol }
-        if p.target.is_none() { p.greet(h.info_hash, e.peer_id) }
+        if p.target.is_none() { p.greet(h.info_hash, e.peer_id, e.torrents[i].private_swarm) }
         p.rtt = (now - p.started).to_u32()
         p.welcome(mut e.torrents[i], h, port, e.rates.limits.max_peers_per_torrent)?
     }
@@ -364,7 +651,12 @@ priv fn process_peer(mut p: TcpPeerConn, mut e: SwarmEngine, data: [u8], port: u
     let .Some(i) = e.find(h.info_hash) else { fail .Closed }
     if e.torrents[i].generation != p.generation || e.torrents[i].paused { fail .Closed }
     let msgs = p.frames.feed(data[pos..data.len()]) ?? fail EngineError.Protocol
+    let bare = e.torrents[i].info.is_empty()
     for msg in msgs { p.message(mut e.torrents[i], msg, now)? }
+    if bare && !e.torrents[i].info.is_empty() && files_clash(e, e.torrents[i]) {
+        e.torrents[i].disputed = true
+        stop_with_error(mut e.torrents[i], "Another transfer already uses these files")
+    }
     p.drive(mut e.torrents[i], mut e.rates, now, mut budget)?
     let row = peer_view(mut p, e.torrents[i], now)
     e.torrents[i].peers.push(move row)

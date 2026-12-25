@@ -15,7 +15,15 @@ pub linear struct Network {
     priv links: Vec<Link>
     priv mux: UtpMux = UtpMux {}
     priv events: Vec<std.sys.PollEvent> = []
+    // Lowered when the process runs out of descriptors, then raised again.
+    priv ceiling: u64 = NO_CEILING
+    priv raise_at: u64 = 0
+    // Nonzero while the listener is off the poller.
+    priv listen_at: u64 = 0
 }
+
+priv const NO_CEILING: u64 = 4294967295
+priv const MAX_UTP_PER_IP: u64 = 8
 
 priv fn open_udp(listener: std.os.Fd, addr: std.sys.SocketAddr) -> std.os.Fd
     needs { std.sys.Net } fails { EngineError }
@@ -34,6 +42,18 @@ priv fn watch(mut poll: std.sys.Poller, fd: std.os.Fd, id: u32, connect: bool)
 }
 
 pub fn Network.bind(addr: std.sys.SocketAddr) -> Network
+    needs { std.sys.Net, std.sys.Poll } fails { EngineError }
+{
+    // The system picks a port that is free for TCP. Another program may
+    // hold the same one for UDP.
+    for _ in 0u64..(if addr.port() == 0 { 15u64 } else { 0u64 }) {
+        let net = bind_once(addr) ?? continue
+        return move net
+    }
+    bind_once(addr)?
+}
+
+priv fn bind_once(addr: std.sys.SocketAddr) -> Network
     needs { std.sys.Net, std.sys.Poll } fails { EngineError }
 {
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) ?? fail EngineError.Io
@@ -77,6 +97,39 @@ pub fn Network.close(move n: Network) needs { std.sys.Net, std.sys.Poll } {
     std.sys.Net.close_quiet(move listener)
 }
 
+priv fn Network.capacity(n: Network, e: SwarmEngine) -> u64 {
+    smaller(e.rates.limits.max_global_peers.to_u64(), n.ceiling)
+}
+
+// EMFILE or ENFILE. Live with fewer connections: disk writes and trackers
+// need descriptors as well, and they cannot wait for a peer to leave.
+priv fn Network.note_failure(mut n: Network, kind: std.sys.IoKind, now: u64) {
+    if kind is .Other { code: 23 | 24 } {
+        n.ceiling = larger(8, n.links.len() - n.links.len() / 4)
+        n.raise_at = now + 30000
+    }
+}
+
+// A failed accept leaves the connection in the backlog and the listener
+// readable, so waiting for it would return at once, forever.
+priv fn Network.rest_listener(mut n: Network, now: u64) needs { std.sys.Poll } {
+    if n.listen_at != 0 { return }
+    std.sys.Poll.deregister_fd(mut n.poll, n.listener.borrow()) ?? return
+    n.listen_at = now + 250
+}
+
+priv fn Network.recover(mut n: Network, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    if n.listen_at != 0 && now >= n.listen_at {
+        n.listen_at = now + 250
+        watch(mut n.poll, n.listener, 0, false) ?? return
+        n.listen_at = 0
+    }
+    if n.ceiling < NO_CEILING && now >= n.raise_at {
+        n.ceiling = if n.ceiling >= 65536 { NO_CEILING } else { n.ceiling + 8 }
+        n.raise_at = now + 1000
+    }
+}
+
 priv fn next_id(mut e: SwarmEngine) -> u32 {
     if e.serial == 4294967295 { e.serial = 2 }
     e.serial += 1
@@ -94,10 +147,11 @@ priv fn Network.attach(mut net: Network, move fd: std.os.Fd, move p: TcpPeerConn
 }
 
 priv fn Network.dial(mut net: Network, mut e: SwarmEngine, addr: leech.core.PeerEndpoint,
-    hash: [u8; 20], now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { EngineError }
+    hash: [u8; 20], private_swarm: bool, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { EngineError }
 {
     let id = next_id(mut e)
-    let p = new_peer(id, addr, .Some(hash), e.peer_id, now)
+    let p = new_peer(id, addr, .Some(hash), e.peer_id, now, private_swarm)
     if addr.transport is .Utp {
         let seed = std.sys.Random.bytes(2) ?? fail EngineError.Io
         let conn = std.bytes.load_u16_be(seed, 0)
@@ -105,21 +159,67 @@ priv fn Network.dial(mut net: Network, mut e: SwarmEngine, addr: leech.core.Peer
         net.links.push(Link { peer: move p, fd: .None, utp_id: conn })
         return
     }
-    let start = std.sys.Net.connect_start(addr.addr) ?? fail EngineError.Io
+    let start = try { std.sys.Net.connect_start(addr.addr)? } catch {
+        std.sys.IoError { kind, .. } => {
+            net.note_failure(kind, now)
+            fail EngineError.Io
+        },
+    }
     match move start {
         .Connected { fd } => net.attach(move fd, move p, false)?,
         .InProgress { fd } => net.attach(move fd, move p, true)?,
     }
 }
 
+// Make room for one more stranger. If too many have connected and said
+// nothing, the oldest has had its chance.
+priv fn Network.admit(mut net: Network, mut e: SwarmEngine, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let limit = net.capacity(e)
+    let count = 0u64
+    let oldest = 0u64
+    for i in 0u64..net.links.len() {
+        if !is_half_open(net.links[i].peer) { continue }
+        if count == 0 || net.links[i].peer.started < net.links[oldest].peer.started { oldest = i }
+        count += 1
+    }
+    if count < larger(8, limit / 4) && net.links.len() < limit { return true }
+    if count == 0 || now - net.links[oldest].peer.started < 2000 { return false }
+    net.drop_peer(mut e, oldest, now)
+    net.links.len() < limit
+}
+
+// A SYN needs no answer to take effect, so its address may be forged.
+priv fn Network.admit_utp(mut net: Network, mut e: SwarmEngine, addr: std.sys.SocketAddr, raw: [u8], now: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll }
+{
+    if raw.len() < 20 || raw[0] != 65 { return true }
+    let id = std.bytes.load_u16_be(raw, 2).wrapping_add(1)
+    let count = 0u64
+    for s in net.mux.streams {
+        if s.remote == addr && s.recv_id == id { return true }
+        if s.remote.ip() == addr.ip() { count += 1 }
+    }
+    count < MAX_UTP_PER_IP && net.admit(mut e, now)
+}
+
 priv fn Network.incoming(mut net: Network, mut e: SwarmEngine, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random }
 {
-    let limit = e.rates.limits.max_global_peers.to_u64()
-    net.mux.limit = limit
     for _ in 0u64..16u64 {
-        let fd = std.sys.Net.accept_nonblocking(net.listener) ?? break
-        if net.links.len() >= limit || e.rates.limits.utp_only {
+        if net.listen_at != 0 { break }
+        let got = try { Option.Some(std.sys.Net.accept_nonblocking(net.listener)?) } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock {
+                    net.note_failure(kind, now)
+                    net.rest_listener(now)
+                }
+                .None
+            },
+        }
+        let .Some(fd) = move got else { break }
+        if e.rates.limits.utp_only || !net.admit(mut e, now) {
             std.sys.Net.close_quiet(move fd)
             continue
         }
@@ -136,12 +236,11 @@ priv fn Network.incoming(mut net: Network, mut e: SwarmEngine, now: u64)
         if raw[0] == 'd' {
             let result = e.dht.ingest(net.socket, packet.addr, raw, now) ?? continue
             if result is .Some(found) && e.find(found.hash) is .Some(i) && !e.torrents[i].private_swarm {
-                let hash = e.torrents[i].hash
-                for peer in found.peers { e.add_peer(hash, peer) }
+                for peer in found.peers { learn_peer(mut e.torrents[i], peer, is_loopback(packet.addr)) }
             }
         } else {
             let before = net.mux.streams.len()
-            if net.links.len() >= limit && raw[0] == 65 { continue }
+            if !net.admit_utp(mut e, packet.addr, raw, now) { continue }
             net.mux.ingest(net.socket, packet.addr, raw, now * 1000) ?? continue
             if net.mux.streams.len() > before {
                 let id = next_id(mut e)
@@ -161,7 +260,8 @@ priv fn tcp_io(mut link: Link, mut poll: std.sys.Poller, events: [std.sys.PollEv
     let ready = false
     for ev in events {
         if ev.token.raw != link.peer.id.to_u64() { continue }
-        if ev.error || ev.hangup { fail .Closed }
+        if ev.error { fail .Closed }
+        // A hangup can arrive along with the last data. Read to the end.
         ready = true
     }
     if link.connecting {
@@ -183,8 +283,7 @@ priv fn tcp_io(mut link: Link, mut poll: std.sys.Poller, events: [std.sys.PollEv
     if link.peer.tx.len() != 0 {
         let sent = try { std.sys.Net.send_from(fd, link.peer.tx, 0)? }
             catch { std.sys.IoError { kind: .WouldBlock, .. } => 0u64, _ => fail EngineError.Io }
-        link.peer.tx.consume(sent)
-        if sent > 0 { link.peer.last_tx = now }
+        note_sent(mut link.peer, sent, now)?
     }
 }
 
@@ -194,13 +293,14 @@ priv fn utp_io(mut link: Link, mut mux: UtpMux, socket: std.os.Fd, mut e: SwarmE
 {
     for s in mut mux.streams {
         if s.recv_id != link.utp_id || s.remote != link.peer.endpoint.addr { continue }
-        if s.closed || s.eof { fail .Closed }
-        s.retry(socket, now * 1000)?
         let data = s.read()
+        let done = s.closed || s.eof
+        if done && data.is_empty() { fail .Closed }
+        if !done { s.retry(socket, now * 1000)? }
         process_peer(mut link.peer, mut e, data, port, now, mut budget)?
+        if done { fail .Closed }
         let sent = s.write(socket, link.peer.tx.view_of(), now * 1000)?
-        link.peer.tx.consume(sent)
-        if sent > 0 { link.peer.last_tx = now }
+        note_sent(mut link.peer, sent, now)?
         return
     }
     fail .Closed
@@ -209,13 +309,16 @@ priv fn utp_io(mut link: Link, mut mux: UtpMux, socket: std.os.Fd, mut e: SwarmE
 priv fn disconnected(mut e: SwarmEngine, p: TcpPeerConn) {
     let .Some(hash) = p.target else { return }
     let .Some(i) = e.find(hash) else { return }
-    if p.remote.is_none() {
-        if p.endpoint.transport is .Tcp && p.endpoint.addr.port() != 0 {
-            e.torrents[i].enqueue(leech.core.PeerEndpoint { addr: p.endpoint.addr, transport: .Utp })
+    let .Some(h) = p.remote else {
+        // Nobody answered over TCP. A peer that did answer and was turned
+        // away would only be turned away again.
+        if !p.settled && !p.inbound && p.endpoint.transport is .Tcp {
+            push_candidate(mut e.torrents[i], leech.core.PeerEndpoint { addr: p.endpoint.addr, transport: .Utp })
         }
         return
     }
     if e.torrents[i].generation != p.generation { return }
+    forget_peer(mut e.torrents[i], p.id)
     e.torrents[i].picker.release_peer(p.id)
     e.torrents[i].availability.remove_bitfield(p.have)
     if p.unchoked { e.torrents[i].slots -= 1 }
@@ -226,11 +329,10 @@ priv fn disconnected(mut e: SwarmEngine, p: TcpPeerConn) {
         if !slot.data.is_empty() && e.torrents[i].availability.rarity(slot.piece) == 0 { stale.push(slot.piece) }
     }
     for piece in stale {
-        e.torrents[i].picker.reset_piece(piece)
-        e.torrents[i].disk.discard(piece)
+        drop_piece(mut e.torrents[i], piece)
     }
     for j in 0u64..e.torrents[i].joined.len() {
-        if e.torrents[i].joined[j] == p.endpoint {
+        if e.torrents[i].joined[j].endpoint == p.endpoint && e.torrents[i].joined[j].id == h.peer_id {
             let _ = e.torrents[i].joined.swap_remove(j) ?? return
             break
         }
@@ -274,7 +376,7 @@ priv fn check_batch(torrents: [Torrent], work: [u64]) -> Vec<bool>
     }
 }
 
-priv fn check_torrents(mut e: SwarmEngine, budget: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn check_torrents(mut e: SwarmEngine, budget: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let room = budget
     let work = Vec.new<u64>()
     for i in 0u64..e.torrents.len() {
@@ -286,7 +388,7 @@ priv fn check_torrents(mut e: SwarmEngine, budget: u64) needs { std.sys.Fs, std.
         work.push(i)
         if work.len() == 4 { break }
     }
-    if work.is_empty() { return }
+    if work.is_empty() { return false }
     let valid = check_batch(e.torrents, work)
     for j in 0u64..work.len() {
         let i = work[j]
@@ -297,29 +399,48 @@ priv fn check_torrents(mut e: SwarmEngine, budget: u64) needs { std.sys.Fs, std.
             e.torrents[i].verified(piece)
         }
     }
+    true
+}
+
+// BEP 27. A magnet can turn out to be private in the middle of a lookup,
+// which would end by announcing us to the DHT.
+priv fn SwarmEngine.stop_stray_lookup(mut e: SwarmEngine) {
+    let .Some(hash) = e.dht.search else { return }
+    let wanted = match e.find(hash) {
+        .Some(i) => !e.torrents[i].private_swarm && !e.torrents[i].paused,
+        .None => false,
+    }
+    if !wanted { e.dht.cancel() }
 }
 
 pub fn SwarmEngine.step(mut e: SwarmEngine, mut net: Network, wait_ms: u64 = 5)
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { EngineError }
 {
     net.events.clear()
-    let _ = std.sys.Poll.wait(mut net.poll, mut net.events, .Some(wait_ms * 1000000)) ?? fail EngineError.Io
+    let wait = if e.hashing { 0u64 } else { wait_ms * 1000000 }
+    let _ = std.sys.Poll.wait(mut net.poll, mut net.events, .Some(wait)) ?? fail EngineError.Io
     let now = std.sys.Clock.now() / 1000000
+    net.recover(now)
+    net.mux.limit = net.capacity(e)
+    e.stop_stray_lookup()
     for event in net.events {
         if event.token.raw < 2 {
             net.incoming(mut e, now)
             break
         }
     }
-    for node in e.bootstrap_nodes { e.dht.bootstrap(net.socket, node, now) ?? continue }
-    e.bootstrap_nodes.clear()
-    e.dht.advance(net.socket, now) ?? ()
+    // One lost datagram must not leave the node without a DHT for good.
+    if now >= e.bootstrap_due && e.dht.routing_table_node_count() == 0 {
+        for node in e.bootstrap_nodes { e.dht.bootstrap(net.socket, node, now) ?? continue }
+        e.bootstrap_due = now + 15000
+    }
+    e.dht.advance(net.socket, now)
     let budget = DEFAULT_RING_BYTES
     for t in mut e.torrents {
-        t.peers.clear()
-        budget -= t.disk.used_bytes()
+        start_turn(mut t)
+        budget -= smaller(budget, t.disk.used_bytes())
     }
-    check_torrents(mut e, budget)
+    e.hashing = check_torrents(mut e, budget)
     for i in 0u64..e.torrents.len() {
         if e.torrents[i].paused { continue }
         let hash = e.torrents[i].hash.announce_hash()
@@ -329,18 +450,23 @@ pub fn SwarmEngine.step(mut e: SwarmEngine, mut net: Network, wait_ms: u64 = 5)
             e.torrents[i].dht_due = now + 600000
         }
         if e.torrents[i].checking > 0 || e.torrents[i].candidates.is_empty() ||
-            net.links.len() >= e.rates.limits.max_global_peers.to_u64() { continue }
+            net.links.len() >= net.capacity(e) { continue }
         let count = 0u32
         for link in net.links { if link.peer.target == .Some(hash) { count += 1 } }
         if count >= e.rates.limits.max_peers_per_torrent { continue }
         let endpoint = e.torrents[i].candidates.pop() ?? continue
         if e.rates.limits.utp_only { endpoint.transport = .Utp }
-        net.dial(mut e, endpoint, hash, now) ?? continue
+        let private_swarm = e.torrents[i].private_swarm
+        net.dial(mut e, endpoint, hash, private_swarm, now) ?? {
+            // Out of descriptors. That says nothing about this peer.
+            if net.links.len() >= net.capacity(e) { push_candidate(mut e.torrents[i], endpoint) }
+            continue
+        }
     }
     let i = 0u64
     while i < net.links.len() {
         if (e.rates.limits.utp_only && net.links[i].fd.is_some()) ||
-            i >= e.rates.limits.max_global_peers.to_u64() {
+            i >= net.capacity(e) {
             net.drop_peer(mut e, i, now)
             continue
         }
