@@ -46,7 +46,9 @@ priv fn launch() -> u8
     provide { leech.core.LeechSession.Mock(shared) } {
         let state = leech.ui.UiState.new()
         prepare(mut state, o)
-        if o.out == "" { run_window(move state, o) } else { render_png(move state, o) }
+        if o.record_demo != "" { record_demo(move state, o) }
+        else if o.out == "" { run_window(move state, o) }
+        else { render_png(move state, o) }
     }
 }
 

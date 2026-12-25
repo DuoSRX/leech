@@ -10,6 +10,7 @@ pub const USAGE: str = """
     leech --headless-render OUT.png [--mock | --torrent FILE] [--width 1440]
           [--height 900] [--scale 1|2] [--tab swarm|pieces|files|peers|trackers]
           [--modal magnet|magnet-empty] [--select INDEX]
+    leech --record-demo FRAMES_DIR [--width 1440] [--height 900] [--scale 1|2]
 
     Shared options include --preset stealth|open-vein|donor and --peer-port PORT.
     Use wss:// or https:// for remote connections over untrusted networks.
@@ -30,6 +31,7 @@ pub struct Options {
     pub timeout: u64 = 120
     pub config: leech.engine.DaemonConfig = leech.engine.DaemonConfig { port: 7878, peer_port: 0, web_dir: .Some("./web") }
     pub out: str = ""
+    pub record_demo: str = ""
     pub width: u32 = 1440u32
     pub height: u32 = 900u32
     pub scale: u32 = 1u32
@@ -115,6 +117,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
             o.config.port = number(flag, pair.after, 1, 65535)?.to_u16()
         }
         else if flag == "--headless-render" { o.out = move value }
+        else if flag == "--record-demo" { o.record_demo = move value; o.mock = true }
         else if flag == "--width" { o.width = number(flag, value, 640u64, 7_680u64)?.to_u32() }
         else if flag == "--height" { o.height = number(flag, value, 480u64, 4_320u64)?.to_u32() }
         else if flag == "--scale" { o.scale = number(flag, value, 1u64, 2u64)?.to_u32() }
@@ -129,7 +132,10 @@ pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
         }
         else { fail BadOption.Unknown { flag } }
     }
-    if (o.download && (o.daemon || o.out != "" || o.mock)) || (o.daemon && (o.out != "" || o.mock)) {
+    if (o.download && (o.daemon || o.out != "" || o.record_demo != "" || o.mock))
+        || (o.daemon && (o.out != "" || o.record_demo != "" || o.mock))
+        || (o.out != "" && o.record_demo != "")
+    {
         fail BadOption.Invalid { flag: "mode", value: "conflicting options" }
     }
     if o.download && !args.contains("--out") { fail BadOption.Missing { flag: "--out" } }

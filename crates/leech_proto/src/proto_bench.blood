@@ -1,0 +1,109 @@
+namespace leech.proto
+
+priv fn sample_bencode_torrent(piece_count: u64) -> Vec<u8> {
+    let pieces = Vec.filled(piece_count * 20u64, 0x5au8)
+    let info = BVal.Dict([
+        (b"length".to_vec(), BVal.Int((piece_count * 262144u64).to_i64())),
+        (b"name".to_vec(), BVal.Bytes(b"debian-13.8.0-arm64-netinst.iso".to_vec())),
+        (b"piece length".to_vec(), BVal.Int(262144i64)),
+        (b"pieces".to_vec(), BVal.Bytes(move pieces)),
+    ])
+    let root = BVal.Dict([
+        (b"announce".to_vec(), BVal.Bytes(b"http://bttracker.debian.org:6969/announce".to_vec())),
+        (b"info".to_vec(), move info),
+    ])
+    bencode(root) ?? []
+}
+
+pub fn bench_bencode_decode_2814_pieces(mut b: std.perf.Bencher) -> u64 {
+    let raw = sample_bencode_torrent(2814u64)
+    assert raw.len() > 56000u64
+    let acc: u64 = 0u64
+    while b.step() {
+        let v = bdecode(raw.view_of()) ?? BVal.Int(0i64)
+        let n: u64 = match v {
+            .Dict(entries) => entries.len(),
+            _ => 0u64,
+        }
+        acc = acc + n
+    }
+    acc
+}
+
+pub fn bench_sha1_verify_256k_piece(mut b: std.perf.Bencher) -> u64 {
+    let piece = Vec.filled(262144u64, 0x3cu8)
+    let expected = std.crypto.sha1(piece.view_of())
+    let acc: u64 = 0u64
+    while b.step() {
+        if verify_piece_v1(piece.view_of(), expected) {
+            acc = acc + 1u64
+        }
+    }
+    acc
+}
+
+pub fn bench_sha256_merkle_256k_piece(mut b: std.perf.Bencher) -> u64 {
+    let piece = Vec.filled(262144u64, 0x7eu8)
+    let expected = compute_merkle_root_v2(piece.view_of(), 262144u32)
+    let acc: u64 = 0u64
+    while b.step() {
+        if verify_piece_v2(piece.view_of(), 262144u32, expected) {
+            acc = acc + 1u64
+        }
+    }
+    acc
+}
+
+pub fn bench_peer_wire_decode_16k_piece(mut b: std.perf.Bencher) -> u64 {
+    let block = Vec.filled(16384u64, 0x42u8)
+    let frame = encode_message(WireMessage.Piece { piece: 12u32, offset: 32768u32, data: move block }) ?? []
+    assert frame.len() == 16397u64
+    let acc: u64 = 0u64
+    while b.step() {
+        let m = decode_message(frame.view_of()) ?? WireMessage.KeepAlive
+        let n: u64 = match m {
+            .Piece { data, .. } => data.len(),
+            _ => 0u64,
+        }
+        acc = acc + n
+    }
+    acc
+}
+
+pub fn bench_picker_rarest_first_1024_pieces(mut b: std.perf.Bencher) -> u64 {
+    let files: Vec<leech.core.FileMeta> = [
+        leech.core.FileMeta { index: 0u32, path: "iso.bin", length: 1024u64 * 262144u64, offset: 0u64 },
+    ]
+    let picker = Picker.new(files.view_of(), 262144u32) ?? return 0u64
+    let have = Bitfield.new(1024u32)
+    let peer_have = Bitfield.new(1024u32)
+    let avail = Availability.new(1024u32)
+    for i in 0u32..1024u32 {
+        peer_have.set(i)
+    }
+    avail.add_bitfield(peer_have)
+    let acc: u64 = 0u64
+    while b.step() {
+        let got: u64 = 0u64
+        for _ in 0u64..16u64 {
+            if picker.pick(1u32, have, peer_have, avail, PickMode.RarestFirst).is_some() {
+                got = got + 1u64
+            }
+        }
+        acc = acc + got
+        picker.release_peer(1u32)
+    }
+    acc
+}
+
+test "proto bench fixtures decode cleanly" {
+    let raw = sample_bencode_torrent(2814u64)
+    assert raw.len() > 56000u64
+    let v = bdecode(raw.view_of())?
+    assert v is .Dict(_)
+    let block = Vec.filled(16384u64, 0x42u8)
+    let frame = encode_message(WireMessage.Piece { piece: 12u32, offset: 32768u32, data: move block })?
+    assert frame.len() == 16397u64
+    let msg = decode_message(frame.view_of())?
+    assert msg is .Piece { piece: 12u32, offset: 32768u32, .. }
+}

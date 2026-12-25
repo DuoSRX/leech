@@ -554,16 +554,21 @@ priv fn step_torrents(mut list: Vec<MockTorrent>, dt_ms: u32, seq: u64) -> (u64,
             }
             t.uploaded_bytes = t.uploaded_bytes + delta_up
 
-            // Advance one verifying piece -> verified, and one requested -> verifying
-            let promoted: bool = false
+            // Advance verifying -> verified, requested -> verifying, missing -> requested
+            // so live previews keep pulsing continuously without starving the glow.
+            let promoted_verifying: bool = false
+            let promoted_requested: bool = false
             for i in 0u64..t.piece_states.len() {
                 let st = t.piece_states[i]
-                if !promoted && st == 3u8 {
+                if !promoted_verifying && st == 3u8 {
                     t.piece_states[i] = 4u8
                     verified_delta = verified_delta + 1u32
-                    promoted = true
-                } else if promoted && st == 1u8 {
+                    promoted_verifying = true
+                } else if !promoted_requested && st == 1u8 {
                     t.piece_states[i] = 3u8
+                    promoted_requested = true
+                } else if promoted_requested && st == 0u8 {
+                    t.piece_states[i] = 1u8
                     break
                 }
             }
