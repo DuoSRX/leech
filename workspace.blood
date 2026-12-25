@@ -2,7 +2,9 @@ Workspace {
     members: [
         "crates/leech_core",
         "crates/leech_proto",
-        "crates/leech_engine"
+        "crates/leech_engine",
+        "crates/leech_ui",
+        "crates/leech_preview"
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] },

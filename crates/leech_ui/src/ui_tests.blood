@@ -1,0 +1,402 @@
+/// Headless interaction and layout tests: a `ui.Scene` over the mock engine, driven by the same
+/// pointer and key events a window would deliver.
+namespace leech.ui
+
+priv const W: f32 = 1440.0
+priv const H: f32 = 900.0
+
+/// A host in miniature: the deck, an engine, and a record of what the deck asked for.
+priv struct Rig {
+    ui: UiState
+    engine: leech.core.MockSwarm
+    sent: Vec<leech.core.UiCommand> = []
+}
+
+priv fn rig() -> Rig {
+    let engine = leech.core.MockSwarm.new()
+    let state = UiState.new()
+    state.ingest(engine.snapshot())
+    Rig { ui: move state, engine: move engine }
+}
+
+priv fn rig_draw(r: Rig, mut v: ui.View<UiMsg>) { draw(r.ui, mut v) }
+
+priv fn rig_on(mut r: Rig, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>) -> ui.Cmds<UiMsg> {
+    if update(mut r.ui, move msg, mut cmds) is .Some(cmd) {
+        r.sent.push(cmd.clone())
+        let trouble = try { r.engine.apply(cmd.clone())?; "" } catch { e => trouble_text(e) }
+        r.ui.report(trouble)
+        r.ui.ingest(r.engine.snapshot())
+    }
+    cmds
+}
+
+priv fn scene(r: Rig, w: f32, h: f32) -> ui.Scene<UiMsg> {
+    let s = ui.Scene.open<UiMsg>(1024, w, h)
+    step(mut s, r)
+    s
+}
+
+priv fn step(mut s: ui.Scene<UiMsg>, r: Rig) {
+    let shell = ui.FakeShell {}
+    let _ = s.step_with(r, mut shell, ui.OutlineText {}, rig_draw)
+}
+
+/// Presses and releases at the middle of `id`, then lays out the result.
+priv fn click(mut s: ui.Scene<UiMsg>, mut r: Rig, id: ui.Id) -> bool {
+    let .Some(at) = s.rect_of(id) else { return false }
+    let x = at.x + at.w * 0.5
+    let y = at.y + at.h * 0.5
+    s.input_with(mut r, ui.Input.Down { x, y }, rig_draw, rig_on)
+    s.input_with(mut r, ui.Input.Up { x, y }, rig_draw, rig_on)
+    step(mut s, r)
+    true
+}
+
+priv fn deck_id() -> ui.Id { ui.key("leech").child("deck") }
+priv fn top_id() -> ui.Id { deck_id().child("top") }
+priv fn queue_id() -> ui.Id { deck_id().child("body").child("queue") }
+priv fn inspector_id() -> ui.Id { deck_id().child("body").child("inspector") }
+priv fn dialog_id() -> ui.Id { ui.key("leech").child("magnet").child("center").child("middle").child("panel") }
+
+priv fn shown(r: Rig) -> Model fails { std.NotFound } {
+    let .Some(m) = r.ui.model else { fail std.NotFound {} }
+    m.clone()
+}
+
+priv fn inspected(r: Rig) -> Inspector fails { std.NotFound } {
+    let .Some(m) = r.ui.model else { fail std.NotFound {} }
+    let .Some(i) = m.inspector else { fail std.NotFound {} }
+    i.clone()
+}
+
+test "clicking a tab shows its panel" {
+    let r = rig()
+    let s = scene(r, W, H)
+    let panels: [(Tab, str); 5] = [(Tab.Pieces, "pieces"), (Tab.Files, "files"), (Tab.Peers, "peers"), (Tab.Trackers, "trackers"), (Tab.Swarm, "swarm")]
+    for p in panels {
+        let ix: u64 = 0
+        for k in 0u64..TABS.len() { if TABS[k] == p.0 { ix = k } }
+        assert click(mut s, mut r, inspector_id().child("tabs").index(ix))
+        assert r.ui.tab == p.0
+        assert s.rect_of(inspector_id().child("panel").child(p.1)) is .Some(_)
+    }
+    assert r.sent.len() == 0u64
+}
+
+test "flow presets send their command and light up once the engine agrees" {
+    let r = rig()
+    let s = scene(r, W, H)
+    let presets: [(u64, leech.core.FlowPreset); 3] = [(0u64, leech.core.FlowPreset.Stealth), (2u64, leech.core.FlowPreset.Donor), (1u64, leech.core.FlowPreset.OpenVein)]
+    for p in presets {
+        assert click(mut s, mut r, top_id().child("presets").index(p.0))
+        assert r.sent[r.sent.len() - 1u64] == leech.core.UiCommand.SetFlowPreset { preset: p.1 }
+        let m = shown(r)?
+        assert m.preset == p.1
+    }
+    assert r.sent.len() == 3u64
+}
+
+test "the host switcher moves the whole deck to the seedbox" {
+    let r = rig()
+    let s = scene(r, W, H)
+    assert click(mut s, mut r, top_id().child("hosts").index(1u64))
+    assert r.sent[0u64] == leech.core.UiCommand.SwitchHost { host_id: "seedbox-hel1" }
+    let m = shown(r)?
+    assert m.hosts[1u64].active && !m.hosts[0u64].active
+    assert m.cards.len() == 2u64
+    // Already there: nothing to ask for.
+    assert click(mut s, mut r, top_id().child("hosts").index(1u64))
+    assert r.sent.len() == 1u64
+}
+
+test "filters narrow the queue without touching the engine" {
+    let r = rig()
+    let s = scene(r, W, H)
+    let m = shown(r)?
+    let seeding: u64 = 0
+    let streaming: u64 = 0
+    for c in m.cards {
+        if c.status is .Seeding { seeding = c.key }
+        if c.status is .Streaming { streaming = c.key }
+    }
+    let list = queue_id().child("list")
+    assert s.rect_of(list.child("card").index(seeding)) is .Some(_)
+    assert click(mut s, mut r, queue_id().child("filters").index(3u64))
+    assert r.ui.filter == Filter.Seeding
+    assert s.rect_of(list.child("card").index(seeding)) is .Some(_)
+    assert s.rect_of(list.child("card").index(streaming)) is .None
+    assert click(mut s, mut r, queue_id().child("filters").index(0u64))
+    assert s.rect_of(list.child("card").index(streaming)) is .Some(_)
+    assert r.sent.len() == 0u64
+}
+
+test "the magnet dialog opens, refuses junk, accepts the sample and closes" {
+    let r = rig()
+    let s = scene(r, W, H)
+    assert s.rect_of(dialog_id()) is .None
+    assert click(mut s, mut r, top_id().child("add_magnet"))
+    assert r.ui.magnet.open
+    assert s.rect_of(magnet_field_id()) is .Some(_)
+    let actions = dialog_id().child("actions")
+
+    // Empty and malformed drafts keep the dialog open and send nothing.
+    assert click(mut s, mut r, actions.child("add"))
+    assert r.ui.magnet.open && r.sent.len() == 0u64
+    r.ui.magnet.uri = "https://example.org/file.torrent"
+    s.invalidate()
+    step(mut s, r)
+    assert click(mut s, mut r, actions.child("add"))
+    assert r.ui.magnet.open && r.sent.len() == 0u64
+
+    assert click(mut s, mut r, dialog_id().child("hint").child("sample"))
+    assert r.ui.magnet.uri == SAMPLE_MAGNET
+    assert click(mut s, mut r, dialog_id().child("stream").child("switch").child("action"))
+    assert r.ui.magnet.sequential
+    assert click(mut s, mut r, actions.child("add"))
+    assert r.sent[0u64] == leech.core.UiCommand.AddMagnet { uri: SAMPLE_MAGNET, save_dir: .None, sequential: true }
+    assert !r.ui.magnet.open
+    assert s.rect_of(dialog_id()) is .None
+    let m = shown(r)?
+    assert m.cards.len() == 5u64
+}
+
+test "typing, Enter and Escape work in the magnet dialog" {
+    let r = rig()
+    let s = scene(r, W, H)
+    assert click(mut s, mut r, top_id().child("add_magnet"))
+    s.input_with(mut r, ui.Input.Focus { id: magnet_field_id() }, rig_draw, rig_on)
+    s.input_with(mut r, ui.Input.Commit { text: "magnet:?xt=urn:btih:abc" }, rig_draw, rig_on)
+    step(mut s, r)
+    assert r.ui.magnet.uri == "magnet:?xt=urn:btih:abc"
+    s.input_with(mut r, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, rig_draw, rig_on)
+    step(mut s, r)
+    assert !r.ui.magnet.open
+    // The draft survives, so reopening picks up where it was left.
+    assert click(mut s, mut r, top_id().child("add_magnet"))
+    assert r.ui.magnet.uri == "magnet:?xt=urn:btih:abc"
+    s.input_with(mut r, ui.Input.Focus { id: magnet_field_id() }, rig_draw, rig_on)
+    s.input_with(mut r, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }, rig_draw, rig_on)
+    assert r.sent.len() == 1u64
+    assert !r.ui.magnet.open
+}
+
+test "a click outside the magnet dialog closes it and reaches nothing behind it" {
+    let r = rig()
+    let s = scene(r, W, H)
+    assert click(mut s, mut r, top_id().child("add_magnet"))
+    // The Donor preset sits under the scrim here.
+    assert click(mut s, mut r, top_id().child("presets").index(2u64))
+    assert !r.ui.magnet.open
+    assert r.sent.len() == 0u64
+}
+
+test "selecting a transfer and its action buttons reach the engine" {
+    let r = rig()
+    let s = scene(r, W, H)
+    let m = shown(r)?
+    let key = m.cards[1u64].key
+    let info_hash = m.cards[1u64].info_hash.clone()
+    assert click(mut s, mut r, queue_id().child("list").child("card").index(key))
+    assert r.sent[0u64] == leech.core.UiCommand.SelectTorrent { info_hash: info_hash.clone() }
+    assert inspected(r)?.key == key
+
+    let actions = inspector_id().child("header").child("actions")
+    assert click(mut s, mut r, actions.child("pause"))
+    assert r.sent[1u64] == leech.core.UiCommand.Pause { info_hash: info_hash.clone() }
+    assert inspected(r)?.status is .Paused
+    assert click(mut s, mut r, actions.child("pause"))
+    assert r.sent[2u64] == leech.core.UiCommand.Resume { info_hash: info_hash.clone() }
+    assert click(mut s, mut r, actions.child("reannounce"))
+    assert r.sent[3u64] == leech.core.UiCommand.Reannounce { info_hash: info_hash.clone() }
+    assert click(mut s, mut r, actions.child("recheck"))
+    assert r.sent[4u64] == leech.core.UiCommand.Recheck { info_hash: info_hash.clone() }
+}
+
+test "file priority cycles through all five levels" {
+    let r = rig()
+    r.ui.tab = Tab.Files
+    let s = scene(r, W, H)
+    let button = inspector_id().child("panel").child("files").child("rows").child("file").index(0u64).child("priority")
+    let start = inspected(r)?.files[0u64].priority
+    let want = start
+    for _ in 0u64..5u64 {
+        want = next_priority(want)
+        assert click(mut s, mut r, button)
+        assert inspected(r)?.files[0u64].priority == want
+    }
+    assert want == start
+    assert r.sent.len() == 5u64
+}
+
+test "the sequential switch and scrubber drive the playhead" {
+    let r = rig()
+    r.ui.tab = Tab.Pieces
+    let s = scene(r, W, H)
+    let bar = inspector_id().child("panel").child("pieces").child("sequential")
+    let was = inspected(r)?.sequential
+    assert click(mut s, mut r, bar.child("head").child("switch").child("action"))
+    assert inspected(r)?.sequential == !was
+
+    let .Some(track) = s.rect_of(bar.child("seek").child("scrub")) else { fail std.NotFound {} }
+    let y = track.y + track.h * 0.5
+    s.input_with(mut r, ui.Input.Down { x: track.x + track.w * 0.25, y }, rig_draw, rig_on)
+    s.input_with(mut r, ui.Input.Move { x: track.x + track.w * 0.5, y }, rig_draw, rig_on)
+    s.input_with(mut r, ui.Input.Up { x: track.x + track.w * 0.5, y }, rig_draw, rig_on)
+    let last = r.sent[r.sent.len() - 1u64].clone()
+    let .SetSequential { info_hash: _, enabled, playhead_piece } = last else { fail std.NotFound {} }
+    assert enabled
+    let piece = playhead_piece ?? 0u32
+    assert piece >= 126u32 && piece <= 129u32
+}
+
+/// Every tab, plain and under the dialog, at the smallest supported window, the design size and a
+/// large display. `OutlineText` sets every glyph wider than the real face, so this is the harsh case.
+test "no layout findings at any supported size" {
+    let sizes: [(f32, f32); 3] = [(1180.0, 760.0), (W, H), (1920.0, 1200.0)]
+    for size in sizes {
+        for tab in TABS {
+            for open in [false, true] {
+                let r = rig()
+                r.ui.tab = tab
+                r.ui.magnet.open = open
+                let s = scene(r, size.0, size.1)
+                for f in ui.lint_layout(s, ui.LayoutLintConfig {}) {
+                    std.r#test.fail_msg("${size.0}x${size.1} ${tab.label()}: ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h}")
+                }
+                let .Some(foot) = s.rect_of(deck_id().child("footer")) else { fail std.NotFound {} }
+                assert (foot.y + foot.h - size.1).abs() < 0.5
+            }
+        }
+    }
+}
+
+priv fn rebuild_allocs(mut s: ui.Scene<UiMsg>, r: Rig) -> u64 {
+    // The first rebuilds size the retained buffers; after that nothing should grow.
+    for _ in 0u64..3u64 {
+        s.invalidate()
+        step(mut s, r)
+    }
+    let before = std.perf.heap_allocs()
+    for _ in 0u64..4u64 {
+        s.invalidate()
+        step(mut s, r)
+    }
+    std.perf.heap_allocs() - before
+}
+
+test "a warm redraw allocates nothing on any tab" {
+    for tab in TABS {
+        let r = rig()
+        r.ui.tab = tab
+        let s = scene(r, W, H)
+        let n = rebuild_allocs(mut s, r)
+        if n != 0u64 { std.r#test.fail_msg("${tab.label()} allocated $n times over four redraws") }
+        assert n == 0u64
+    }
+}
+
+test "the node count stays flat across redraws and snapshots" {
+    let r = rig()
+    let s = scene(r, W, H)
+    let before = s.node_count()
+    for _ in 0u64..8u64 {
+        r.ui.ingest(r.engine.snapshot())
+        s.invalidate()
+        step(mut s, r)
+    }
+    assert s.node_count() == before
+}
+
+test "the deck waits politely before the first snapshot" {
+    let r = Rig { ui: UiState.new(), engine: leech.core.MockSwarm.new() }
+    let s = scene(r, W, H)
+    assert s.rect_of(ui.key("leech").child("waiting")) is .Some(_)
+    assert s.rect_of(deck_id()) is .None
+}
+
+test "numbers read the way people say them" {
+    assert rate_text(28_400_000u64) == "28.4 MB/s"
+    assert rate_text(880_000u64) == "880 KB/s"
+    assert size_text(137_000_000_000u64) == "137 GB"
+    assert mib_text(16_777_216u64) == "16 MiB"
+    assert count_text(9_149u64) == "9,149"
+    assert count_text(1_000_007u64) == "1,000,007"
+    assert eta_text(.Some(131u64)) == "2 min 11 s"
+    assert eta_text(.Some(90_000u64)) == "1 d 1 h"
+    assert permille_text(621u64) == "62.1%"
+    assert ratio_text(0.0) == "0.00" && ratio_text(1.076) == "1.08"
+}
+
+test "long names end in an ellipsis on a character boundary" {
+    let cut = fit_text("Séance de cinéma — édition intégrale restaurée", 13.0, 120.0)
+    assert std.text.ends_with(cut, "…")
+    assert std.text.len(cut) < 30u64
+    assert fit_text("short", 13.0, 120.0) == "short"
+}
+
+test "magnet checks tell v1, v2 and missing hashes apart" {
+    assert check_magnet("  ") == MagnetCheck.Empty
+    assert check_magnet("http://x") == MagnetCheck.NotMagnet
+    assert check_magnet("magnet:?dn=x") == MagnetCheck.NoHash
+    assert check_magnet(SAMPLE_MAGNET) == MagnetCheck.V1
+    assert check_magnet("magnet:?xt=urn:btmh:1220aa") == MagnetCheck.V2
+}
+
+test "piece grids fill the box they are given" {
+    let small = cell_grid(256u64, 972.0, 290.0)
+    assert small.cols * small.rows >= 256u64
+    assert small.pitch * small.rows.to_f32() <= 290.5
+    assert small.pitch * small.cols.to_f32() <= 972.5
+    let huge = cell_grid(9_149u64, 972.0, 290.0)
+    assert huge.cols * huge.rows >= 9_149u64
+    assert huge.pitch * huge.rows.to_f32() <= 290.5
+}
+
+priv fn crowd(per_side: u64) -> Vec<PeerRow> {
+    let peers: Vec<PeerRow> = []
+    for i in 0u64..per_side * 2u64 {
+        peers.push(PeerRow {
+            addr: "10.0.0.$i:6881"
+            client: "Leech 0.1"
+            country: "DE"
+            utp: true
+            is_seed: i < per_side
+            down_bps: if i < per_side { 9_000_000u64 } else { 0u64 }
+            up_bps: if i < per_side { 0u64 } else { 9_000_000u64 }
+            down: ""
+            up: ""
+            percent: "50%"
+            milli: 500
+            rtt: ""
+            in_flight: ""
+            caption: ""
+        })
+    }
+    peers
+}
+
+test "a full swarm fits the stroke budget of every canvas layer" {
+    let peers = crowd(MAX_VESSELS + 3u64)
+    let r = roster_of(peers)
+    assert r.left_n == MAX_VESSELS && r.right_n == MAX_VESSELS
+    assert r.left_all == MAX_VESSELS + 3u64 && r.right_all == MAX_VESSELS + 3u64
+    let f = field_of(1059.0, 446.0)
+    let box = ui.Rect.new(0.0, 0.0, f.w, f.h)
+    // A canvas silently drops whatever lands past CTX_STROKES, so each layer must stop short of it.
+    let c = ui.canvas.Ctx.new(box, 0u64)
+    paint_vessels(mut c, f, .Left, peers, r.left, r.left_n, r.venous_left)
+    paint_vessels(mut c, f, .Right, peers, r.right, r.right_n, true)
+    let vessel_strokes = c.len()
+    assert vessel_strokes > 0u64 && vessel_strokes < ui.canvas.CTX_STROKES
+    c.begin()
+    paint_pulses(mut c, f, .Left, peers, r.left, r.left_n, r.venous_left)
+    paint_pulses(mut c, f, .Right, peers, r.right, r.right_n, true)
+    let pulse_strokes = c.len()
+    assert pulse_strokes > 0u64 && pulse_strokes < ui.canvas.CTX_STROKES
+    c.begin()
+    paint_nodes(mut c, f, .Left, peers, r.left, r.left_n, r.venous_left)
+    paint_nodes(mut c, f, .Right, peers, r.right, r.right_n, true)
+    let node_strokes = c.len()
+    assert node_strokes > 0u64 && node_strokes < ui.canvas.CTX_STROKES
+}
