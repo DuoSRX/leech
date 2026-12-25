@@ -1,0 +1,25 @@
+/// Interactive window over the selected session.
+namespace leech.app
+
+pub fn run_window(move state: leech.ui.UiState, o: Options) -> u8 needs { ui.WindowHost, leech.core.LeechSession } {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(o.width.to_f32(), o.height.to_f32())
+            min: .Some(ui.app.Size.new(1180.0, 760.0))
+        }
+    }
+    let r = ui.app.Runner.open<ui.app.Main, leech.ui.UiMsg>()
+    defer r.close()
+    while (r.next(
+        mut state,
+        |_s, mut sh| {
+            sh.window_with(ui.app.MAIN, "Leech", spec)
+            sh.every("engine", std.time.millis(TICK_MS.to_i64()), leech.ui.UiMsg.Tick { dt_ms: TICK_MS })
+        },
+        |_id, s, mut v| { leech.ui.draw(s, mut v) },
+        |mut s, move msg, mut cmds| {
+            if leech.ui.update(mut s, move msg, mut cmds) is .Some(cmd) { dispatch(mut s, cmd.clone()) }
+        },
+    )) {}
+    0u8
+}

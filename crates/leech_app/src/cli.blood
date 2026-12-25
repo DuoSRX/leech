@@ -1,0 +1,96 @@
+namespace leech.app
+
+/// Install startup transfers synchronously, so malformed inputs fail before any
+/// listener opens and the very first UI frame includes the selected torrent.
+priv fn configured(o: Options) -> leech.engine.SwarmEngine
+    needs { std.sys.Random, std.sys.Fs } fails { leech.engine.EngineError }
+{
+    let e = leech.engine.SwarmEngine.new(o.config.save_dir)?
+    if o.preset is .Some(preset) { e.apply(.SetFlowPreset { preset })? }
+    if o.source != "" {
+        if std.text.starts_with(o.source, "magnet:?") {
+            let _ = e.add_magnet(o.source, o.config.save_dir, o.sequential)?
+        } else {
+            let raw = std.sys.Fs.read(o.source) ?? fail leech.engine.EngineError.Io
+            let _ = e.add_torrent(raw, o.config.save_dir, o.sequential)?
+        }
+    }
+    e
+}
+
+priv fn swarm(move engine: leech.engine.SwarmEngine, config: leech.engine.DaemonConfig, handle: leech.engine.EngineHandle)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random,
+        std.sys.TlsRoots, std.tasks.Tasks } fails { leech.engine.EngineError }
+{
+    defer handle.shutdown()
+    for host in config.bootstrap {
+        let url = http.parse_url("http://${host}") ?? fail leech.engine.EngineError.Protocol
+        let ips = std.sys.Dns.resolve(url.host) ?? continue
+        for ip in ips {
+            let value = std.sys.IpAddr.parse(ip) ?? continue
+            engine.bootstrap(std.sys.SocketAddr.from_ip(value, url.port))
+            break
+        }
+    }
+    engine.run(std.sys.SocketAddr.from_ip(config.peer_ip, config.peer_port), handle)?
+}
+
+@derive(std.Json)
+priv struct Stats {
+    elapsed_ms: u64
+    done_bytes: u64
+    total_bytes: u64
+    verified_pieces: u32
+    piece_count: u32
+    verified_bytes_per_sec: u64
+    down_bps: u64
+    up_bps: u64
+    peers: u32
+    rss_bytes: u64
+    cpu_pct: f64
+    complete: bool
+}
+
+priv fn benchmark(o: Options, handle: leech.engine.EngineHandle, stop: std.tasks.CancelSource) -> u8
+    needs { std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio, std.sys.Fs }
+{
+    let start = std.sys.Clock.now()
+    let cpu = std.sys.HostTelemetry.sample().proc_cpu_ns
+    let previous = start
+    let report = start
+    while !stop.is_cancelled() {
+        let snap = handle.snapshot()
+        let now = std.sys.Clock.now()
+        let elapsed = (now - start) / 1000000
+        let expired = elapsed >= o.timeout * 1000
+        if !snap.torrents.is_empty() {
+            let t = snap.torrents[0]
+            let complete = t.status is .Seeding && t.piece_count > 0 && t.verified_pieces == t.piece_count && t.done_bytes == t.total_bytes
+            if now >= report || complete || expired || t.status is .Error {
+                let current = std.sys.HostTelemetry.sample().proc_cpu_ns
+                let stats = Stats { elapsed_ms: elapsed, done_bytes: t.done_bytes, total_bytes: t.total_bytes,
+                    verified_bytes_per_sec: (t.done_bytes.to_f64() * 1000.0 / std.num.max<u64>(elapsed, 1).to_f64()).to_u64(),
+                    verified_pieces: t.verified_pieces, piece_count: t.piece_count, down_bps: t.down_bps,
+                    up_bps: t.up_bps, peers: t.connected_peers, rss_bytes: std.perf.rss_bytes() ?? 0,
+                    cpu_pct: current.saturating_sub(cpu).to_f64() * 100.0 / std.num.max<u64>(1, now - previous).to_f64(),
+                    complete }
+                say("${elapsed} ms  ${t.done_bytes}/${t.total_bytes} bytes  SHA ${t.verified_pieces}/${t.piece_count}  ${t.down_bps} B/s  verified ${stats.verified_bytes_per_sec} B/s  ${t.connected_peers} peers  RSS ${stats.rss_bytes} bytes  CPU ${stats.cpu_pct}%")
+                cpu = current
+                previous = now
+                report = now + 1000000000
+                if o.stats != "" {
+                    let data = std.json.encode(stats)
+                    std.sys.Fs.write_atomic(o.stats, std.bytes.of_str(data)) ?? {
+                        std.sys.Stdio.eprintln("Cannot write ${o.stats}")
+                        return 1
+                    }
+                }
+                if complete { return 0 }
+                if t.status is .Error { std.sys.Stdio.eprintln(t.error_message.unwrap_or("Download failed")); return 1 }
+            }
+        }
+        if expired { std.sys.Stdio.eprintln("Download timed out"); return 124 }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    1
+}

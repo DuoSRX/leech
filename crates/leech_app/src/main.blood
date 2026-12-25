@@ -1,0 +1,159 @@
+namespace leech.app
+
+fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.sys.HostTelemetry.Live, ui.WindowHost, std.tasks.Tasks = std.tasks.PoolTasks } {
+        launch()
+    }
+}
+
+priv fn launch() -> u8
+    needs { std.sys.Env, std.sys.HostTelemetry, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, ui.WindowHost }
+{
+    let o = try { parse_options(std.os.args())? } catch {
+        e => {
+            std.sys.Stdio.eprintln("leech: ${e.message()}\n\n$USAGE")
+            return 2u8
+        }
+    }
+    if o.help {
+        std.sys.Stdio.eprintln(USAGE)
+        return 0u8
+    }
+    if !o.mock {
+        let engine = configured(o) ?? {
+            std.sys.Stdio.eprintln("Could not initialize engine or load torrent")
+            return 1
+        }
+        if o.daemon {
+            run_daemon(o.config, move engine) ?? {
+                std.sys.Stdio.eprintln("Daemon failed to start or serve")
+                return 1
+            }
+            return 0
+        }
+        let state = leech.ui.UiState.new()
+        state.ingest(engine.snapshot(std.sys.Clock.now() / 1000000))
+        decorate(mut state, o)
+        if o.out != "" {
+            if o.select is .Some(ix) && ix != 0 { return 2 }
+            return render_png(move state, o)
+        }
+        return live(move engine, move state, o)
+    }
+    let shared = std.sync.Shared.new_mutex(leech.core.MockSwarm.new())
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { leech.core.LeechSession.Mock(shared) } {
+        let state = leech.ui.UiState.new()
+        prepare(mut state, o)
+        if o.out == "" { run_window(move state, o) } else { render_png(move state, o) }
+    }
+}
+
+/// Sends one command and shows the engine's answer: the new snapshot, or why it refused.
+pub fn dispatch(mut state: leech.ui.UiState, move cmd: leech.core.UiCommand) needs { leech.core.LeechSession } {
+    if cmd is .Tick { .. } {
+        leech.core.LeechSession.dispatch(move cmd) ?? ()
+        refresh(mut state)
+        return
+    }
+    let trouble = try {
+        leech.core.LeechSession.dispatch(move cmd)?
+        ""
+    } catch { e => leech.ui.trouble_text(e) }
+    state.report(trouble)
+    refresh(mut state)
+}
+
+/// Pulls the latest snapshot, if the engine has one.
+pub fn refresh(mut state: leech.ui.UiState) needs { leech.core.LeechSession } {
+    let snap: Option<leech.core.UiSnapshot> = try { leech.core.LeechSession.poll_snapshot()? } catch {
+        e => {
+            state.report(leech.ui.trouble_text(e))
+            return
+        }
+    }
+    if snap is .Some(s) { state.ingest(s) }
+}
+
+/// Puts the deck in the state the options ask for, through the same commands a person would send.
+priv fn prepare(mut state: leech.ui.UiState, o: Options) needs { leech.core.LeechSession } {
+    if o.host != "" { dispatch(mut state, leech.core.UiCommand.SwitchHost { host_id: o.host.clone() }) }
+    if o.preset is .Some(p) { dispatch(mut state, leech.core.UiCommand.SetFlowPreset { preset: p }) }
+    // A couple of engine steps, so rates and verification are visibly under way.
+    for _ in 0u64..2u64 { dispatch(mut state, leech.core.UiCommand.Tick { dt_ms: TICK_MS }) }
+    if o.select is .Some(ix) {
+        let hash: Option<str> = if state.model is .Some(m) { if ix < m.cards.len() { .Some(m.cards[ix].info_hash.clone()) } else { .None } } else { .None }
+        if hash is .Some(info_hash) { dispatch(mut state, leech.core.UiCommand.SelectTorrent { info_hash: info_hash.clone() }) }
+    }
+    decorate(mut state, o)
+}
+
+priv fn decorate(mut state: leech.ui.UiState, o: Options) {
+    state.tab = o.tab
+    match o.modal {
+        .None => {},
+        .MagnetEmpty => state.magnet.open = true,
+        .Magnet => {
+            state.magnet.open = true
+            state.magnet.uri = leech.ui.SAMPLE_MAGNET
+            state.magnet.sequential = true
+        },
+    }
+}
+
+/// How often the mock engine advances and the deck takes a new snapshot.
+pub const TICK_MS: u32 = 250u32
+
+priv fn live(move engine: leech.engine.SwarmEngine, move state: leech.ui.UiState, o: Options) -> u8
+    needs { std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost }
+{
+    let client = if o.remote == "" { Option<RemoteWsClient>.None } else {
+        Option.Some(RemoteWsClient.new(o.remote, o.config.auth_token) ?? {
+            std.sys.Stdio.eprintln("Expected a ws, wss, http or https seedbox URL")
+            return 2
+        })
+    }
+    let handle = leech.engine.EngineHandle.new()
+    defer handle.close()
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    let outgoing = std.sync.Channel.new<leech.core.UiCommand>(128)
+    defer outgoing.release()
+    let bridge = std.sync.Mutex.new(Bridge { start_remote: o.host == "remote" })
+    defer { let _ = bridge.into_inner() }
+    // Transfer ownership once. Retaining a second copy of all piece metadata
+    // for the lifetime of the window would skew the download benchmark.
+    let startup = std.sync.Mutex.new(Option.Some(move engine))
+    defer { let _ = startup.into_inner() }
+    scope {
+        let worker = fork {
+            defer stop.cancel()
+            let .Some(e) = move startup.with({ mut slot => std.mem.replace(mut slot, .None) }) else { fail leech.engine.EngineError.Closed }
+            swarm(move e, o.config, handle)?
+        }
+        let remote = fork {
+            if client is .Some(c) { remote_worker(c, bridge, outgoing) }
+        }
+        let result = if o.download { benchmark(o, handle, stop) } else {
+            desktop(handle, o, bridge, outgoing, move state)
+        }
+        outgoing.close()
+        handle.shutdown()
+        remote.join_ok()
+        if worker.join() is .Err(_) {
+            std.sys.Stdio.eprintln("Swarm engine failed")
+            return 1
+        }
+        result
+    }
+}
+
+priv fn desktop(handle: leech.engine.EngineHandle, o: Options, bridge: std.sync.Mutex<Bridge>,
+    outgoing: std.sync.Channel<leech.core.UiCommand>, move state: leech.ui.UiState) -> u8 needs { ui.WindowHost }
+{
+    provide { Desktop(handle, o.remote, bridge, outgoing) } {
+        run_window(move state, o)
+    }
+}

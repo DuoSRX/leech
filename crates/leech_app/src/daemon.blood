@@ -1,0 +1,287 @@
+/// HTTP reactor adapted from leech.engine.serve_daemon. The desktop distribution
+/// also serves deck.js, accepts browser WS credentials and shares the CLI's
+/// preconfigured swarm and cancellation source.
+namespace leech.app
+
+priv fn authorized(config: leech.engine.DaemonConfig, req: http.Request) -> bool {
+    if req.route_id() >= 5 && req.route_id() <= 8 { return true }
+    if req.header("Origin") is .Some(origin) {
+        let .Some(host) = req.header("Host") else { return false }
+        if origin != "http://$host" && origin != "https://$host" { return false }
+    }
+    let .Some(token) = config.auth_token else { return true }
+    if token == "" { return false }
+    if req.bearer() is .Some(value) { return std.crypto.ct_eq(token, value) }
+    // Browsers cannot set Authorization on a WS upgrade. Offer leech.v1 and a
+    // second protocol carrying the UTF-8 token in hex. Never echo that token.
+    if req.route_id() != 4 { return false }
+    let .Some(protocols) = req.header("Sec-WebSocket-Protocol") else { return false }
+    let pair = std.text.split_once(protocols, ",") ?? return false
+    pair.before == "leech.v1" && std.crypto.ct_eq(std.text.trim(pair.after), "bearer.${std.enc.hex_str(token)}")
+}
+
+priv fn submit(handle: leech.engine.EngineHandle, data: [u8]) -> u16 {
+    let text = std.text.from_utf8_slice(data) ?? return 400
+    let cmd = leech.core.decode_command_json(text) ?? return 400
+    // The daemon uses the operator's configured download directory.
+    // Never let an HTTP client select an arbitrary path on the host.
+    match cmd {
+        .AddTorrentBytes { save_dir, .. } | .AddMagnet { save_dir, .. } => {
+            if save_dir.is_some() { return 403 }
+        },
+        _ => {},
+    }
+    handle.dispatch(move cmd) ?? return 503
+    200
+}
+
+priv fn json_response(code: u16, move text: str) -> http.Response {
+    http.Response.text(code, move text).with_content_type("application/json")
+}
+
+priv fn asset(config: leech.engine.DaemonConfig, route: u32) -> http.Response needs { std.sys.Fs } {
+    let .Some(root) = config.web_dir else { return http.Response.status(404) }
+    let name = match route { 7 => "leech.wasm", 8 => "deck.js", _ => "index.html" }
+    let mime = match route { 7 => "application/wasm", 8 => "text/javascript; charset=utf-8", _ => "text/html; charset=utf-8" }
+    let path = std.path.join(root, name)
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return http.Response.status(404)
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) ?? return http.Response.status(404)
+    if size > 134217728 { return http.Response.status(413) }
+    let body = std.sys.Fs.read_exact_at(fd, 0, size) ?? return http.Response.status(404)
+    http.Response.bytes(200, move body).with_content_type(mime)
+}
+
+priv fn upgrade(req: http.Request, date: [u8], mut tx: std.bytes.Bytes) -> bool {
+    if !req.head.is_upgrade() || req.method() != .Get { return false }
+    let .Some(protocol) = req.header("Upgrade") else { return false }
+    if std.text.lower(protocol) != "websocket" || req.header("Sec-WebSocket-Version") != .Some("13") { return false }
+    let .Some(key) = req.header("Sec-WebSocket-Key") else { return false }
+    let nonce = std.enc.base64_decode_vec(key, .Standard) ?? return false
+    let extra = if req.header("Sec-WebSocket-Protocol") is .Some(protocols) && std.text.starts_with(protocols, "leech.v1,") {
+        "Sec-WebSocket-Protocol: leech.v1\r\n"
+    } else { "" }
+    nonce.len() == 16 && http.write_websocket_upgrade(mut tx, key, extra, date)
+}
+
+priv layer Seedbox(handle: leech.engine.EngineHandle, config: leech.engine.DaemonConfig,
+    upgrades: std.sync.Mutex<Vec<http.DetachedConn>>): http.StreamApp needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/v1/health", 1)?
+        b.add(.Get, "/api/v1/snapshot", 2)?
+        b.add(.Post, "/api/v1/command", 3)?
+        b.add(.Get, "/ws", 4, http.RoutePolicy { route_kind: .Upgrade })?
+        b.add(.Get, "/", 5)?
+        b.add(.Get, "/index.html", 6)?
+        b.add(.Get, "/leech.wasm", 7)?
+        b.add(.Get, "/deck.js", 8)?
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        if !authorized(config, req) {
+            return .Reply(http.Response.status(401).with_header("WWW-Authenticate", "Bearer"))
+        }
+        .Proceed
+    }
+
+    fn handle(_id: http.ConnId, mut req: http.Request, date: [u8], close: bool,
+        mut tx: std.bytes.Bytes) -> http.StreamAction
+    {
+        let response = match req.route_id() {
+            1 => json_response(200, "{\"ok\":true,\"version\":\"0.1.0\"}"),
+            2 => json_response(200, leech.core.encode_snapshot_json(handle.snapshot())),
+            3 => {
+                let code = submit(handle, req.body_bytes())
+                json_response(code, if code == 200 { "{\"ok\":true}" } else { "{\"ok\":false}" })
+            },
+            4 => {
+                if upgrade(req, date, mut tx) { return .UpgradeDetach }
+                http.Response.status(400)
+            },
+            5 | 6 | 7 | 8 => asset(config, req.route_id()),
+            _ => http.Response.status(404),
+        }
+        http.write_response(mut tx, move response, date, close, .Full)
+        .Respond
+    }
+
+    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) {
+        upgrades.with { mut list => list.push(move detached) }
+    }
+}
+
+priv linear struct WebPeer {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    last: Option<u64> = .None
+    fragments: Vec<u8> = []
+    partial: bool = false
+    closing: bool = false
+    progress: u64
+}
+
+priv fn close_web(move p: WebPeer) needs { std.sys.Net } {
+    let WebPeer { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn WebPeer.decode_frames(mut p: WebPeer, handle: leech.engine.EngineHandle) -> bool {
+    while p.rx.len() > 0 {
+        let decoded = http.ws_decode_frame(p.rx.view_of(), 4194304)
+        if decoded is .Incomplete { break }
+        let .Frame { frame, consumed } = decoded else { return false }
+        if !frame.masked || p.tx.len() > 8388608 { return false }
+        p.rx.consume(consumed)
+        match frame.opcode {
+            8 => {
+                http.ws_encode_frame_into(mut p.tx, true, 8, frame.payload, .None)
+                p.closing = true
+                break
+            },
+            9 => http.ws_encode_frame_into(mut p.tx, true, 10, frame.payload, .None),
+            10 => {},
+            0 | 1 => {
+                if (frame.opcode == 0) != p.partial || p.fragments.len() + frame.payload.len() > 4194304 {
+                    return false
+                }
+                p.fragments.push_bytes(frame.payload)
+                p.partial = !frame.fin
+                if !p.partial {
+                    if submit(handle, p.fragments) != 200 {
+                        let error = leech.core.encode_daemon_event_json(.CommandError { message: "Command rejected" })
+                        http.ws_encode_frame_into(mut p.tx, true, 1, error, .None)
+                    }
+                    p.fragments.clear()
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn WebPeer.service(mut p: WebPeer, handle: leech.engine.EngineHandle, now: u64, snap: leech.core.UiSnapshot) -> bool needs { std.sys.Net } {
+    if !p.closing {
+        let n = try { std.sys.Net.recv_upto(p.fd, mut p.rx, 65536)? }
+            catch { std.sys.IoError { kind: .WouldBlock, .. } => 1u64, std.sys.IoError { .. } => return false }
+        if n == 0 || !p.decode_frames(handle) { return false }
+        let seq = snap.seq
+        if p.tx.len() == 0 && p.last != .Some(seq) {
+            let event = leech.core.encode_daemon_event_json(.Snapshot { snapshot: snap.clone() })
+            http.ws_encode_frame_into(mut p.tx, true, 1, event, .None)
+            p.last = .Some(seq)
+        }
+    }
+    if p.tx.len() > 0 {
+        let sent = try { std.sys.Net.send_from(p.fd, p.tx, 0)? }
+            catch { std.sys.IoError { kind: .WouldBlock, .. } => 0u64, std.sys.IoError { .. } => return false }
+        p.tx.consume(sent)
+        if sent > 0 { p.progress = now }
+        if now - p.progress > 30000 { return false }
+    } else { p.progress = now }
+    !p.closing || p.tx.len() != 0
+}
+
+priv fn cleanup_web(move pending: std.sync.Mutex<Vec<http.DetachedConn>>, move peers: Vec<WebPeer>)
+    needs { std.sys.Net }
+{
+    for d in move pending.into_inner() { d.close() }
+    for p in move peers { close_web(move p) }
+}
+
+/// StreamApp uses the HTTP reactor directly so upgraded sockets can be
+/// serviced alongside new HTTP requests until the shared handle stops.
+priv fn serve_daemon(stop: std.tasks.CancelSource, listener: std.os.Fd, handle: leech.engine.EngineHandle, config: leech.engine.DaemonConfig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { leech.engine.EngineError }
+{
+    std.sys.Net.set_nonblocking(listener, true) ?? fail leech.engine.EngineError.Io
+    let transport = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    let reactor = http.Reactor.open(http.Config { max_body: 4194304 }, transport.listener, 128) ?? fail leech.engine.EngineError.Io
+    defer reactor.close_sockets(transport)
+    let peers = Vec.new<WebPeer>()
+    let pending = std.sync.Mutex.new(Vec.new<http.DetachedConn>())
+    defer cleanup_web(move pending, move peers)
+    serve_loop(stop, mut reactor, transport, handle, config, pending, mut peers)?
+}
+
+priv fn serve_loop(stop: std.tasks.CancelSource, mut reactor: http.Reactor, transport: http.SocketTransport, handle: leech.engine.EngineHandle,
+    config: leech.engine.DaemonConfig, pending: std.sync.Mutex<Vec<http.DetachedConn>>, mut peers: Vec<WebPeer>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { leech.engine.EngineError }
+{
+    let dates = http.DateCache.new()
+    provide { Seedbox(handle, config, pending) } {
+        let router = http.compile_stream_app() ?? fail leech.engine.EngineError.Protocol
+        let snap = handle.snapshot()
+        let refresh_at = 0u64
+        while !stop.is_cancelled() {
+            reactor.wait_capped(dates.now().ms, 10) ?? fail leech.engine.EngineError.Io
+            let now = dates.now()
+            reactor.dispatch_stream_service_sockets(transport, router, now) ?? fail leech.engine.EngineError.Io
+            while true {
+                let incoming = pending.with { mut list =>
+                    Option.Some(list.pop() ?? return Option<http.DetachedConn>.None)
+                }
+                let .Some(d) = move incoming else { break }
+                let (fd, rx) = d.into_fd()
+                if peers.len() < 64 {
+                    peers.push(WebPeer { fd: move fd, rx: move rx, tx: std.bytes.Bytes.new(), progress: now.ms })
+                } else { std.sys.Net.close_quiet(move fd) }
+            }
+            if !peers.is_empty() && now.ms >= refresh_at {
+                snap = handle.snapshot()
+                refresh_at = now.ms + 50
+            }
+            let i = 0u64
+            while i < peers.len() {
+                if peers[i].service(handle, now.ms, snap) { i += 1 }
+                else { close_web(peers.swap_remove(i) ?? break) }
+            }
+        }
+    }
+}
+
+priv fn run_daemon(config: leech.engine.DaemonConfig, move engine: leech.engine.SwarmEngine)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } fails { leech.engine.EngineError }
+{
+    let signals = std.sys.Signals.open([.Int, .Term]) ?? fail leech.engine.EngineError.Io
+    defer { signals.close() ?? () }
+    let addr = std.sys.SocketAddr.from_ip(config.listen_ip, config.port)
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) ?? fail leech.engine.EngineError.Io
+    defer std.sys.Net.close_quiet(move listener)
+    let handle = leech.engine.EngineHandle.new()
+    defer handle.close()
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    // Transfer ownership once. Retaining a second copy of all piece metadata
+    // for the lifetime of the window would skew the download benchmark.
+    let startup = std.sync.Mutex.new(Option.Some(move engine))
+    defer { let _ = startup.into_inner() }
+    scope {
+        let worker = fork {
+            defer stop.cancel()
+            let .Some(e) = move startup.with({ mut slot => std.mem.replace(mut slot, .None) }) else { fail leech.engine.EngineError.Closed }
+            swarm(move e, config, handle)?
+        }
+        let http_task = fork {
+            defer stop.cancel()
+            serve_daemon(stop, listener, handle, config)?
+        }
+        let failed = false
+        while !stop.is_cancelled() {
+            let sig = std.sys.Signals.wait(signals, .Some(100000000)) ?? {
+                failed = true
+                break
+            }
+            if sig.is_some() { break }
+        }
+        stop.cancel()
+        handle.shutdown()
+        let a = worker.join()
+        let b = http_task.join()
+        if failed || a is .Err(_) || b is .Err(_) { fail leech.engine.EngineError.Io }
+    }
+}

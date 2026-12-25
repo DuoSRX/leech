@@ -1,0 +1,163 @@
+namespace leech.app
+
+pub const USAGE: str = """
+    leech [--mock] [--seedbox URL | --remote-url URL] [--auth-token TOKEN]
+          [--save-dir DIR] [--torrent FILE] [--host local|remote]
+    leech --daemon [--bind 127.0.0.1:7878] [--web-dir ./web] [--save-dir DIR]
+          [--auth-token TOKEN] [--add FILE_OR_MAGNET]
+    leech --download FILE_OR_MAGNET --out DIR [--timeout 120] [--sequential]
+          [--stats-json FILE] [--bootstrap HOST:PORT]
+    leech --headless-render OUT.png [--mock | --torrent FILE] [--width 1440]
+          [--height 900] [--scale 1|2] [--tab swarm|pieces|files|peers|trackers]
+          [--modal magnet|magnet-empty] [--select INDEX]
+
+    Shared options include --preset stealth|open-vein|donor and --peer-port PORT.
+    Use wss:// or https:// for remote connections over untrusted networks.
+    """
+
+@derive(Copy, Eq)
+pub enum Modal { None, Magnet, MagnetEmpty }
+
+pub struct Options {
+    /// Where to write the frame; empty opens a window instead.
+    pub daemon: bool = false
+    pub mock: bool = false
+    pub download: bool = false
+    pub sequential: bool = false
+    pub remote: str = ""
+    pub source: str = ""
+    pub stats: str = ""
+    pub timeout: u64 = 120
+    pub config: leech.engine.DaemonConfig = leech.engine.DaemonConfig { port: 7878, peer_port: 0, web_dir: .Some("./web") }
+    pub out: str = ""
+    pub width: u32 = 1440u32
+    pub height: u32 = 900u32
+    pub scale: u32 = 1u32
+    pub tab: leech.ui.Tab = leech.ui.Tab.Swarm
+    pub modal: Modal = Modal.None
+    pub host: str = ""
+    pub select: Option<u64> = .None
+    pub preset: Option<leech.core.FlowPreset> = .None
+    pub help: bool = false
+}
+
+pub enum BadOption {
+    Unknown { flag: str }
+    Missing { flag: str }
+    Invalid { flag: str, value: str }
+}
+
+pub fn BadOption.message(e: BadOption) -> str {
+    match e {
+        .Unknown { flag } => "unknown option $flag",
+        .Missing { flag } => "$flag needs a value",
+        .Invalid { flag, value } => "$flag does not accept '$value'",
+    }
+}
+
+priv fn number(flag: str, value: str, lo: u64, hi: u64) -> u64 fails { BadOption } {
+    let n = try { std.text.parse_u64(value)? } catch { _ => fail BadOption.Invalid { flag: flag.clone(), value: value.clone() } }
+    if n < lo || n > hi { fail BadOption.Invalid { flag: flag.clone(), value: value.clone() } }
+    n
+}
+
+priv fn parse_tab(flag: str, value: str) -> leech.ui.Tab fails { BadOption } {
+    if value == "swarm" { return leech.ui.Tab.Swarm }
+    if value == "pieces" { return leech.ui.Tab.Pieces }
+    if value == "files" { return leech.ui.Tab.Files }
+    if value == "peers" { return leech.ui.Tab.Peers }
+    if value == "trackers" { return leech.ui.Tab.Trackers }
+    fail BadOption.Invalid { flag: flag.clone(), value: value.clone() }
+}
+
+priv fn parse_preset(flag: str, value: str) -> leech.core.FlowPreset fails { BadOption } {
+    if value == "stealth" { return leech.core.FlowPreset.Stealth }
+    if value == "open-vein" { return leech.core.FlowPreset.OpenVein }
+    if value == "donor" { return leech.core.FlowPreset.Donor }
+    fail BadOption.Invalid { flag: flag.clone(), value: value.clone() }
+}
+
+pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1u64
+        if flag == "--help" || flag == "-h" {
+            o.help = true
+            continue
+        }
+        if flag == "--daemon" { o.daemon = true; continue }
+        if flag == "--mock" { o.mock = true; continue }
+        if flag == "--sequential" { o.sequential = true; continue }
+        if !std.text.starts_with(flag, "--") { fail BadOption.Unknown { flag } }
+        if i >= args.len() { fail BadOption.Missing { flag } }
+        let value = args[i].clone()
+        i += 1u64
+        if value == "" { fail BadOption.Missing { flag } }
+        if flag == "--download" || flag == "--add" || flag == "--torrent" {
+            if o.source != "" { fail BadOption.Invalid { flag, value } }
+            o.source = move value
+            o.download = flag == "--download"
+        }
+        else if flag == "--seedbox" || flag == "--remote-url" { o.remote = move value }
+        else if flag == "--out" || flag == "--save-dir" { o.config.save_dir = move value }
+        else if flag == "--web-dir" { o.config.web_dir = .Some(move value) }
+        else if flag == "--auth-token" { o.config.auth_token = .Some(move value) }
+        else if flag == "--stats-json" { o.stats = move value }
+        else if flag == "--bootstrap" { o.config.bootstrap.push(move value) }
+        else if flag == "--timeout" { o.timeout = number(flag, value, 1, 604800)? }
+        else if flag == "--peer-port" { o.config.peer_port = number(flag, value, 0, 65535)?.to_u16() }
+        else if flag == "--bind" {
+            let pair = std.text.rsplit_once(value, ":") ?? fail BadOption.Invalid { flag, value }
+            let ip = std.text.strip_prefix(pair.before, "[") ?? pair.before.clone()
+            o.config.listen_ip = std.sys.IpAddr.parse(std.text.strip_suffix(ip, "]") ?? ip.clone()) ?? fail BadOption.Invalid { flag, value }
+            o.config.port = number(flag, pair.after, 1, 65535)?.to_u16()
+        }
+        else if flag == "--headless-render" { o.out = move value }
+        else if flag == "--width" { o.width = number(flag, value, 640u64, 7_680u64)?.to_u32() }
+        else if flag == "--height" { o.height = number(flag, value, 480u64, 4_320u64)?.to_u32() }
+        else if flag == "--scale" { o.scale = number(flag, value, 1u64, 2u64)?.to_u32() }
+        else if flag == "--tab" { o.tab = parse_tab(flag, value)? }
+        else if flag == "--host" { o.host = move value }
+        else if flag == "--select" { o.select = .Some(number(flag, value, 0u64, 1_000u64)?) }
+        else if flag == "--preset" { o.preset = .Some(parse_preset(flag, value)?) }
+        else if flag == "--modal" {
+            o.modal = if value == "magnet" { Modal.Magnet }
+                else if value == "magnet-empty" { Modal.MagnetEmpty }
+                else { fail BadOption.Invalid { flag, value } }
+        }
+        else { fail BadOption.Unknown { flag } }
+    }
+    if (o.download && (o.daemon || o.out != "" || o.mock)) || (o.daemon && (o.out != "" || o.mock)) {
+        fail BadOption.Invalid { flag: "mode", value: "conflicting options" }
+    }
+    if o.download && !args.contains("--out") { fail BadOption.Missing { flag: "--out" } }
+    o
+}
+
+test "options default to an interactive 1440 by 900 window" {
+    let o = parse_options([])?
+    assert o.out == ""
+    assert o.width == 1440u32 && o.height == 900u32 && o.scale == 1u32
+    assert o.tab == leech.ui.Tab.Swarm
+}
+
+test "options read every headless flag" {
+    let o = parse_options(["--headless-render", "a.png", "--width", "1280", "--height", "800", "--tab", "peers", "--host", "seedbox-hel1", "--modal", "magnet", "--select", "2"])?
+    assert o.out == "a.png"
+    assert o.width == 1280u32 && o.height == 800u32
+    assert o.tab == leech.ui.Tab.Peers
+    assert o.host == "seedbox-hel1"
+    assert o.modal is .Magnet
+    assert o.select == .Some(2u64)
+}
+
+test "options name the flag that is wrong" {
+    let unknown = try { parse_options(["--nope", "1"])?; "" } catch { e => e.message() }
+    assert unknown == "unknown option --nope"
+    let missing = try { parse_options(["--tab"])?; "" } catch { e => e.message() }
+    assert missing == "--tab needs a value"
+    let invalid = try { parse_options(["--tab", "heart"])?; "" } catch { e => e.message() }
+    assert invalid == "--tab does not accept 'heart'"
+}

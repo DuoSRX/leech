@@ -1,0 +1,142 @@
+namespace leech.app
+
+test "native seedbox client authenticates and changes a running swarm over HTTP and WS" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let o = parse_options(["--daemon", "--save-dir", dir.path(), "--auth-token", "secret"])?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let c = RemoteWsClient.new("ws://127.0.0.1:$port/ws", o.config.auth_token)?
+        let handle = leech.engine.EngineHandle.new()
+        defer handle.close()
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        scope {
+            let srv = fork { serve_daemon(stop, listener, handle, o.config)? }
+            let worker = fork { swarm(configured(o)?, o.config, handle)? }
+            defer {
+                stop.cancel()
+                handle.shutdown()
+                let _ = srv.join()
+                let _ = worker.join()
+            }
+            provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                assert http.Client.get("${c.base}/api/v1/snapshot")?.status == 401
+                assert c.fetch()?.host.kind is .Local
+                c.post(.SetFlowPreset { preset: .Donor })?
+            }
+            let ws = c.connect()?
+            defer ws.abort()
+            let deadline = http.read_deadline(std.sys.Clock.now(), 4000)
+            let seen = false
+            for _ in 0u64..16u64 {
+                let .Some(.Message(.Text(json))) = ws.next_event(deadline)? else { break }
+                let .Snapshot { snapshot } = leech.core.decode_daemon_event_json(json)? else { break }
+                if snapshot.flow_preset is .Donor {
+                    ws.send_text(leech.core.encode_command_json(.SetFlowPreset { preset: .Stealth }), deadline)?
+                }
+                if snapshot.flow_preset is .Stealth { seen = true; break }
+            }
+            assert seen && handle.snapshot().flow_preset is .Stealth
+        }
+    }
+}
+
+test "real snapshot redraw is allocation free and UI commands reach the swarm" {
+    provide { std.sys.Host } {
+        let engine = configured(Options { source: leech.ui.SAMPLE_MAGNET })?
+        let state = leech.ui.UiState.new()
+        state.ingest(engine.snapshot(1000))
+        let scene = ui.Scene.open<leech.ui.UiMsg>(1024, 1440.0, 900.0)
+        let shell = ui.FakeShell {}
+        for _ in 0u64..4u64 {
+            scene.invalidate()
+            let _ = scene.step_with(state, mut shell, ui.OutlineText {}, leech.ui.draw)
+        }
+        let before = std.perf.heap_allocs()
+        for _ in 0u64..4u64 {
+            scene.invalidate()
+            let _ = scene.step_with(state, mut shell, ui.OutlineText {}, leech.ui.draw)
+        }
+        assert std.perf.heap_allocs() == before
+        let cmds = ui.Cmds.new<leech.ui.UiMsg>()
+        let .Some(cmd) = leech.ui.update(mut state, .TogglePause, mut cmds) else { assert false; return }
+        engine.apply(cmd)?
+        assert engine.snapshot(1250).torrents[0].status is .Paused
+    }
+}
+
+test "headless live engine frame decodes as a full PNG" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let o = parse_options(["--headless-render", dir.join("live.png")?])?
+        let engine = configured(o)?
+        let state = leech.ui.UiState.new()
+        state.ingest(engine.snapshot(1000))
+        assert render_png(move state, o) == 0
+        let bytes = std.sys.Fs.read(o.out)?
+        assert bytes.len() > 1000 && bytes[0] == 137 && bytes[1] == 80
+        let picture = image.decode(bytes, image.Caps {})?
+        assert picture.w == o.width && picture.h == o.height
+    }
+}
+
+priv fn exercise_switch(local: leech.engine.EngineHandle, bridge: std.sync.Mutex<Bridge>,
+    outgoing: std.sync.Channel<leech.core.UiCommand>) -> bool needs { std.sys.Clock }
+{
+    provide { Desktop(local, "http://127.0.0.1", bridge, outgoing) } {
+        let deadline = std.sys.Clock.now() + 4000000000
+        while !(bridge.with { b => b.online }) {
+            if std.sys.Clock.now() >= deadline { return false }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        leech.core.LeechSession.dispatch(.SwitchHost { host_id: "remote" }) ?? return false
+        if !(leech.core.LeechSession.host_info().kind is .RemoteSeedbox) { return false }
+        leech.core.LeechSession.dispatch(.SetFlowPreset { preset: .Stealth }) ?? return false
+        while true {
+            let snap = leech.core.LeechSession.poll_snapshot() ?? return false
+            if snap is .Some(s) && s.flow_preset is .Stealth && s.host.id == "remote" { break }
+            if std.sys.Clock.now() >= deadline { return false }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        leech.core.LeechSession.dispatch(.SwitchHost { host_id: "local" }) ?? return false
+        let snap = leech.core.LeechSession.poll_snapshot() ?? return false
+        snap is .Some(s) && s.host.kind is .Local && s.flow_preset is .OpenVein && s.available_hosts.len() == 2
+    }
+}
+
+test "desktop switches between local and live remote without crossing command queues" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let o = Options {}
+        let c = RemoteWsClient.new("http://127.0.0.1:$port", .None)?
+        let local = leech.engine.EngineHandle.new()
+        defer local.close()
+        let remote = leech.engine.EngineHandle.new()
+        defer remote.close()
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let outgoing = std.sync.Channel.new<leech.core.UiCommand>(8)
+        defer outgoing.release()
+        let bridge = std.sync.Mutex.new(Bridge {})
+        defer { let _ = bridge.into_inner() }
+        scope {
+            let server = fork { serve_daemon(stop, listener, remote, o.config)? }
+            let worker = fork { swarm(configured(o)?, o.config, remote)? }
+            let client = fork { remote_worker(c, bridge, outgoing) }
+            let ok = exercise_switch(local, bridge, outgoing)
+            outgoing.close()
+            client.join_ok()
+            stop.cancel()
+            remote.shutdown()
+            let a = server.join()
+            let b = worker.join()
+            assert ok && a is .Ok(_) && b is .Ok(_)
+        }
+    }
+}
