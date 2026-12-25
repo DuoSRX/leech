@@ -64,6 +64,12 @@ pub enum WireMessage {
     Piece { piece: u32, offset: u32, data: Vec<u8> }
     Cancel(leech.core.BlockSpec)
     Port(u16)
+    // BEP 6, valid only after both handshakes set the fast bit.
+    Suggest(u32)
+    HaveAll
+    HaveNone
+    Reject(leech.core.BlockSpec)
+    AllowedFast(u32)
     Extended { ext_id: u8, payload: Vec<u8> }
 }
 
@@ -79,8 +85,10 @@ pub fn encode_message(msg: WireMessage) -> Vec<u8> fails { ProtoError } {
         .Unchoke => v.push(1),
         .Interested => v.push(2),
         .NotInterested => v.push(3),
-        .Have(piece) => {
-            v.push(4)
+        .HaveAll => v.push(14),
+        .HaveNone => v.push(15),
+        .Have(piece) | .Suggest(piece) | .AllowedFast(piece) => {
+            v.push(match msg { .Have(_) => 4u8, .Suggest(_) => 13u8, _ => 17u8 })
             v.push_u32_be(piece)
         },
         .Bitfield(bits) => {
@@ -88,9 +96,9 @@ pub fn encode_message(msg: WireMessage) -> Vec<u8> fails { ProtoError } {
             v.push(5)
             v.push_bytes(bits)
         },
-        .Request(b) | .Cancel(b) => {
+        .Request(b) | .Cancel(b) | .Reject(b) => {
             if !valid_block(b.offset, b.length.to_u64()) { fail .Frame }
-            v.push(if msg is .Request(_) { 6u8 } else { 8u8 })
+            v.push(match msg { .Request(_) => 6u8, .Cancel(_) => 8u8, _ => 16u8 })
             v.push_u32_be(b.piece)
             v.push_u32_be(b.offset)
             v.push_u32_be(b.length)
@@ -120,10 +128,10 @@ pub fn encode_message(msg: WireMessage) -> Vec<u8> fails { ProtoError } {
 
 priv fn check_size(id: u8, n: u64) fails { ProtoError } {
     let valid = match id {
-        0 | 1 | 2 | 3 => n == 1,
-        4 => n == 5,
+        0 | 1 | 2 | 3 | 14 | 15 => n == 1,
+        4 | 13 | 17 => n == 5,
         5 => true,
-        6 | 8 => n == 13,
+        6 | 8 | 16 => n == 13,
         7 => n > 9 && n - 9 <= leech.core.MAX_BLOCK_LEN.to_u64(),
         9 => n == 3,
         20 => n >= 2,
@@ -145,14 +153,14 @@ pub fn decode_message(raw: [u8]) -> WireMessage fails { ProtoError } {
         3 => .NotInterested,
         4 => .Have(std.bytes.load_u32_be(raw, 5)),
         5 => .Bitfield(copy_bytes(raw[5..raw.len()])),
-        6 | 8 => {
+        6 | 8 | 16 => {
             let b = leech.core.BlockSpec {
                 piece: std.bytes.load_u32_be(raw, 5),
                 offset: std.bytes.load_u32_be(raw, 9),
                 length: std.bytes.load_u32_be(raw, 13),
             }
             if !valid_block(b.offset, b.length.to_u64()) { fail .Frame }
-            if raw[4] == 6 { .Request(b) } else { .Cancel(b) }
+            match raw[4] { 6 => .Request(b), 8 => .Cancel(b), _ => .Reject(b) }
         },
         7 => {
             let offset = std.bytes.load_u32_be(raw, 9)
@@ -160,6 +168,10 @@ pub fn decode_message(raw: [u8]) -> WireMessage fails { ProtoError } {
             .Piece { piece: std.bytes.load_u32_be(raw, 5), offset: offset, data: copy_bytes(raw[13..raw.len()]) }
         },
         9 => .Port(std.bytes.load_u16_be(raw, 5)),
+        13 => .Suggest(std.bytes.load_u32_be(raw, 5)),
+        14 => .HaveAll,
+        15 => .HaveNone,
+        17 => .AllowedFast(std.bytes.load_u32_be(raw, 5)),
         20 => .Extended { ext_id: raw[5], payload: copy_bytes(raw[6..raw.len()]) },
         _ => fail ProtoError.Frame,
     }

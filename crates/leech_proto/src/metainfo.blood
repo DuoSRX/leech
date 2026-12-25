@@ -2,6 +2,7 @@ namespace leech.proto
 
 pub struct Magnet {
     pub info_hash: leech.core.InfoHash
+    /// Untrusted text for display. It is not a safe file name.
     pub display_name: Option<str> = .None
     pub trackers: Vec<str>
     pub web_seeds: Vec<str>
@@ -65,8 +66,8 @@ pub fn parse_magnet(uri: str) -> Magnet fails { ProtoError } {
                 v2 = .Some(bytes)
             }
         } else if key == "dn" { m.display_name = .Some(move value) }
-        else if key == "tr" { m.trackers.push(move value) }
-        else if key == "ws" { m.web_seeds.push(move value) }
+        else if key == "tr" { if value != "" { m.trackers.push(move value) } }
+        else if key == "ws" { if value != "" { m.web_seeds.push(move value) } }
         else if key == "so" { select_files(mut m.selected_files, value)? }
         else if key == "xl" { m.exact_length = .Some(magnet_number(value)?) }
     }
@@ -87,9 +88,13 @@ pub struct Metainfo {
     pub pieces: Vec<[u8; 20]>
     // Indexed by file, including None for empty and padding files.
     pub file_roots: Vec<Option<[u8; 32]>>
+    /// Empty for a hybrid without a `piece layers` key, such as an info
+    /// dictionary fetched through a magnet. Verify with `pieces` instead.
     pub piece_layers: Vec<PieceLayer>
     pub trackers: Vec<leech.core.TrackerTier>
     pub web_seeds: Vec<str>
+    /// BEP 27: take peers from the trackers only, never from DHT, PEX or LSD.
+    pub is_private: bool
 }
 
 pub struct PieceLayer {
@@ -144,10 +149,14 @@ priv fn digest32(data: [u8]) -> [u8; 32] fails { ProtoError } {
     out
 }
 
+priv const MAX_PATH_LEN: u64 = 4096
+priv const MAX_TOTAL_PATH_LEN: u64 = 67108864
+
 priv struct Layout {
     files: Vec<leech.core.FileMeta>
     roots: Vec<Option<[u8; 32]>>
     end: u64 = 0
+    path_bytes: u64 = 0
 }
 
 priv fn append_file(mut layout: Layout, path: str, length: u64, padding: bool, root: Option<[u8; 32]>, size: u64) fails { ProtoError } {
@@ -158,6 +167,10 @@ priv fn append_file(mut layout: Layout, path: str, length: u64, padding: bool, r
     // Wire piece numbers and file indices are u32. Check before adding.
     if offset > size * 4294967295u64 || length > size * 4294967295u64 - offset ||
         layout.files.len() >= 4294967295u64 { fail .Metadata }
+    // A v2 tree names a directory once but every file below it repeats the
+    // prefix, so a small torrent could otherwise expand to gigabytes.
+    layout.path_bytes += path.len()
+    if path.len() > MAX_PATH_LEN || layout.path_bytes > MAX_TOTAL_PATH_LEN { fail .Metadata }
     let index = layout.files.len().to_u32()
     layout.files.push(leech.core.FileMeta {
         index: index, path: path.clone(), length: length, offset: offset, is_padding: padding,
@@ -186,6 +199,22 @@ priv fn walk_tree(mut layout: Layout, node: BVal, prefix: str, size: u64) fails 
     }
 }
 
+// Two entries that name one file, or a file that is also a directory, would
+// overwrite each other on disk and never verify. Padding is never written.
+priv fn check_collisions(files: Vec<leech.core.FileMeta>) fails { ProtoError } {
+    let paths = Vec.new<str>()
+    for f in files {
+        // NUL cannot occur in a component. It sorts a directory's contents
+        // directly after a file of the same name.
+        if !f.is_padding { paths.push(std.text.replace(f.path, "/", "\0")) }
+    }
+    paths.sort_unstable()
+    for i in 1u64..paths.len() {
+        let rest = std.text.strip_prefix(paths[i], paths[i - 1]) ?? continue
+        if rest == "" || rest.starts_with("\0") { fail .Metadata }
+    }
+}
+
 priv fn read_v1(info: BVal, name: str, size: u64, mut pieces: Vec<[u8; 20]>) -> Layout fails { ProtoError } {
     let layout = Layout { files: [], roots: [] }
     if has_key(info, b"length") {
@@ -202,6 +231,7 @@ priv fn read_v1(info: BVal, name: str, size: u64, mut pieces: Vec<[u8; 20]>) -> 
             let pad = has_key(file, b"attr") && std.text.contains(as_text(field(file, b"attr")?)?, "p")
             append_file(mut layout, std.text.join(parts, "/"), natural(file, b"length")?, pad, .None, size)?
         }
+        check_collisions(layout.files)?
     }
     let data = as_bytes(field(info, b"pieces")?)?
     let count = (layout.end + size - 1) / size
@@ -233,9 +263,17 @@ priv fn merge_layout(mut v1: Layout, v2: Layout, size: u64) fails { ProtoError }
     if idx != v2.files.len() { fail .Metadata }
 }
 
-priv fn read_layers(doc: BVal, layout: Layout, size: u64) -> Vec<PieceLayer> fails { ProtoError } {
-    let .Dict(entries) = field(doc, b"piece layers")? else { fail .Metadata }
+priv fn read_layers(doc: BVal, layout: Layout, size: u64, v1: bool) -> Vec<PieceLayer> fails { ProtoError } {
     let layers = Vec.new<PieceLayer>()
+    if !has_key(doc, b"piece layers") {
+        // The key sits outside the info dictionary. It is only essential
+        // where nothing else can verify one piece of a larger file.
+        for file in layout.files {
+            if !v1 && file.length > size { fail .Metadata }
+        }
+        return layers
+    }
+    let .Dict(entries) = field(doc, b"piece layers")? else { fail .Metadata }
     let pad = [0u8; 32]
     let block = leech.core.BLOCK_LEN.to_u64()
     while block < size {
@@ -277,6 +315,7 @@ priv fn urls(v: BVal) -> Vec<str> fails { ProtoError } {
     if v is .List(items) {
         for item in items { out.push(as_text(item)?) }
     } else { out.push(as_text(v)?) }
+    out.retain { url => url != "" }
     out
 }
 
@@ -298,7 +337,7 @@ pub fn parse_torrent(raw: [u8]) -> Metainfo fails { ProtoError } {
         let tree = Layout { files: [], roots: [] }
         walk_tree(mut tree, field(info, b"file tree")?, "", size)?
         if v1 { merge_layout(mut layout, tree, size)? } else { layout = move tree }
-        layers = read_layers(doc, layout, size)?
+        layers = read_layers(doc, layout, size, v1)?
     } else if !v1 || has_key(info, b"file tree") { fail .Metadata }
 
     let bytes = raw[start..end]
@@ -313,13 +352,17 @@ pub fn parse_torrent(raw: [u8]) -> Metainfo fails { ProtoError } {
     if has_key(doc, b"announce-list") {
         let .List(tiers) = field(doc, b"announce-list")? else { fail .Metadata }
         for tier in tiers { trackers.push(leech.core.TrackerTier { urls: urls(tier)? }) }
-    } else if has_key(doc, b"announce") {
-        trackers.push(leech.core.TrackerTier { urls: urls(field(doc, b"announce")?)? })
+        trackers.retain { tier => !tier.urls.is_empty() }
+    }
+    if trackers.is_empty() && has_key(doc, b"announce") {
+        let list = urls(field(doc, b"announce")?)?
+        if !list.is_empty() { trackers.push(leech.core.TrackerTier { urls: move list }) }
     }
     let seeds = Vec.new<str>()
     if has_key(doc, b"url-list") { seeds = urls(field(doc, b"url-list")?)? }
+    let is_private = has_key(info, b"private") && natural(info, b"private")? != 0
     Metainfo {
-        info_hash: hash, name: move name, piece_length: size.to_u32(),
+        is_private: is_private, info_hash: hash, name: move name, piece_length: size.to_u32(),
         files: move layout.files, file_roots: move layout.roots,
         pieces: move pieces, piece_layers: move layers, trackers: move trackers, web_seeds: move seeds,
     }

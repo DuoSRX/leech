@@ -19,8 +19,18 @@ priv struct PiecePlan {
     length: u32
     priority: leech.core.FilePriority = .Skip
     boundary: bool = false
-    received: Vec<u32>
+    // One bit per block. Both stay empty until the first request, and no
+    // block is in both. `reserved` mirrors `Picker.pending`.
+    received: Bitfield
+    reserved: Bitfield
 }
+
+priv fn block_count(length: u32) -> u32 {
+    let size = leech.core.BLOCK_LEN.to_u64()
+    ((length.to_u64() + size - 1) / size).to_u32()
+}
+
+priv fn block_index(b: leech.core.BlockSpec) -> u32 { b.offset / leech.core.BLOCK_LEN }
 
 @derive(Copy, Eq, Hash)
 priv struct FileRange {
@@ -54,7 +64,7 @@ pub fn Picker.new(files: [leech.core.FileMeta], piece_length: u32) -> Picker fai
         let priority = if f.is_padding { leech.core.FilePriority.Skip } else { leech.core.FilePriority.Normal }
         p.files.push(FileRange { first: first.to_u32(), end: end.to_u32(), priority: priority, padding: f.is_padding })
         for i in first..end {
-            if i == p.plans.len() { p.plans.push(PiecePlan { length: 0, received: [] }) }
+            if i == p.plans.len() { p.plans.push(PiecePlan { length: 0, received: Bitfield.new(0), reserved: Bitfield.new(0) }) }
             let len = previous - i * size
             p.plans[i].length = if len >= size { piece_length } else { len.to_u32() }
         }
@@ -92,12 +102,22 @@ pub fn Picker.set_file_priority(mut p: Picker, index: u32, priority: leech.core.
     if i < p.files.len() && !p.files[i].padding {
         p.files[i].priority = priority
         p.refresh_priorities()
+        let kept = Vec.new<Reservation>()
         for r in p.pending {
-            if p.priority(r.block.piece) is .Skip { cancels.push(r) }
+            if p.priority(r.block.piece) is .Skip { cancels.push(r) } else { kept.push(r) }
         }
-        p.pending.retain { r => !cancels.contains(r) }
+        p.pending = move kept
+        p.unreserve(cancels)
     }
     cancels
+}
+
+// Call after removing `dropped` from `pending`. In endgame another peer may
+// still hold the same block.
+priv fn Picker.unreserve(mut p: Picker, dropped: Vec<Reservation>) {
+    if dropped.is_empty() { return }
+    for r in dropped { p.plans[r.block.piece.to_u64()].reserved.clear(block_index(r.block)) }
+    for r in p.pending { p.plans[r.block.piece.to_u64()].reserved.set(block_index(r.block)) }
 }
 
 // Descending priority, then ascending rank within the selected mode.
@@ -136,39 +156,62 @@ pub fn Picker.pick(mut p: Picker, peer: u32, have: Bitfield, peer_have: Bitfield
         let plan = p.plans[piece.to_u64()]
         let rank = rank_piece(plan, piece, availability.rarity(piece), mode, false)
         if best is .Some(prev) && prev <= rank { continue }
-        let offset = 0u32
-        while offset < plan.length {
-            let left = plan.length - offset
-            let length = if left < leech.core.BLOCK_LEN { left } else { leech.core.BLOCK_LEN }
-            let block = leech.core.BlockSpec { piece: piece, offset: offset, length: length }
-            offset += length
-            if plan.received.contains(block.offset) { continue }
-            let duplicate = false
-            let mine = false
-            for r in p.pending {
-                if r.block == block {
-                    duplicate = true
-                    if r.peer == peer { mine = true }
-                }
-            }
-            if mine || (duplicate && mode != .Endgame) { continue }
-            rank.duplicate = duplicate
+        let blocks = block_count(plan.length)
+        let index = 0u32
+        if plan.received.count_have() + plan.reserved.count_have() < blocks {
+            while plan.received.has(index) || plan.reserved.has(index) { index += 1 }
+        } else {
+            if mode != .Endgame { continue }
+            rank.duplicate = true
             if best is .Some(prev) && prev <= rank { continue }
-            best = .Some(rank)
-            chosen = .Some(block)
-            if !duplicate { break }
+            let mine = Bitfield.new(blocks)
+            for r in p.pending {
+                if r.peer == peer && r.block.piece == piece { mine.set(block_index(r.block)) }
+            }
+            while index < blocks && (plan.received.has(index) || mine.has(index)) { index += 1 }
+            if index == blocks { continue }
         }
+        let offset = index * leech.core.BLOCK_LEN
+        let left = plan.length - offset
+        let length = if left < leech.core.BLOCK_LEN { left } else { leech.core.BLOCK_LEN }
+        best = .Some(rank)
+        chosen = .Some(leech.core.BlockSpec { piece: piece, offset: offset, length: length })
     }
-    if chosen is .Some(block) { p.pending.push(Reservation { peer: peer, block: block }) }
+    if chosen is .Some(block) {
+        let i = block.piece.to_u64()
+        if p.plans[i].received.piece_count() == 0 {
+            let blocks = block_count(p.plans[i].length)
+            p.plans[i].received = Bitfield.new(blocks)
+            p.plans[i].reserved = Bitfield.new(blocks)
+        }
+        p.plans[i].reserved.set(block_index(block))
+        p.pending.push(Reservation { peer: peer, block: block })
+    }
     chosen
 }
 
 pub fn Picker.release_peer(mut p: Picker, peer: u32) {
+    let dropped = Vec.new<Reservation>()
+    for r in p.pending {
+        if r.peer == peer { dropped.push(r) }
+    }
     p.pending.retain { r => r.peer != peer }
+    p.unreserve(dropped)
 }
 
 pub fn Picker.release_all(mut p: Picker) {
+    for r in p.pending { p.plans[r.block.piece.to_u64()].reserved.clear(block_index(r.block)) }
     p.pending.clear()
+}
+
+/// Give up on one request (a BEP 6 reject or a timeout) and keep the peer.
+/// False means the peer did not hold it.
+pub fn Picker.release_block(mut p: Picker, peer: u32, block: leech.core.BlockSpec) -> bool {
+    let lost = Reservation { peer: peer, block: block }
+    if !p.pending.contains(lost) { return false }
+    p.pending.retain { r => r != lost }
+    p.unreserve([lost])
+    true
 }
 
 /// None means unsolicited, stale or already received. Some contains the
@@ -180,18 +223,22 @@ pub fn Picker.receive(mut p: Picker, peer: u32, block: leech.core.BlockSpec) -> 
         if r.block == block && r.peer != peer { cancels.push(r) }
     }
     p.pending.retain { r => r.block != block }
-    p.plans[block.piece.to_u64()].received.push(block.offset)
+    let i = block.piece.to_u64()
+    p.plans[i].reserved.clear(block_index(block))
+    p.plans[i].received.set(block_index(block))
     .Some(move cancels)
 }
 
 pub fn Picker.downloaded(p: Picker, piece: u32) -> bool {
     if piece >= p.piece_count() { return false }
     let plan = p.plans[piece.to_u64()]
-    plan.received.len() * leech.core.BLOCK_LEN.to_u64() >= plan.length.to_u64()
+    plan.received.count_have() == block_count(plan.length)
 }
 
 pub fn Picker.reset_piece(mut p: Picker, piece: u32) {
     if piece >= p.piece_count() { return }
-    p.plans[piece.to_u64()].received.clear()
+    let i = piece.to_u64()
+    p.plans[i].received = Bitfield.new(0)
+    p.plans[i].reserved = Bitfield.new(0)
     p.pending.retain { r => r.block.piece != piece }
 }
