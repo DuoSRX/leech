@@ -16,19 +16,33 @@ priv struct Deck {
     header: [u32; 32] = [0u32; 32]
 }
 
+// Every export but this one answers 0 (or false) until `init` has made a deck.
+// Opening an empty slot would trap, and a trap ends the whole instance.
 @export("leech_wasm_init")
 pub fn init(width: f32, height: f32) {
     provide { Slot } {
-        if Slot.get() != 0 { std.hot.box_drop<Deck>(Slot.get()) }
-        Slot.set(std.hot.box_new(Deck { surface: ui.web.Surface.open_with_capacity<leech.ui.UiMsg>(1024, width, height, false) }))
+        let old = Slot.get()
+        Slot.set(0)
+        if old != 0 { std.hot.box_drop<Deck>(old) }
+        let surface = ui.web.Surface.open_with_capacity<leech.ui.UiMsg>(1024, points(width), points(height), false)
+        Slot.set(std.hot.box_new(Deck { surface }))
     }
 }
+
+/// A size layout can work with, whatever the host measured. NaN fails both comparisons.
+priv fn points(v: f32) -> f32 { if v >= 1.0 && v <= 16384.0 { v } else if v > 16384.0 { 16384.0 } else { 1.0 } }
+
+priv fn nanos(now_ms: u64) -> u64 { std.num.min<u64>(now_ms, 18000000000000) * 1000000 }
 
 priv fn draw(app: App, mut v: ui.View<leech.ui.UiMsg>) { leech.ui.draw(app.state, mut v) }
 
 priv fn update(mut app: App, move msg: leech.ui.UiMsg, move cmds: ui.Cmds<leech.ui.UiMsg>) -> ui.Cmds<leech.ui.UiMsg> {
     if leech.ui.update(mut app.state, move msg, mut cmds) is .Some(cmd) {
-        if !(cmd is .Tick { .. }) { app.pending.push(leech.core.encode_command_json(cmd)) }
+        if !(cmd is .Tick { .. }) {
+            app.pending.push(leech.core.encode_command_json(cmd))
+            // The last refusal says nothing about this command.
+            app.state.report("")
+        }
     }
     cmds
 }
@@ -36,8 +50,9 @@ priv fn update(mut app: App, move msg: leech.ui.UiMsg, move cmds: ui.Cmds<leech.
 @export("leech_wasm_step")
 pub fn step(now_ms: u64, kind: u32, mods: u32, a: i32, b: i32) -> i32 {
     provide { Slot } {
+        if Slot.get() == 0 { return 0 }
         std.hot.with_box_mut<Deck, i32>(Slot.get()) { mut d =>
-            let h = d.surface.step_with(mut d.app, now_ms * 1000000, kind, mods, a, b, draw, update)
+            let h = d.surface.step_with(mut d.app, nanos(now_ms), kind, mods, a, b, draw, update)
             // This host draws the editor on the canvas. ui.web normally filters
             // single-line field runs for hosts with a native DOM input overlay.
             if d.app.state.magnet.open {
@@ -48,20 +63,27 @@ pub fn step(now_ms: u64, kind: u32, mods: u32, a: i32, b: i32) -> i32 {
     }
 }
 
+/// Takes one daemon message: an event envelope, or the bare snapshot of the HTTP API.
+/// 1 if the deck understood it, 0 if it is no message of this protocol.
 @export("leech_wasm_push_snapshot_json")
 pub fn push_snapshot_json(data: [u8]) -> i32 {
     let text = std.text.from_utf8_slice(data) ?? return 0
-    let snap = leech.core.decode_snapshot_json(text) ?? {
-        let event = leech.core.decode_daemon_event_json(text) ?? return 0
-        let .Snapshot { snapshot } = move event else { return 0 }
-        snapshot
+    let event = leech.core.decode_daemon_event_json(text) ?? {
+        let snapshot = leech.core.decode_snapshot_json(text) ?? return 0
+        leech.core.DaemonEvent.Snapshot { snapshot }
     }
-    snap.host.kind = .RemoteSeedbox
-    snap.host.label = "Seedbox"
-    snap.available_hosts = [snap.host.clone()]
     provide { Slot } {
+        if Slot.get() == 0 { return 0 }
         std.hot.with_box_mut<Deck, i32>(Slot.get()) { mut d =>
-            d.app.state.ingest(snap)
+            match move event {
+                .Snapshot { snapshot } => {
+                    snapshot.host.kind = .RemoteSeedbox
+                    snapshot.host.label = "Seedbox"
+                    snapshot.available_hosts = [snapshot.host.clone()]
+                    d.app.state.ingest(snapshot)
+                },
+                .CommandError { message } | .Notice { message, .. } => d.app.state.report(message),
+            }
             d.surface.win.invalidate()
             1
         }
@@ -72,6 +94,7 @@ pub fn push_snapshot_json(data: [u8]) -> i32 {
 @export("leech_wasm_take_command_json")
 pub fn take_command_json(mut out: [u8]) -> u32 {
     provide { Slot } {
+        if Slot.get() == 0 { return 0 }
         let d = std.hot.box_take<Deck>(Slot.get())
         defer std.hot.box_put(Slot.get(), move d)
         if d.app.pending.is_empty() { return 0u32 }
@@ -87,6 +110,7 @@ pub fn take_command_json(mut out: [u8]) -> u32 {
 @export("leech_wasm_frame_header")
 pub fn frame_header(mut out: [u32]) -> u32 {
     provide { Slot } {
+        if Slot.get() == 0 { return 0 }
         let d = std.hot.box_take<Deck>(Slot.get())
         defer std.hot.box_put(Slot.get(), move d)
         std.slice.copy_from(mut out, d.header).to_u32()
@@ -96,6 +120,7 @@ pub fn frame_header(mut out: [u32]) -> u32 {
 @export("leech_wasm_copy_quads")
 pub fn copy_quads(mut out: [ui.engine.QuadInst]) -> u32 {
     provide { Slot } {
+        if Slot.get() == 0 { return 0 }
         let d = std.hot.box_take<Deck>(Slot.get())
         defer std.hot.box_put(Slot.get(), move d)
         d.surface.copy_quads(mut out)
@@ -105,6 +130,7 @@ pub fn copy_quads(mut out: [ui.engine.QuadInst]) -> u32 {
 @export("leech_wasm_copy_tris")
 pub fn copy_tris(mut out: [ui.engine.TriInst]) -> u32 {
     provide { Slot } {
+        if Slot.get() == 0 { return 0 }
         let d = std.hot.box_take<Deck>(Slot.get())
         defer std.hot.box_put(Slot.get(), move d)
         d.surface.copy_tris(mut out)
@@ -114,6 +140,7 @@ pub fn copy_tris(mut out: [ui.engine.TriInst]) -> u32 {
 @export("leech_wasm_copy_icons")
 pub fn copy_icons(mut out: [ui.engine.IconRun]) -> u32 {
     provide { Slot } {
+        if Slot.get() == 0 { return 0 }
         let d = std.hot.box_take<Deck>(Slot.get())
         defer std.hot.box_put(Slot.get(), move d)
         d.surface.copy_icons(mut out)
@@ -123,6 +150,7 @@ pub fn copy_icons(mut out: [ui.engine.IconRun]) -> u32 {
 @export("leech_wasm_copy_runs")
 pub fn copy_runs(mut out: [ui.engine.TextRun]) -> u32 {
     provide { Slot } {
+        if Slot.get() == 0 { return 0 }
         let d = std.hot.box_take<Deck>(Slot.get())
         defer std.hot.box_put(Slot.get(), move d)
         if d.app.state.magnet.open {
@@ -137,6 +165,7 @@ pub fn copy_runs(mut out: [ui.engine.TextRun]) -> u32 {
 @export("leech_wasm_copy_strokes")
 pub fn copy_strokes(mut out: [ui.engine.StrokeInst]) -> u32 {
     provide { Slot } {
+        if Slot.get() == 0 { return 0 }
         let d = std.hot.box_take<Deck>(Slot.get())
         defer std.hot.box_put(Slot.get(), move d)
         d.surface.copy_strokes(mut out)
@@ -146,6 +175,7 @@ pub fn copy_strokes(mut out: [ui.engine.StrokeInst]) -> u32 {
 @export("leech_wasm_copy_clips")
 pub fn copy_clips(mut out: [ui.engine.ClipRect]) -> u32 {
     provide { Slot } {
+        if Slot.get() == 0 { return 0 }
         let d = std.hot.box_take<Deck>(Slot.get())
         defer std.hot.box_put(Slot.get(), move d)
         d.surface.copy_clips(mut out)
@@ -155,6 +185,7 @@ pub fn copy_clips(mut out: [ui.engine.ClipRect]) -> u32 {
 @export("leech_wasm_copy_glyphs")
 pub fn copy_glyphs(mut out: [ui.engine.GlyphInst]) -> u32 {
     provide { Slot } {
+        if Slot.get() == 0 { return 0 }
         let d = std.hot.box_take<Deck>(Slot.get())
         defer std.hot.box_put(Slot.get(), move d)
         d.surface.copy_glyphs(mut out)
@@ -164,6 +195,7 @@ pub fn copy_glyphs(mut out: [ui.engine.GlyphInst]) -> u32 {
 @export("leech_wasm_text_bytes")
 pub fn text_bytes(mut out: [u8]) -> u32 {
     provide { Slot } {
+        if Slot.get() == 0 { return 0 }
         let d = std.hot.box_take<Deck>(Slot.get())
         defer std.hot.box_put(Slot.get(), move d)
         d.surface.copy_text(mut out)
@@ -171,10 +203,29 @@ pub fn text_bytes(mut out: [u8]) -> u32 {
 }
 
 test "Wasm deck keeps frame state and drains commands once" {
+    let json = leech.core.encode_snapshot_json(leech.core.MockSwarm.new().snapshot())
+    let words = [0u32; 32]
+    let bytes = [0u8; 16]
+    let quads: Vec<ui.engine.QuadInst> = []
+    let tris: Vec<ui.engine.TriInst> = []
+    let icons: Vec<ui.engine.IconRun> = []
+    let runs: Vec<ui.engine.TextRun> = []
+    let strokes: Vec<ui.engine.StrokeInst> = []
+    let clips: Vec<ui.engine.ClipRect> = []
+    let glyphs: Vec<ui.engine.GlyphInst> = []
+    // Calls before `init` find an empty slot, and must not trap on it.
+    assert step(1, 1, 0, 0, 0) == 0 && push_snapshot_json(json) == 0 && !edit(1, ui.web.EDIT_PASTE, "x")
+    assert take_command_json(mut bytes) == 0 && frame_header(mut words) == 0 && text_bytes(mut bytes) == 0
+    assert copy_quads(mut quads.view_of_mut()) == 0 && copy_tris(mut tris.view_of_mut()) == 0
+    assert copy_icons(mut icons.view_of_mut()) == 0 && copy_runs(mut runs.view_of_mut()) == 0
+    assert copy_strokes(mut strokes.view_of_mut()) == 0 && copy_clips(mut clips.view_of_mut()) == 0
+    assert copy_glyphs(mut glyphs.view_of_mut()) == 0
+    // A host that measures nonsense still gets a deck.
+    init(1.0 / 0.0, -5.0)
+    assert step(18446744073709551615, 1, 0, 0, 0) == 1
     init(1440.0, 900.0)
-    assert push_snapshot_json(b"bad") == 0
+    assert push_snapshot_json(b"bad") == 0 && push_snapshot_json([0xffu8, 0xfeu8]) == 0 && push_snapshot_json([]) == 0
     let swarm = leech.core.MockSwarm.new()
-    let json = leech.core.encode_snapshot_json(swarm.snapshot())
     assert push_snapshot_json(json) == 1
     let event = leech.core.encode_daemon_event_json(.Snapshot { snapshot: swarm.snapshot() })
     assert push_snapshot_json(event) == 1
@@ -201,19 +252,31 @@ test "Wasm deck keeps frame state and drains commands once" {
     let size = take_command_json(mut buf)
     let add = leech.core.decode_command_json(std.text.from_utf8_slice(buf[0..size.to_u64()])?)?
     assert add is .AddMagnet { uri, .. } && uri == leech.ui.SAMPLE_MAGNET
+
+    // A daemon that refuses a command says so in the deck's own footer.
+    assert push_snapshot_json(leech.core.encode_daemon_event_json(.CommandError { message: "<b>Command rejected" })) == 1
+    provide { Slot } {
+        let notice = std.hot.with_box_mut<Deck, str>(Slot.get()) { mut d => d.app.state.notice.clone() }
+        assert notice == "<b>Command rejected"
+    }
+    assert push_snapshot_json(leech.core.encode_daemon_event_json(.CommandError { message: "" })) == 1
+    assert step(9, 1, 0, 0, 0) == 1
+
     provide { Slot } {
         std.hot.box_drop<Deck>(Slot.get())
         Slot.set(0)
     }
+    assert step(10, 1, 0, 0, 0) == 0 && push_snapshot_json(json) == 0 && take_command_json(mut buf) == 0
 }
 
 @export("leech_wasm_edit")
 pub fn edit(now_ms: u64, command: u32, data: [u8]) -> bool {
     provide { Slot } {
+        if Slot.get() == 0 { return false }
         std.hot.with_box_mut<Deck, bool>(Slot.get()) { mut d =>
             let id = d.header[14].to_u64() | (d.header[15].to_u64() << 32u64)
             let rev = d.header[22].to_u64() | (d.header[23].to_u64() << 32u64)
-            d.surface.edit_with(mut d.app, id, now_ms * 1000000, rev, command,
+            d.surface.edit_with(mut d.app, id, nanos(now_ms), rev, command,
                 d.header[18], d.header[19], data, draw, update)
         }
     }

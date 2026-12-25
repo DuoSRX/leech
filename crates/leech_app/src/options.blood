@@ -20,7 +20,6 @@ pub const USAGE: str = """
 pub enum Modal { None, Magnet, MagnetEmpty }
 
 pub struct Options {
-    /// Where to write the frame; empty opens a window instead.
     pub daemon: bool = false
     pub mock: bool = false
     pub download: bool = false
@@ -30,6 +29,7 @@ pub struct Options {
     pub stats: str = ""
     pub timeout: u64 = 120
     pub config: leech.engine.DaemonConfig = leech.engine.DaemonConfig { port: 7878, peer_port: 0, web_dir: .Some("./web") }
+    /// Where to write the frame; empty opens a window instead.
     pub out: str = ""
     pub record_demo: str = ""
     pub width: u32 = 1440u32
@@ -79,6 +79,26 @@ priv fn parse_preset(flag: str, value: str) -> leech.core.FlowPreset fails { Bad
     fail BadOption.Invalid { flag: flag.clone(), value: value.clone() }
 }
 
+/// True for `HOST:PORT` with an explicit port, where an IPv6 HOST is in brackets.
+priv fn is_host_port(value: str) -> bool {
+    let pair = std.text.rsplit_once(value, ":") ?? return false
+    let port = std.num.parse_u16(pair.after) ?? return false
+    let url = http.parse_url("http://$value") ?? return false
+    port != 0 && url.port == port && url.host == std.text.lower(pair.before) && url.target == "/"
+}
+
+/// `--host` and `--select` as the live engine understands them. The mock knows other hosts and transfers.
+pub fn Options.check_live(o: Options) fails { BadOption } {
+    if o.host != "" && o.host != "local" && o.host != "remote" {
+        fail BadOption.Invalid { flag: "--host", value: o.host.clone() }
+    }
+    if o.host == "remote" && o.remote == "" { fail BadOption.Missing { flag: "--seedbox" } }
+    // At most one transfer is queued before the first frame.
+    if o.select is .Some(ix) && ix != 0 {
+        fail BadOption.Invalid { flag: "--select", value: "$ix" }
+    }
+}
+
 pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
     let o = Options {}
     let i: u64 = 0
@@ -96,7 +116,9 @@ pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
         if i >= args.len() { fail BadOption.Missing { flag } }
         let value = args[i].clone()
         i += 1u64
-        if value == "" { fail BadOption.Missing { flag } }
+        // No value starts with two dashes, so this is the next flag. Taking it
+        // would turn `--auth-token --bind ...` into a token named "--bind".
+        if value == "" || std.text.starts_with(value, "--") { fail BadOption.Missing { flag } }
         if flag == "--download" || flag == "--add" || flag == "--torrent" {
             if o.source != "" { fail BadOption.Invalid { flag, value } }
             o.source = move value
@@ -107,7 +129,10 @@ pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
         else if flag == "--web-dir" { o.config.web_dir = .Some(move value) }
         else if flag == "--auth-token" { o.config.auth_token = .Some(move value) }
         else if flag == "--stats-json" { o.stats = move value }
-        else if flag == "--bootstrap" { o.config.bootstrap.push(move value) }
+        else if flag == "--bootstrap" {
+            if !is_host_port(value) { fail BadOption.Invalid { flag, value } }
+            o.config.bootstrap.push(move value)
+        }
         else if flag == "--timeout" { o.timeout = number(flag, value, 1, 604800)? }
         else if flag == "--peer-port" { o.config.peer_port = number(flag, value, 0, 65535)?.to_u16() }
         else if flag == "--bind" {
@@ -132,7 +157,9 @@ pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
         }
         else { fail BadOption.Unknown { flag } }
     }
-    if (o.download && (o.daemon || o.out != "" || o.record_demo != "" || o.mock))
+    let remote = o.remote != ""
+    if (remote && (o.download || o.daemon || o.out != "" || o.mock))
+        || (o.download && (o.daemon || o.out != "" || o.record_demo != "" || o.mock))
         || (o.daemon && (o.out != "" || o.record_demo != "" || o.mock))
         || (o.out != "" && o.record_demo != "")
     {
@@ -166,4 +193,41 @@ test "options name the flag that is wrong" {
     assert missing == "--tab needs a value"
     let invalid = try { parse_options(["--tab", "heart"])?; "" } catch { e => e.message() }
     assert invalid == "--tab does not accept 'heart'"
+}
+
+priv fn complaint(args: Vec<str>) -> str {
+    try {
+        let o = parse_options(args)?
+        o.check_live()?
+        ""
+    } catch { e => e.message() }
+}
+
+test "a flag never becomes the value of the flag before it" {
+    assert complaint(["--auth-token", "--daemon"]) == "--auth-token needs a value"
+    assert complaint(["--download", "a.torrent", "--out", "--sequential"]) == "--out needs a value"
+    assert complaint(["--save-dir", ""]) == "--save-dir needs a value"
+}
+
+test "a remote session does not combine with modes that ignore it" {
+    let clash = "mode does not accept 'conflicting options'"
+    assert complaint(["--seedbox", "wss://box", "--daemon"]) == clash
+    assert complaint(["--seedbox", "wss://box", "--download", "a.torrent", "--out", "d"]) == clash
+    assert complaint(["--seedbox", "wss://box", "--headless-render", "a.png"]) == clash
+    assert complaint(["--seedbox", "wss://box", "--mock"]) == clash
+    assert complaint(["--seedbox", "wss://box", "--host", "remote"]) == ""
+}
+
+test "live hosts and transfers are checked before the engine starts" {
+    assert complaint(["--host", "remote"]) == "--seedbox needs a value"
+    assert complaint(["--host", "seedbox-hel1"]) == "--host does not accept 'seedbox-hel1'"
+    assert complaint(["--headless-render", "a.png", "--torrent", "a.torrent", "--select", "3"]) == "--select does not accept '3'"
+    assert complaint(["--headless-render", "a.png", "--torrent", "a.torrent", "--select", "0"]) == ""
+}
+
+test "bootstrap nodes need a host and a port" {
+    let hosts: Vec<str> = ["router.example.com:6881", "Router.Example.com:80", "10.0.0.1:6881", "[::1]:6881"]
+    for ok in hosts { assert complaint(["--bootstrap", ok.clone()]) == "" }
+    let broken: Vec<str> = ["router.example.com", "router.example.com:0", "router.example.com:70000", ":6881", "::1", "a b:1", "user@host:1", "http://a:1"]
+    for bad in broken { assert complaint(["--bootstrap", bad.clone()]) == "--bootstrap does not accept '$bad'" }
 }

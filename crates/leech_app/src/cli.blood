@@ -25,7 +25,7 @@ priv fn swarm(move engine: leech.engine.SwarmEngine, config: leech.engine.Daemon
     defer handle.shutdown()
     for host in config.bootstrap {
         let url = http.parse_url("http://${host}") ?? fail leech.engine.EngineError.Protocol
-        let ips = std.sys.Dns.resolve(url.host) ?? continue
+        let ips = std.sys.Dns.resolve(bare_host(url.host)) ?? continue
         for ip in ips {
             let value = std.sys.IpAddr.parse(ip) ?? continue
             engine.bootstrap(std.sys.SocketAddr.from_ip(value, url.port))
@@ -35,62 +35,158 @@ priv fn swarm(move engine: leech.engine.SwarmEngine, config: leech.engine.Daemon
     engine.run(std.sys.SocketAddr.from_ip(config.peer_ip, config.peer_port), handle)?
 }
 
+/// One `--stats-json` record. `cpu_pct` covers the time since the last report and
+/// `avg_cpu_pct` the whole run; 100 is one core in full use.
 @derive(std.Json)
 priv struct Stats {
-    elapsed_ms: u64
-    done_bytes: u64
-    total_bytes: u64
-    verified_pieces: u32
-    piece_count: u32
-    verified_bytes_per_sec: u64
-    down_bps: u64
-    up_bps: u64
-    peers: u32
-    rss_bytes: u64
-    cpu_pct: f64
-    complete: bool
+    elapsed_ms: u64 = 0
+    done_bytes: u64 = 0
+    total_bytes: u64 = 0
+    verified_pieces: u32 = 0
+    piece_count: u32 = 0
+    verified_bytes_per_sec: u64 = 0
+    down_bps: u64 = 0
+    up_bps: u64 = 0
+    peers: u32 = 0
+    rss_bytes: u64 = 0
+    peak_rss_bytes: u64 = 0
+    cpu_pct: f64 = 0.0
+    avg_cpu_pct: f64 = 0.0
+    complete: bool = false
+}
+
+priv fn Stats.count(mut s: Stats, snap: leech.core.UiSnapshot, t: leech.core.TorrentSummary) {
+    s.done_bytes = t.done_bytes
+    s.total_bytes = t.total_bytes
+    s.verified_pieces = t.verified_pieces
+    s.piece_count = t.piece_count
+    s.verified_bytes_per_sec = (t.done_bytes.to_f64() * 1000.0 / std.num.max<u64>(s.elapsed_ms, 1).to_f64()).to_u64()
+    s.down_bps = t.down_bps
+    s.up_bps = t.up_bps
+    s.peers = t.connected_peers
+    s.complete = finished(snap, t)
+}
+
+/// Every wanted byte is verified. A magnet that selects files (`&so=`) never gets
+/// all pieces, so there its unskipped files decide.
+priv fn finished(snap: leech.core.UiSnapshot, t: leech.core.TorrentSummary) -> bool {
+    if t.piece_count == 0 { return false }
+    if t.verified_pieces == t.piece_count { return t.status is .Seeding && t.done_bytes == t.total_bytes }
+    if t.status is .Metadata || t.status is .Checking || t.status is .Paused || t.status is .Error { return false }
+    let .Some(detail) = snap.selected else { return false }
+    if detail.info_hash != t.info_hash { return false }
+    let wanted = false
+    for f in detail.files {
+        if f.priority is .Skip { continue }
+        if f.done_bytes != f.size_bytes { return false }
+        wanted = true
+    }
+    wanted
+}
+
+priv fn cpu_pct(cpu_ns: u64, elapsed_ns: u64) -> f64 {
+    cpu_ns.to_f64() * 100.0 / std.num.max<u64>(elapsed_ns, 1).to_f64()
+}
+
+priv fn save_stats(o: Options, stats: Stats) -> bool needs { std.sys.Stdio, std.sys.Fs } {
+    if o.stats == "" { return true }
+    try { std.sys.Fs.write_atomic(o.stats, std.bytes.of_str(std.json.encode(stats)))? } catch {
+        e => {
+            std.sys.Stdio.eprintln("leech: could not write ${o.stats}: ${e}")
+            return false
+        }
+    }
+    true
 }
 
 priv fn benchmark(o: Options, handle: leech.engine.EngineHandle, stop: std.tasks.CancelSource) -> u8
     needs { std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio, std.sys.Fs }
 {
+    // Whatever ends this run, the file must not still hold an earlier run's result.
+    if !save_stats(o, Stats {}) { return 1 }
     let start = std.sys.Clock.now()
-    let cpu = std.sys.HostTelemetry.sample().proc_cpu_ns
+    let first_cpu = std.sys.HostTelemetry.sample().proc_cpu_ns
+    let cpu = first_cpu
     let previous = start
     let report = start
     while !stop.is_cancelled() {
         let snap = handle.snapshot()
         let now = std.sys.Clock.now()
-        let elapsed = (now - start) / 1000000
-        let expired = elapsed >= o.timeout * 1000
+        let stats = Stats { elapsed_ms: (now - start) / 1000000 }
+        let expired = stats.elapsed_ms >= o.timeout * 1000
+        let trouble = Option<str>.None
         if !snap.torrents.is_empty() {
             let t = snap.torrents[0]
-            let complete = t.status is .Seeding && t.piece_count > 0 && t.verified_pieces == t.piece_count && t.done_bytes == t.total_bytes
-            if now >= report || complete || expired || t.status is .Error {
-                let current = std.sys.HostTelemetry.sample().proc_cpu_ns
-                let stats = Stats { elapsed_ms: elapsed, done_bytes: t.done_bytes, total_bytes: t.total_bytes,
-                    verified_bytes_per_sec: (t.done_bytes.to_f64() * 1000.0 / std.num.max<u64>(elapsed, 1).to_f64()).to_u64(),
-                    verified_pieces: t.verified_pieces, piece_count: t.piece_count, down_bps: t.down_bps,
-                    up_bps: t.up_bps, peers: t.connected_peers, rss_bytes: std.perf.rss_bytes() ?? 0,
-                    cpu_pct: current.saturating_sub(cpu).to_f64() * 100.0 / std.num.max<u64>(1, now - previous).to_f64(),
-                    complete }
-                say("${elapsed} ms  ${t.done_bytes}/${t.total_bytes} bytes  SHA ${t.verified_pieces}/${t.piece_count}  ${t.down_bps} B/s  verified ${stats.verified_bytes_per_sec} B/s  ${t.connected_peers} peers  RSS ${stats.rss_bytes} bytes  CPU ${stats.cpu_pct}%")
-                cpu = current
-                previous = now
-                report = now + 1000000000
-                if o.stats != "" {
-                    let data = std.json.encode(stats)
-                    std.sys.Fs.write_atomic(o.stats, std.bytes.of_str(data)) ?? {
-                        std.sys.Stdio.eprintln("Cannot write ${o.stats}")
-                        return 1
-                    }
-                }
-                if complete { return 0 }
-                if t.status is .Error { std.sys.Stdio.eprintln(t.error_message.unwrap_or("Download failed")); return 1 }
-            }
+            stats.count(snap, t)
+            if t.status is .Error { trouble = .Some(t.error_message.clone().unwrap_or("Download failed")) }
         }
+        if stats.complete || expired || trouble.is_some() || (now >= report && !snap.torrents.is_empty()) {
+            let current = std.sys.HostTelemetry.sample().proc_cpu_ns
+            stats.rss_bytes = std.perf.rss_bytes() ?? 0
+            stats.peak_rss_bytes = std.perf.peak_rss_bytes() ?? 0
+            stats.cpu_pct = cpu_pct(current.saturating_sub(cpu), now - previous)
+            stats.avg_cpu_pct = cpu_pct(current.saturating_sub(first_cpu), now - start)
+            say("${stats.elapsed_ms} ms  ${stats.done_bytes}/${stats.total_bytes} bytes  SHA ${stats.verified_pieces}/${stats.piece_count}  ${stats.down_bps} B/s  verified ${stats.verified_bytes_per_sec} B/s  ${stats.peers} peers  RSS ${stats.rss_bytes} bytes  CPU ${stats.cpu_pct}%")
+            cpu = current
+            previous = now
+            report = now + 1000000000
+            if !save_stats(o, stats) { return 1 }
+        }
+        if stats.complete { return 0 }
+        if trouble is .Some(why) { std.sys.Stdio.eprintln(why); return 1 }
         if expired { std.sys.Stdio.eprintln("Download timed out"); return 124 }
         std.sys.Clock.sleep(std.time.millis(100))
     }
     1
+}
+
+test "a download is finished when every file it wants is verified" {
+    let snap = leech.core.MockSwarm.new().snapshot()
+    let t = snap.torrents[0].clone()
+    let .Some(detail) = snap.selected.clone() else { assert false; return }
+    t.info_hash = detail.info_hash.clone()
+    t.status = .Streaming
+    t.verified_pieces = t.piece_count - 1
+    assert detail.files.len() > 1
+    for f in mut detail.files { f.priority = .Skip; f.done_bytes = 0 }
+    snap.selected = .Some(detail.clone())
+    // Nothing wanted is not the same as everything done.
+    assert !finished(snap, t)
+    detail.files[1].priority = .Normal
+    snap.selected = .Some(detail.clone())
+    assert !finished(snap, t)
+    detail.files[1].done_bytes = detail.files[1].size_bytes
+    snap.selected = .Some(detail.clone())
+    assert finished(snap, t)
+    t.status = .Checking
+    assert !finished(snap, t)
+    // Another torrent's file list says nothing about this one.
+    t.status = .Streaming
+    t.info_hash = "other"
+    assert !finished(snap, t)
+    t.verified_pieces = t.piece_count
+    t.done_bytes = t.total_bytes
+    assert !finished(snap, t)
+    t.status = .Seeding
+    assert finished(snap, t)
+}
+
+test "an expired download replaces the statistics of an earlier run" {
+    provide { std.sys.Host, std.sys.HostTelemetry.Live } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let o = Options { stats: dir.join("stats.json")?, timeout: 0 }
+        std.sys.Fs.write(o.stats, b"{\"complete\":true}")?
+        let handle = leech.engine.EngineHandle.new()
+        defer handle.close()
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        assert benchmark(o, handle, stop) == 124
+        let raw = std.sys.Fs.read(o.stats)?
+        let stats = std.json.decode<Stats>(std.text.from_utf8_slice(raw)?)?
+        assert !stats.complete && stats.rss_bytes > 0 && stats.peak_rss_bytes > 0
+        // An unwritable path is reported before the download starts.
+        o.stats = dir.join("missing/stats.json")?
+        assert benchmark(o, handle, stop) == 1
+    }
 }

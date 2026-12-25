@@ -10,11 +10,13 @@ test "native seedbox client authenticates and changes a running swarm over HTTP 
         let port = std.sys.Net.local_port(listener)?
         let c = RemoteWsClient.new("ws://127.0.0.1:$port/ws", o.config.auth_token)?
         let handle = leech.engine.EngineHandle.new()
+        let meter = std.sync.Mutex.new(Meter { rss: 4096, tenths: 12 })
+        defer { let _ = meter.into_inner() }
         defer handle.close()
         let stop = std.tasks.CancelSource.new()
         defer stop.close()
         scope {
-            let srv = fork { serve_daemon(stop, listener, handle, o.config)? }
+            let srv = fork { serve_daemon(stop, listener, handle, o.config, meter)? }
             let worker = fork { swarm(configured(o)?, o.config, handle)? }
             defer {
                 stop.cancel()
@@ -24,7 +26,8 @@ test "native seedbox client authenticates and changes a running swarm over HTTP 
             }
             provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
                 assert http.Client.get("${c.base}/api/v1/snapshot")?.status == 401
-                assert c.fetch()?.host.kind is .Local
+                let snap = c.fetch()?
+                assert snap.host.kind is .Local && snap.rss_bytes == 4096 && snap.cpu_pct_tenths == 12
                 c.post(.SetFlowPreset { preset: .Donor })?
             }
             let ws = c.connect()?
@@ -84,10 +87,12 @@ test "headless live engine frame decodes as a full PNG" {
     }
 }
 
-priv fn exercise_switch(local: leech.engine.EngineHandle, bridge: std.sync.Mutex<Bridge>,
+priv fn exercise_switch(local: leech.engine.EngineHandle, bridge: std.sync.Mutex<Bridge>, meter: std.sync.Mutex<Meter>,
     outgoing: std.sync.Channel<leech.core.UiCommand>) -> bool needs { std.sys.Clock }
 {
-    provide { Desktop(local, "http://127.0.0.1", bridge, outgoing) } {
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    provide { Desktop(local, "http://127.0.0.1", stop, meter, bridge, outgoing) } {
         let deadline = std.sys.Clock.now() + 4000000000
         while !(bridge.with { b => b.online }) {
             if std.sys.Clock.now() >= deadline { return false }
@@ -123,15 +128,22 @@ test "desktop switches between local and live remote without crossing command qu
         defer stop.close()
         let outgoing = std.sync.Channel.new<leech.core.UiCommand>(8)
         defer outgoing.release()
+        let meter = std.sync.Mutex.new(Meter {})
+        defer { let _ = meter.into_inner() }
         let bridge = std.sync.Mutex.new(Bridge {})
         defer { let _ = bridge.into_inner() }
         scope {
-            let server = fork { serve_daemon(stop, listener, remote, o.config)? }
+            let server = fork { serve_daemon(stop, listener, remote, o.config, meter)? }
             let worker = fork { swarm(configured(o)?, o.config, remote)? }
             let client = fork { remote_worker(c, bridge, outgoing) }
-            let ok = exercise_switch(local, bridge, outgoing)
+            let ok = exercise_switch(local, bridge, meter, outgoing)
+            // Closing the window right after a click must not lose the click.
+            ok = ok && outgoing.try_send(.SetFlowPreset { preset: .Donor }) is .Ok(_)
             outgoing.close()
             client.join_ok()
+            let deadline = std.sys.Clock.now() + 2000000000
+            while !(remote.snapshot().flow_preset is .Donor) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(10)) }
+            ok = ok && remote.snapshot().flow_preset is .Donor
             stop.cancel()
             remote.shutdown()
             let a = server.join()
@@ -139,4 +151,158 @@ test "desktop switches between local and live remote without crossing command qu
             assert ok && a is .Ok(_) && b is .Ok(_)
         }
     }
+}
+
+/// Sends one raw request, as a page on any site could, and returns the whole reply.
+priv fn raw_request(port: u16, start: str, headers: str, body: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "$start HTTP/1.1\r\n${headers}Connection: close\r\nContent-Length: ${std.text.len(body)}\r\n\r\n$body"
+    std.sys.Net.send(fd, std.bytes.of_str(req))?
+    let rx = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut rx, 65536)? > 0 {}
+    let text = std.text.from_utf8_slice(rx.view_of()) ?? return "not text"
+    text.clone()
+}
+
+test "a daemon without a token obeys only its own page" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        std.sys.Fs.write(dir.join("index.html")?, b"deck")?
+        let o = parse_options(["--daemon", "--web-dir", dir.path()])?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let handle = leech.engine.EngineHandle.new()
+        defer handle.close()
+        let meter = std.sync.Mutex.new(Meter {})
+        defer { let _ = meter.into_inner() }
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        scope {
+            let srv = fork { serve_daemon(stop, listener, handle, o.config, meter)? }
+            defer {
+                stop.cancel()
+                let _ = srv.join()
+            }
+            let post = "POST /api/v1/command"
+            let cmd = leech.core.encode_command_json(.SetFlowPreset { preset: .Donor })
+            // A page whose own DNS name now points at this machine sends a matching Origin.
+            let rebound = raw_request(port, post, "Host: evil.example\r\nOrigin: http://evil.example\r\n", cmd)?
+            assert std.text.starts_with(rebound, "HTTP/1.1 403 ") && std.text.contains(rebound, "--auth-token")
+            assert std.text.starts_with(raw_request(port, "GET /", "Host: evil.example\r\n", "")?, "HTTP/1.1 403 ")
+            let foreign = raw_request(port, post, "Host: localhost:$port\r\nOrigin: https://evil.example\r\n", cmd)?
+            assert std.text.starts_with(foreign, "HTTP/1.1 403 ")
+            let sandboxed = raw_request(port, post, "Host: localhost:$port\r\nOrigin: null\r\n", cmd)?
+            assert std.text.starts_with(sandboxed, "HTTP/1.1 403 ")
+            for host in ["localhost:$port", "LOCALHOST:$port", "127.0.0.1:$port", "[::1]:$port"] {
+                let own = raw_request(port, post, "Host: $host\r\nOrigin: http://${std.text.lower(host)}\r\n", cmd)?
+                assert std.text.starts_with(own, "HTTP/1.1 200 ")
+            }
+            let page = std.text.lower(raw_request(port, "GET /", "Host: 127.0.0.1\r\n", "")?)
+            assert std.text.starts_with(page, "http/1.1 200 ") && std.text.ends_with(page, "deck")
+            assert std.text.contains(page, "x-frame-options: deny") && std.text.contains(page, "x-content-type-options: nosniff")
+        }
+    }
+}
+
+test "a token admits any host name but still no foreign origin" {
+    let config = leech.engine.DaemonConfig { auth_token: .Some("secret") }
+    assert !is_direct_host("box.example.com") && !is_direct_host("") && !is_direct_host("127.0.0.1.example.com")
+    assert is_direct_host("192.168.1.4:7878") && is_direct_host("[fe80::1]:7878")
+    assert config.auth_token.is_some()
+    assert is_loopback(std.sys.IpAddr.parse("127.0.0.53")?) && is_loopback(std.sys.IpAddr.parse("::1")?)
+    assert !is_loopback(std.sys.IpAddr.parse("0.0.0.0")?) && !is_loopback(std.sys.IpAddr.parse("10.0.0.1")?)
+}
+
+test "seedbox URLs keep their scheme's security and refuse credentials and paths" {
+    let secure = RemoteWsClient.new("WSS://box.example.com/ws", .None)?
+    assert secure.base == "https://box.example.com" && secure.socket == "wss://box.example.com/ws"
+    let plain = RemoteWsClient.new("http://127.0.0.1:7878/", .None)?
+    assert plain.base == "http://127.0.0.1:7878" && plain.socket == "ws://127.0.0.1:7878/ws"
+    for bad in ["box.example.com", "ftp://box", "https://", "https://me:pw@box", "https://box/other", "https://box/?token=x", "https://box#x", "https://box\r\nX: 1"] {
+        let taken = try { RemoteWsClient.new(bad, .None)?.base } catch { leech.engine.EngineError.Protocol => "refused", _ => ? }
+        assert taken == "refused"
+    }
+}
+
+test "closing the window does not wait for a seedbox that never answers" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // The kernel completes the connection. Nothing ever accepts or replies.
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let c = RemoteWsClient.new("http://127.0.0.1:${std.sys.Net.local_port(listener)?}", .None)?
+        let outgoing = std.sync.Channel.new<leech.core.UiCommand>(8)
+        defer outgoing.release()
+        let bridge = std.sync.Mutex.new(Bridge {})
+        defer { let _ = bridge.into_inner() }
+        let done = std.sync.Atomic.new(false)
+        let closed_at = scope {
+            let client = fork {
+                defer done.store(true, .Release)
+                remote_worker(c, bridge, outgoing)
+            }
+            std.sys.Clock.sleep(std.time.millis(150))
+            let at = std.sys.Clock.now()
+            outgoing.close()
+            await_flush(done)
+            client.cancel()
+            at
+        }
+        let waited = (std.sys.Clock.now() - closed_at) / 1000000
+        assert waited < 1500
+    }
+}
+
+test "the deck says when its engine or seedbox is gone and when the seedbox returns" {
+    provide { std.sys.Host } {
+        let handle = leech.engine.EngineHandle.new()
+        defer handle.close()
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let meter = std.sync.Mutex.new(Meter {})
+        defer { let _ = meter.into_inner() }
+        let outgoing = std.sync.Channel.new<leech.core.UiCommand>(1)
+        defer outgoing.release()
+        let bridge = std.sync.Mutex.new(Bridge { remote: true, latest: .Some(handle.snapshot()), trouble: .Some(.Disconnected { detail: "Connection lost" }) })
+        defer { let _ = bridge.into_inner() }
+        exercise_notices(handle, stop, meter, bridge, outgoing)
+    }
+}
+
+priv fn exercise_notices(handle: leech.engine.EngineHandle, stop: std.tasks.CancelSource, meter: std.sync.Mutex<Meter>,
+    bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<leech.core.UiCommand>)
+{
+    provide { Desktop(handle, "http://127.0.0.1", stop, meter, bridge, outgoing) } {
+        let state = leech.ui.UiState.new()
+        refresh(mut state)
+        assert state.notice == "Disconnected: Connection lost"
+        refresh(mut state)
+        assert state.notice == "Disconnected: Connection lost" && !seedbox_live(state)
+        dispatch(mut state, .SetFlowPreset { preset: .Donor })
+        assert state.notice == "Disconnected: The seedbox is offline"
+        bridge.with { mut b => b.online = true }
+        refresh(mut state)
+        assert state.notice == "" && seedbox_live(state)
+        // A command the seedbox refused is no connection trouble, so it stays.
+        complain(bridge, .InvalidCommand { detail: "Command rejected" })
+        refresh(mut state)
+        refresh(mut state)
+        assert state.notice == "Not accepted: Command rejected"
+        dispatch(mut state, .SetFlowPreset { preset: .Donor })
+        assert state.notice == ""
+        dispatch(mut state, .SetFlowPreset { preset: .Donor })
+        assert state.notice == "I/O error: Too many commands are waiting"
+        stop.cancel()
+        refresh(mut state)
+        assert state.notice == "Disconnected: The local transfer engine stopped"
+    }
+}
+
+test "CPU use is in tenths of a percent of one core" {
+    assert cpu_tenths(0, 0) == 0
+    assert cpu_tenths(25000000, 1000000000) == 25
+    assert cpu_tenths(8000000000, 1000000000) == 8000
+    assert cpu_tenths(18446744073709551615, 1) == 65535
 }

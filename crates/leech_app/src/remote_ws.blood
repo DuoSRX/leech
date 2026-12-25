@@ -8,14 +8,14 @@ pub struct RemoteWsClient {
 
 pub fn RemoteWsClient.new(url: str, token: Option<str>) -> RemoteWsClient fails { leech.engine.EngineError } {
     let parts = std.text.split_once(url, "://") ?? fail leech.engine.EngineError.Protocol
-    let secure = match parts.before {
+    let secure = match std.text.lower(parts.before) {
         "http" | "ws" => false,
         "https" | "wss" => true,
         _ => fail leech.engine.EngineError.Protocol,
     }
     let trimmed = std.text.strip_suffix(parts.after, "/") ?? parts.after.clone()
     let host = std.text.strip_suffix(trimmed, "/ws") ?? trimmed.clone()
-    if std.text.contains(host, "/") || std.text.contains(host, "@") { fail .Protocol }
+    if std.text.contains(host, "/") || std.text.contains(host, "@") || std.text.contains(host, "#") { fail .Protocol }
     let base = if secure { "https://$host" } else { "http://$host" }
     let parsed = http.parse_url(base) ?? fail leech.engine.EngineError.Protocol
     if parsed.target != "/" { fail .Protocol }
@@ -48,12 +48,25 @@ pub fn RemoteWsClient.connect(c: RemoteWsClient) -> http.WsConn
         client: http.WsClientConfig { max_frame_bytes: 16777216, max_message_bytes: 16777216 } })?
 }
 
+/// Wait after a lost connection. It doubles with each failure up to the second value.
+priv const RETRY_MIN_NS: u64 = 500000000
+priv const RETRY_MAX_NS: u64 = 10000000000
+/// How long HTTP polling stands in for a refused WebSocket before the next attempt at one.
+priv const WS_RETRY_NS: u64 = 15000000000
+/// How long commands queued before the window closed may still take to go out.
+priv const FLUSH_NS: u64 = 500000000
+
+priv const UNAVAILABLE: str = "Seedbox unavailable. Check URL and credentials."
+
 priv struct Bridge {
     start_remote: bool = false
     online: bool = false
     remote: bool = false
     latest: Option<leech.core.UiSnapshot> = .None
-    error: str = ""
+    /// Shown once by the next poll, as long as the person is on or waiting for the seedbox.
+    trouble: Option<leech.core.SessionError> = .None
+    /// The window has said that the local engine is gone.
+    engine_lost: bool = false
     rtt: u32 = 0
 }
 
@@ -67,21 +80,30 @@ priv fn remote_host(url: str, connected: bool, rtt: u32) -> leech.core.HostTarge
 }
 
 // Only bounded queue operations and memory copies occur on the window thread.
-priv layer Desktop(handle: leech.engine.EngineHandle, url: str, bridge: std.sync.Mutex<Bridge>,
-    outgoing: std.sync.Channel<leech.core.UiCommand>): leech.core.LeechSession {
+priv layer Desktop(handle: leech.engine.EngineHandle, url: str, stop: std.tasks.CancelSource, meter: std.sync.Mutex<Meter>,
+    bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<leech.core.UiCommand>): leech.core.LeechSession {
     fn poll_snapshot() -> Option<leech.core.UiSnapshot> fails { leech.core.SessionError } {
         let snap = handle.snapshot()
-        if url == "" { return .Some(move snap) }
+        meter.with { m => m.stamp(mut snap) }
+        let alive = !stop.is_cancelled()
+        snap.host.connected = alive
         let result: Option<leech.core.UiSnapshot> = bridge.with { mut b =>
-            if b.start_remote && b.online { b.remote = true; b.start_remote = false }
-            let target = remote_host(url, b.online, b.rtt)
-            let frame = if b.remote && b.latest is .Some(s) { s.clone() } else { snap.clone() }
-            frame.host = if b.remote { target.clone() } else { local_host() }
-            frame.available_hosts = [local_host(), target]
-            if b.remote && b.error != "" {
-                let detail = std.mem.replace(mut b.error, "")
-                fail leech.core.SessionError.Disconnected { detail }
+            if !alive && !b.engine_lost {
+                b.engine_lost = true
+                fail leech.core.SessionError.Disconnected { detail: "The local transfer engine stopped" }
             }
+            if url == "" { return Option.Some(snap.clone()) }
+            if b.start_remote && b.online { b.remote = true; b.start_remote = false }
+            if (b.remote || b.start_remote) && b.trouble is .Some(_) {
+                let .Some(why) = move std.mem.replace(mut b.trouble, .None) else { return Option.None }
+                fail move why
+            }
+            let target = remote_host(url, b.online, b.rtt)
+            let local = local_host()
+            local.connected = alive
+            let frame = if b.remote && b.latest is .Some(s) { s.clone() } else { snap.clone() }
+            frame.host = if b.remote { target.clone() } else { local.clone() }
+            frame.available_hosts = [move local, target]
             Option.Some(move frame)
         }
         result
@@ -92,15 +114,17 @@ priv layer Desktop(handle: leech.engine.EngineHandle, url: str, bridge: std.sync
         if cmd is .SwitchHost { host_id } {
             bridge.with { mut b =>
                 if host_id != "local" && (url == "" || !b.online) {
-                    fail leech.core.SessionError.Disconnected { detail: "Seedbox unavailable. Check URL and credentials." }
+                    fail leech.core.SessionError.Disconnected { detail: UNAVAILABLE }
                 }
                 b.start_remote = false
                 b.remote = host_id != "local"
+                b.trouble = .None
             }
             return
         }
         if (bridge.with { b => b.remote }) {
-            if !(bridge.with { b => b.online }) || outgoing.try_send(move cmd) is .Err(_) { fail .Disconnected { detail: "Seedbox queue unavailable" } }
+            if !(bridge.with { b => b.online }) { fail .Disconnected { detail: "The seedbox is offline" } }
+            if outgoing.try_send(move cmd) is .Err(_) { fail .Io { detail: "Too many commands are waiting" } }
         } else { handle.dispatch(move cmd)? }
     }
 
@@ -109,58 +133,117 @@ priv layer Desktop(handle: leech.engine.EngineHandle, url: str, bridge: std.sync
     }
 }
 
-priv fn stream(c: RemoteWsClient, bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<leech.core.UiCommand>)
+priv fn complain(bridge: std.sync.Mutex<Bridge>, why: leech.core.SessionError) {
+    bridge.with { mut b => b.trouble = .Some(why.clone()) }
+}
+
+priv fn deliver(bridge: std.sync.Mutex<Bridge>, snapshot: leech.core.UiSnapshot, rtt: u32) {
+    bridge.with { mut b => b.latest = .Some(snapshot.clone()); b.online = true; b.rtt = rtt }
+}
+
+/// Runs one WebSocket until it fails or the window closes. True if it ever delivered a snapshot.
+priv fn stream(c: RemoteWsClient, bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<leech.core.UiCommand>) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     let start = std.sys.Clock.now()
-    let ws = c.connect() ?? return
-    defer ws.abort()
+    let ws = c.connect() ?? return false
     let rtt = ((std.sys.Clock.now() - start) / 1000000).to_u32()
+    let live = false
+    if pump(mut ws, rtt, mut live, bridge, outgoing) {
+        // Aborting could discard the last command. A closing handshake lets it arrive.
+        ws.close(http.WsClose.normal(), 250)
+    } else { ws.abort() }
+    live
+}
+
+/// True once the window has closed and everything it queued was sent; false when the socket is no longer usable.
+priv fn pump(mut ws: http.WsConn, rtt: u32, mut live: bool, bridge: std.sync.Mutex<Bridge>,
+    outgoing: std.sync.Channel<leech.core.UiCommand>) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+{
     let last = std.sys.Clock.now()
-    while !outgoing.is_closed() && std.sys.Clock.now() - last < 5000000000 {
+    while std.sys.Clock.now() - last < 5000000000 {
+        // Read this first: nothing joins the queue after it closes, so the drain below is then the last.
+        let closing = outgoing.is_closed()
         while outgoing.try_recv() is .Ok(cmd) {
-            ws.send_text(leech.core.encode_command_json(cmd), http.read_deadline(std.sys.Clock.now(), 2000)) ?? return
+            ws.send_text(leech.core.encode_command_json(cmd), http.read_deadline(std.sys.Clock.now(), 2000)) ?? {
+                complain(bridge, .Io { detail: "The last command may not have arrived" })
+                return false
+            }
         }
+        if closing { return true }
         let event = try { ws.next_event(http.read_deadline(std.sys.Clock.now(), 40))? } catch {
             http.WsConnError.Transport(.Timeout {}) => continue,
-            http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => return,
+            http.WsConnError.Protocol(_) | http.WsConnError.Transport(_) => return false,
         }
-        let .Some(ev) = move event else { return }
-        if ev is .Closed(_) { return }
+        let .Some(ev) = move event else { return false }
+        if ev is .Closed(_) { return false }
         let .Message(.Text(json)) = move ev else { continue }
-        let msg = leech.core.decode_daemon_event_json(json) ?? return
+        let msg = leech.core.decode_daemon_event_json(json) ?? return false
         last = std.sys.Clock.now()
         match move msg {
-            .Snapshot { snapshot } => bridge.with { mut b => b.latest = .Some(snapshot.clone()); b.online = true; b.rtt = rtt },
-            .CommandError { message } => bridge.with { mut b => b.error = message.clone() },
+            .Snapshot { snapshot } => { live = true; deliver(bridge, snapshot, rtt) },
+            .CommandError { message } => complain(bridge, .InvalidCommand { detail: message }),
             .Notice { .. } => {},
+        }
+    }
+    false
+}
+
+/// A reverse proxy may permit HTTP but block the WebSocket upgrade. True if a poll delivered a snapshot.
+priv fn poll(c: RemoteWsClient, bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<leech.core.UiCommand>) -> bool
+    needs { http.Client, std.sys.Clock }
+{
+    let live = false
+    let until = std.sys.Clock.now() + WS_RETRY_NS
+    while std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
+        let closing = outgoing.is_closed()
+        while outgoing.try_recv() is .Ok(cmd) { post_or_complain(c, bridge, cmd) }
+        if closing { return live }
+        let start = std.sys.Clock.now()
+        let snap = c.fetch() ?? return live
+        live = true
+        deliver(bridge, snap, ((std.sys.Clock.now() - start) / 1000000).to_u32())
+        if outgoing.recv_timeout(500000000) is .Ok(cmd) { post_or_complain(c, bridge, cmd) }
+    }
+    live
+}
+
+priv fn post_or_complain(c: RemoteWsClient, bridge: std.sync.Mutex<Bridge>, cmd: leech.core.UiCommand) needs { http.Client } {
+    try { c.post(cmd)? } catch {
+        e => complain(bridge, if e.status() is .Some(_) { .InvalidCommand { detail: "Command rejected" } }
+            else { .Io { detail: "The last command may not have arrived" } })
+    }
+}
+
+/// Keeps `bridge` current until `outgoing` closes or this task is cancelled.
+priv fn remote_worker(c: RemoteWsClient, bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<leech.core.UiCommand>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.tasks.Tasks }
+{
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let retry = RETRY_MIN_NS
+        while !outgoing.is_closed() && !std.tasks.scope_cancelled() {
+            if stream(c, bridge, outgoing) || poll(c, bridge, outgoing) {
+                // It worked a moment ago, so another try is due soon, but never in a busy loop.
+                retry = RETRY_MIN_NS
+            } else {
+                bridge.with { mut b =>
+                    if b.online { b.trouble = .Some(.Disconnected { detail: "Connection lost" }) }
+                    else if b.start_remote { b.trouble = .Some(.Disconnected { detail: UNAVAILABLE }) }
+                    b.online = false
+                }
+                // Commands for a session that is gone must not run in the next one.
+                while outgoing.try_recv() is .Ok(_) {}
+            }
+            if outgoing.is_closed() { break }
+            std.tasks.sleep(std.time.nanos(retry)) ?? break
+            retry = std.num.min<u64>(retry * 2, RETRY_MAX_NS)
         }
     }
 }
 
-priv fn remote_worker(c: RemoteWsClient, bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<leech.core.UiCommand>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns }
-{
-    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-        while !outgoing.is_closed() {
-            stream(c, bridge, outgoing)
-            if outgoing.is_closed() { break }
-            // A reverse proxy may permit HTTP but block the WS upgrade.
-            let start = std.sys.Clock.now()
-            let snap = c.fetch() ?? {
-                bridge.with { mut b =>
-                    if b.latest is .Some(_) { b.error = "Connection lost" }
-                    b.online = false
-                }
-                while outgoing.try_recv() is .Ok(_) {}
-                std.sys.Clock.sleep(std.time.millis(750))
-                continue
-            }
-            let rtt = ((std.sys.Clock.now() - start) / 1000000).to_u32()
-            bridge.with { mut b => b.latest = .Some(snap.clone()); b.online = true; b.rtt = rtt }
-            if outgoing.recv_timeout(500000000) is .Ok(cmd) {
-                c.post(cmd) ?? bridge.with { mut b => b.error = "Command rejected" }
-            }
-        }
-    }
+/// Lets `remote_worker` send what the closed window left in the queue, but not wait on a dead host.
+priv fn await_flush(done: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + FLUSH_NS
+    while !done.load(.Acquire) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(10)) }
 }
