@@ -1,0 +1,5 @@
+Workspace {
+    members: [
+        "crates/leech_core"
+    ]
+}

@@ -1,0 +1,15 @@
+# Blood compiler cache & build artifacts
+.blood/
+blood-out/
+*.wasm
+*.dylib
+*.so
+*.a
+/leech
+/leech_app
+/leech_daemon
+
+# Scratch & temporary renders
+scratch/
+*.tmp
+.DS_Store

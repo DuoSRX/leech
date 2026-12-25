@@ -1,0 +1,173 @@
+namespace leech.core
+
+/// Single time-series sample for the dual-axis Download/Upload ECG throughput monitor.
+@derive(Copy, Eq, std.Json)
+pub struct EcgSample {
+    pub t_ms: u64
+    pub down_bps: u64
+    pub up_bps: u64
+    pub verified_pieces: u32
+}
+
+/// Condensed row representation for the transfer queue list.
+@derive(std.Json)
+pub struct TorrentSummary {
+    pub info_hash: str
+    pub name: str
+    pub status: TransferStatus
+    pub total_bytes: u64
+    pub done_bytes: u64
+    pub uploaded_bytes: u64
+    pub down_bps: u64
+    pub up_bps: u64
+    pub eta_secs: Option<u64>
+    pub ratio: f64
+    pub blood_type: BloodType
+    pub sequential_enabled: bool
+    pub sequential_playhead_pct: u16
+    pub seeders: u32
+    pub leechers: u32
+    pub connected_peers: u32
+    pub availability_tenths: u32
+    pub piece_count: u32
+    pub verified_pieces: u32
+    /// Up to 64 downsampled piece-density buckets (0..255) for micro-bitfield queue strips.
+    pub micro_strip: Vec<u8>
+    pub error_message: Option<str>
+}
+
+/// File-tree row inside the selected torrent inspector.
+@derive(Eq, std.Json)
+pub struct FileView {
+    pub index: u32
+    pub path: str
+    pub size_bytes: u64
+    pub done_bytes: u64
+    pub priority: FilePriority
+}
+
+/// Live peer row (drives both the Peers table and the pulsing swarm canvas).
+@derive(Eq, std.Json)
+pub struct PeerView {
+    pub id: str
+    pub addr: str
+    pub client: str
+    pub country: str
+    pub transport: TransportKind
+    pub down_bps: u64
+    pub up_bps: u64
+    pub progress_milli: u16
+    pub am_choking: bool
+    pub peer_choking: bool
+    pub am_interested: bool
+    pub peer_interested: bool
+    pub is_seed: bool
+    pub rtt_ms: u32
+    pub in_flight_blocks: u16
+}
+
+/// Tracker status row inside the selected torrent inspector.
+@derive(Eq, std.Json)
+pub struct TrackerView {
+    pub url: str
+    pub status: str
+    pub seeders: u32
+    pub leechers: u32
+    pub next_announce_secs: u32
+    pub last_error: Option<str>
+}
+
+/// Detailed view sent only for the currently selected torrent to keep WS frames compact.
+@derive(std.Json)
+pub struct TorrentDetail {
+    pub info_hash: str
+    pub piece_count: u32
+    pub piece_length: u32
+    pub hash_mode: str
+    pub save_dir: str
+    /// Packed `PieceState.to_u8()` values (0=Missing..5=Corrupt), capped/downsampled for huge swarms.
+    pub piece_states: Vec<u8>
+    pub files: Vec<FileView>
+    pub peers: Vec<PeerView>
+    pub trackers: Vec<TrackerView>
+}
+
+/// Full engine snapshot pushed to desktop & WebAssembly UIs (identical over Channel and WebSocket).
+@derive(std.Json)
+pub struct UiSnapshot {
+    pub seq: u64
+    pub timestamp_ms: u64
+    pub host: HostTarget
+    pub available_hosts: Vec<HostTarget>
+    pub flow_preset: FlowPreset
+    pub global_down_bps: u64
+    pub global_up_bps: u64
+    pub dht_nodes: u32
+    pub open_connections: u32
+    pub disk_ring_used_bytes: u64
+    pub disk_ring_cap_bytes: u64
+    pub rss_bytes: u64
+    pub cpu_pct_tenths: u16
+    pub ecg_history: Vec<EcgSample>
+    pub torrents: Vec<TorrentSummary>
+    pub selected: Option<TorrentDetail>
+}
+
+/// Commands issued by the desktop UI, Wasm seedbox deck, or REST/WS API clients.
+@derive(Eq, std.Json)
+pub enum UiCommand {
+    SelectTorrent { info_hash: str }
+    AddMagnet { uri: str, save_dir: Option<str>, sequential: bool }
+    AddTorrentBytes { bencode_base64: str, save_dir: Option<str>, sequential: bool }
+    Pause { info_hash: str }
+    Resume { info_hash: str }
+    Remove { info_hash: str, delete_files: bool }
+    Reannounce { info_hash: str }
+    Recheck { info_hash: str }
+    SetSequential { info_hash: str, enabled: bool, playhead_piece: Option<u32> }
+    SetFilePriority { info_hash: str, file_index: u32, priority: FilePriority }
+    SetFlowPreset { preset: FlowPreset }
+    SwitchHost { host_id: str }
+    Tick { dt_ms: u32 }
+}
+
+/// Envelope pushed from daemon -> UI over WebSocket.
+@derive(std.Json)
+pub enum DaemonEvent {
+    Snapshot { snapshot: UiSnapshot }
+    Notice { level: str, message: str }
+    CommandError { message: str }
+}
+
+/// Typed session transport / dispatch error.
+@derive(Eq, std.Json)
+pub enum SessionError {
+    Disconnected { detail: str }
+    InvalidCommand { detail: str }
+    NotFound { info_hash: str }
+    Io { detail: str }
+}
+
+pub fn encode_snapshot_json(snap: UiSnapshot) -> str {
+    std.json.encode(snap)
+}
+
+pub fn decode_snapshot_json(raw: str) -> UiSnapshot fails { std.json.Bad } {
+    std.json.decode<UiSnapshot>(raw)?
+}
+
+pub fn encode_command_json(cmd: UiCommand) -> str {
+    std.json.encode(cmd)
+}
+
+pub fn decode_command_json(raw: str) -> UiCommand fails { std.json.Bad } {
+    std.json.decode<UiCommand>(raw)?
+}
+
+pub fn encode_daemon_event_json(ev: DaemonEvent) -> str {
+    std.json.encode(ev)
+}
+
+pub fn decode_daemon_event_json(raw: str) -> DaemonEvent fails { std.json.Bad } {
+    std.json.decode<DaemonEvent>(raw)?
+}

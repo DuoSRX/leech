@@ -1,0 +1,111 @@
+namespace leech.core
+
+/// Standard BitTorrent request block length (16 KiB).
+pub const BLOCK_LEN: u32 = 16384u32
+
+/// Maximum accepted block length from a peer (128 KiB safety ceiling).
+pub const MAX_BLOCK_LEN: u32 = 131072u32
+
+/// Canonical torrent identity supporting BitTorrent v1 (SHA-1), v2 (SHA-256), and hybrid swarms.
+@derive(Copy, Eq, Hash)
+pub enum InfoHash {
+    V1 { bytes: [u8; 20] }
+    V2 { bytes: [u8; 32] }
+    Hybrid { v1: [u8; 20], v2: [u8; 32] }
+}
+
+/// 20-byte BitTorrent peer identifier (`-LC0010-...`).
+@derive(Copy, Eq, Hash)
+pub struct PeerId {
+    pub bytes: [u8; 20]
+}
+
+/// A single byte range within a piece.
+@derive(Copy, Eq, Hash, Ord, std.Json)
+pub struct BlockSpec {
+    pub piece: u32
+    pub offset: u32
+    pub length: u32
+}
+
+pub fn InfoHash.v1_bytes(h: InfoHash) -> Option<[u8; 20]> {
+    match h {
+        .V1 { bytes } => .Some(bytes),
+        .V2 { .. } => .None,
+        .Hybrid { v1, .. } => .Some(v1),
+    }
+}
+
+pub fn InfoHash.v2_bytes(h: InfoHash) -> Option<[u8; 32]> {
+    match h {
+        .V1 { .. } => .None,
+        .V2 { bytes } => .Some(bytes),
+        .Hybrid { v2, .. } => .Some(v2),
+    }
+}
+
+/// 20-byte tracker/DHT announce key: v1 hash if present, else truncated v2 hash (BEP 52).
+pub fn InfoHash.announce_hash(h: InfoHash) -> [u8; 20] {
+    match h {
+        .V1 { bytes } => bytes,
+        .Hybrid { v1, .. } => v1,
+        .V2 { bytes } => {
+            let out: [u8; 20] = [0u8; 20]
+            for i in 0u64..20u64 {
+                out[i] = bytes[i]
+            }
+            out
+        }
+    }
+}
+
+pub fn InfoHash.hash_mode_label(h: InfoHash) -> str {
+    match h {
+        .V1 { .. } => "SHA-1",
+        .V2 { .. } => "SHA-256",
+        .Hybrid { .. } => "Hybrid",
+    }
+}
+
+/// Canonical lowercase hex string (40 chars for v1, 64 chars for v2, 64-char v2 primary for hybrid).
+pub fn InfoHash.to_hex(h: InfoHash) -> str {
+    match h {
+        .V1 { bytes } => std.enc.hex_str(bytes),
+        .V2 { bytes } => std.enc.hex_32(bytes),
+        .Hybrid { v2, .. } => std.enc.hex_32(v2),
+    }
+}
+
+/// Parse a 40-char hex (v1) or 64-char hex (v2) info-hash string.
+pub fn InfoHash.from_hex(s: str) -> InfoHash fails { std.Malformed } {
+    if s.len() == 40u64 {
+        let out: [u8; 20] = [0u8; 20]
+        let n = std.enc.hex_decode(s, mut out)?
+        if n != 20u64 { fail std.Malformed { at: n } }
+        InfoHash.V1 { bytes: out }
+    } else if s.len() == 64u64 {
+        let out: [u8; 32] = [0u8; 32]
+        let n = std.enc.hex_decode(s, mut out)?
+        if n != 32u64 { fail std.Malformed { at: n } }
+        InfoHash.V2 { bytes: out }
+    } else {
+        fail std.Malformed { at: 0u64 }
+    }
+}
+
+/// Construct a deterministic or random Leech peer ID with prefix `-LC0010-`.
+pub fn PeerId.generate(seed_bytes: [u8; 12]) -> PeerId {
+    let out: [u8; 20] = [0u8; 20]
+    let prefix = b"-LC0010-"
+    for i in 0u64..8u64 {
+        out[i] = prefix[i]
+    }
+    for i in 0u64..12u64 {
+        out[8u64 + i] = seed_bytes[i]
+    }
+    PeerId { bytes: out }
+}
+
+pub fn PeerId.to_hex(id: PeerId) -> str {
+    std.enc.hex_str(id.bytes)
+}

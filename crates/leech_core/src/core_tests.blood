@@ -1,0 +1,115 @@
+namespace leech.core
+
+test "info_hash hex round-trip v1 and v2" {
+    let raw_v1: [u8; 20] = [
+        0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xabu8, 0xcdu8, 0xefu8, 0x10u8, 0x20u8,
+        0x30u8, 0x40u8, 0x50u8, 0x60u8, 0x70u8, 0x80u8, 0x90u8, 0xa0u8, 0xb0u8, 0xc0u8,
+    ]
+    let h1 = InfoHash.V1 { bytes: raw_v1 }
+    let hex1 = h1.to_hex()
+    assert hex1.len() == 40u64
+    let parsed1 = InfoHash.from_hex(hex1)?
+    assert parsed1 == h1
+    assert h1.hash_mode_label() == "SHA-1"
+
+    let raw_v2: [u8; 32] = [0x5au8; 32]
+    let h2 = InfoHash.V2 { bytes: raw_v2 }
+    let hex2 = h2.to_hex()
+    assert hex2.len() == 64u64
+    let parsed2 = InfoHash.from_hex(hex2)?
+    assert parsed2 == h2
+    assert h2.hash_mode_label() == "SHA-256"
+    let ann = h2.announce_hash()
+    assert ann[0u64] == 0x5au8
+    assert ann[19u64] == 0x5au8
+}
+
+test "peer_id prefix" {
+    let pid = PeerId.generate([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8])
+    assert pid.bytes[0u64] == '-'
+    assert pid.bytes[1u64] == 'L'
+    assert pid.bytes[2u64] == 'C'
+    assert pid.to_hex().len() == 40u64
+}
+
+test "blood_type ratio classification monotonic" {
+    assert blood_type_from_ratio(12.5) == BloodType.ONeg
+    assert blood_type_from_ratio(10.0).code() == "O-"
+    assert blood_type_from_ratio(3.5) == BloodType.OPos
+    assert blood_type_from_ratio(1.8) == BloodType.ANeg
+    assert blood_type_from_ratio(1.0) == BloodType.APos
+    assert blood_type_from_ratio(0.7) == BloodType.BPos
+    assert blood_type_from_ratio(0.3) == BloodType.BNeg
+    assert blood_type_from_ratio(0.15) == BloodType.ABNeg
+    assert blood_type_from_ratio(0.02) == BloodType.ABPos
+
+    verify.property(seed: 42, trials: 200) { mut t =>
+        let a = t.uint_span(0u64, 2000u64).to_f64() / 100.0
+        let b = t.uint_span(0u64, 2000u64).to_f64() / 100.0
+        let lo = if a <= b { a } else { b }
+        let hi = if a <= b { b } else { a }
+        // Higher ratio has smaller or equal enum rank (ONeg=0 is best donor, ABPos=7 is leecher)
+        blood_type_from_ratio(hi) <= blood_type_from_ratio(lo)
+    }
+}
+
+test "snapshot and command json round-trip" {
+    let swarm = MockSwarm.new()
+    let snap = swarm.snapshot()
+    assert snap.torrents.len() == 4u64
+    assert snap.selected.is_some()
+
+    let encoded = encode_snapshot_json(snap)
+    let decoded = decode_snapshot_json(encoded)?
+    assert decoded.seq == snap.seq
+    assert decoded.torrents.len() == snap.torrents.len()
+    assert decoded.host.id == "local"
+
+    let cmd = UiCommand.AddMagnet {
+        uri: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+        save_dir: .Some("/tmp/leech"),
+        sequential: true,
+    }
+    let cmd_json = encode_command_json(cmd)
+    let cmd_back = decode_command_json(cmd_json)?
+    assert cmd_back == cmd
+
+    let ev = DaemonEvent.Snapshot { snapshot: move decoded }
+    let ev_json = encode_daemon_event_json(ev)
+    let ev_back = decode_daemon_event_json(ev_json)?
+    assert ev_back is .Snapshot { .. }
+}
+
+test "LeechSession.Mock effect service dispatch and host switching" {
+    let shared = std.sync.Shared.new_mutex(MockSwarm.new())
+    defer std.sync.Shared.release_mutex(move shared)
+
+    provide { LeechSession.Mock(shared) } {
+        let host0 = LeechSession.host_info()
+        assert host0.id == "local"
+
+        LeechSession.dispatch(UiCommand.SetFlowPreset { preset: FlowPreset.Stealth })?
+        LeechSession.dispatch(UiCommand.Tick { dt_ms: 500u32 })?
+        let .Some(snap1) = LeechSession.poll_snapshot()? else {
+            assert false
+            return
+        }
+        assert snap1.flow_preset == FlowPreset.Stealth
+
+        LeechSession.dispatch(UiCommand.SwitchHost { host_id: "seedbox-hel1" })?
+        let host1 = LeechSession.host_info()
+        assert host1.id == "seedbox-hel1"
+        assert host1.kind == HostKind.RemoteSeedbox
+
+        LeechSession.dispatch(UiCommand.AddMagnet {
+            uri: "magnet:?xt=urn:btih:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            save_dir: .None,
+            sequential: true,
+        })?
+        let .Some(snap2) = LeechSession.poll_snapshot()? else {
+            assert false
+            return
+        }
+        assert snap2.torrents.len() == 3u64
+    }
+}

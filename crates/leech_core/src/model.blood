@@ -1,0 +1,218 @@
+namespace leech.core
+
+/// High-level lifecycle state of a torrent transfer.
+@derive(Copy, Eq, Hash, std.Json)
+pub enum TransferStatus {
+    Metadata
+    Checking
+    Downloading
+    Streaming
+    Seeding
+    Paused
+    Stalled
+    Error
+}
+
+/// Verification and download state of a single piece (also packed as u8 0..5 in UI piece maps).
+@derive(Copy, Eq, Hash, std.Json)
+pub enum PieceState {
+    Missing
+    Requested
+    Downloaded
+    Verifying
+    Verified
+    Corrupt
+}
+
+pub fn PieceState.to_u8(s: PieceState) -> u8 {
+    match s {
+        .Missing => 0u8,
+        .Requested => 1u8,
+        .Downloaded => 2u8,
+        .Verifying => 3u8,
+        .Verified => 4u8,
+        .Corrupt => 5u8,
+    }
+}
+
+pub fn PieceState.from_u8(b: u8) -> PieceState {
+    match b {
+        1u8 => PieceState.Requested,
+        2u8 => PieceState.Downloaded,
+        3u8 => PieceState.Verifying,
+        4u8 => PieceState.Verified,
+        5u8 => PieceState.Corrupt,
+        _ => PieceState.Missing,
+    }
+}
+
+/// Selective file download priority.
+@derive(Copy, Eq, Hash, Ord, std.Json)
+pub enum FilePriority {
+    Skip
+    Low
+    Normal
+    High
+    Immediate
+}
+
+/// Traffic shaping & swarm behavior preset.
+@derive(Copy, Eq, Hash, std.Json)
+pub enum FlowPreset {
+    Stealth
+    OpenVein
+    Donor
+}
+
+/// Concrete engine limits derived from a `FlowPreset`.
+@derive(Copy, Eq, std.Json)
+pub struct FlowLimits {
+    /// 0 means unlimited.
+    pub down_limit_bps: u64
+    /// 0 means unlimited.
+    pub up_limit_bps: u64
+    pub max_peers_per_torrent: u32
+    pub max_global_peers: u32
+    pub utp_only: bool
+    pub prefer_upload: bool
+    pub upload_slots: u32
+}
+
+pub fn FlowPreset.limits(preset: FlowPreset) -> FlowLimits {
+    match preset {
+        .Stealth => FlowLimits {
+            down_limit_bps: 4u64 * 1024u64 * 1024u64,
+            up_limit_bps: 1u64 * 1024u64 * 1024u64,
+            max_peers_per_torrent: 40u32,
+            max_global_peers: 120u32,
+            utp_only: true,
+            prefer_upload: false,
+            upload_slots: 4u32,
+        },
+        .OpenVein => FlowLimits {
+            down_limit_bps: 0u64,
+            up_limit_bps: 0u64,
+            max_peers_per_torrent: 120u32,
+            max_global_peers: 500u32,
+            utp_only: false,
+            prefer_upload: false,
+            upload_slots: 8u32,
+        },
+        .Donor => FlowLimits {
+            down_limit_bps: 12u64 * 1024u64 * 1024u64,
+            up_limit_bps: 0u64,
+            max_peers_per_torrent: 160u32,
+            max_global_peers: 600u32,
+            utp_only: false,
+            prefer_upload: true,
+            upload_slots: 16u32,
+        },
+    }
+}
+
+/// Share-ratio classification badge (`O-` universal donor -> `AB+` pure leecher).
+@derive(Copy, Eq, Hash, Ord, std.Json)
+pub enum BloodType {
+    ONeg
+    OPos
+    ANeg
+    APos
+    BPos
+    BNeg
+    ABNeg
+    ABPos
+}
+
+pub fn blood_type_from_ratio(ratio: f64) -> BloodType {
+    if ratio >= 10.0 {
+        BloodType.ONeg
+    } else if ratio >= 3.0 {
+        BloodType.OPos
+    } else if ratio >= 1.5 {
+        BloodType.ANeg
+    } else if ratio >= 1.0 {
+        BloodType.APos
+    } else if ratio >= 0.6 {
+        BloodType.BPos
+    } else if ratio >= 0.25 {
+        BloodType.BNeg
+    } else if ratio >= 0.1 {
+        BloodType.ABNeg
+    } else {
+        BloodType.ABPos
+    }
+}
+
+pub fn BloodType.code(bt: BloodType) -> str {
+    match bt {
+        .ONeg => "O-",
+        .OPos => "O+",
+        .ANeg => "A-",
+        .APos => "A+",
+        .BPos => "B+",
+        .BNeg => "B-",
+        .ABNeg => "AB-",
+        .ABPos => "AB+",
+    }
+}
+
+pub fn BloodType.label(bt: BloodType) -> str {
+    match bt {
+        .ONeg => "Universal donor",
+        .OPos => "Strong donor",
+        .ANeg => "Donor",
+        .APos => "Balanced",
+        .BPos => "Nearly even",
+        .BNeg => "Reciprocating",
+        .ABNeg => "Low ratio",
+        .ABPos => "Leecher",
+    }
+}
+
+/// Wire transport protocol for a peer connection.
+@derive(Copy, Eq, Hash, std.Json)
+pub enum TransportKind {
+    Tcp
+    Utp
+}
+
+/// Where the Leech engine is running.
+@derive(Copy, Eq, Hash, std.Json)
+pub enum HostKind {
+    Local
+    RemoteSeedbox
+}
+
+/// Describes either the local in-process engine or a remote headless seedbox daemon.
+@derive(Eq, std.Json)
+pub struct HostTarget {
+    pub id: str
+    pub label: str
+    pub kind: HostKind
+    pub endpoint: str
+    pub connected: bool
+    pub rtt_ms: u32
+}
+
+/// Static file metadata parsed from a `.torrent` or BEP 9 metadata exchange.
+@derive(Eq, std.Json)
+pub struct FileMeta {
+    pub index: u32
+    pub path: str
+    pub length: u64
+    pub offset: u64
+    pub is_padding: bool = false
+}
+
+/// Compact peer network address (IPv4 or IPv6 + port) used across tracker, DHT, PEX, and engine.
+@derive(Copy, Eq, Hash)
+pub struct PeerEndpoint {
+    pub addr: std.sys.SocketAddr
+    pub transport: TransportKind = TransportKind.Tcp
+}
+
+/// Tracker announce tier.
+@derive(Eq, std.Json)
+pub struct TrackerTier {
+    pub urls: Vec<str>
+}

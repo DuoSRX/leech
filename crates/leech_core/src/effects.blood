@@ -1,0 +1,37 @@
+namespace leech.core
+
+/// Unified session control surface shared by:
+/// - `LeechSession.Mock` (deterministic mock state stream for UI development & tests)
+/// - `LocalEngineSession` (in-process Channel bridge to `leech_engine`)
+/// - `RemoteWsSession` (WebSocket/HTTP client to a remote headless NAS/VPS `leech_app --daemon`)
+///
+/// Note on low-level I/O effects:
+/// Engine internals (`leech_engine`) use Blood's built-in algebraic effect services directly:
+/// `needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Dns, std.sys.Random, std.tasks.Tasks }`,
+/// which swap cleanly to `SimNet`, `MemFs`, `Clock.Test`, `Dns.Memory`, and `Tasks.Deterministic` in tests.
+pub service LeechSession {
+    fn poll_snapshot() -> Option<UiSnapshot> fails { SessionError };
+    fn dispatch(move cmd: UiCommand) fails { SessionError };
+    fn host_info() -> HostTarget;
+}
+
+/// In-memory stateful layer backed by a `MockSwarm` protected by a `Shared<Mutex<...>>`.
+pub layer LeechSession.Mock(state: std.sync.Shared<std.sync.Mutex<MockSwarm>>): LeechSession {
+    fn poll_snapshot() -> Option<UiSnapshot> fails { SessionError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            .Some(s.snapshot())
+        }
+    }
+
+    fn dispatch(move cmd: UiCommand) fails { SessionError } {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.apply(move cmd)?
+        }
+    }
+
+    fn host_info() -> HostTarget {
+        std.sync.Shared.with_mutex(state) { s =>
+            s.current_host()
+        }
+    }
+}
