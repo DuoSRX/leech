@@ -115,10 +115,10 @@ blood bench crates/leech_proto
 
 ## Verification & Security
 
-- **158 tests passing, 0 lint findings** across all 7 workspace crates (`blood check`, `blood test`, `blood lint`).
+- **182 tests passing, 0 lint findings** across all 7 workspace crates (`blood check`, `blood test`, `blood lint`).
 - **Exhaustive state-machine model checking (`pkg/verify`):** `TorrentSm` (`crates/leech_proto/src/session_sm.blood`) is model-checked across **3,172 reachable states and 37,052 transitions**, proving safety invariants and temporal liveness under silent peers, peer churn, pause/resume cycles, and injected piece corruption—supplemented by **3.7M+ seeded fuzz trials** and BEP 52 `libtorrent` reference test vectors.
 - **Sanitizers & deterministic property suites:** `leech_engine` passes clean under `--release`, `--asan`, `--tsan`, and `--ubsan`, backed by 5 seeded property suites covering Mainline DHT routing, uTP LEDBAT framing, HTTP/UDP tracker announces, the 64 MiB disk ring cap, and randomized peer/command interleavings.
-- **Cross-model adversarial audits:** Independent adversarial reviews uncovered and resolved **11 protocol defects** in `leech_proto` and **24 engine, concurrency, and security defects** in `leech_engine`, including:
+- **Cross-model adversarial audits:** Four independent cross-model reviews uncovered and resolved **69 defects** across the stack (**11** in `leech_proto`, **24** in `leech_engine`, **7** in `leech_ui` / `leech_preview`, and **27** in `leech_app` / `leech_wasm` / `web/`), including:
   - Strict **BEP 27 private-torrent isolation** (disabling DHT and PEX announces/gossip on private swarms).
   - **Path-traversal and cross-torrent file-clash rejection** before any disk allocation or write.
   - **Culprit-isolated per-block hash banning** so a single poisoned peer cannot stall shared endgame pieces.
@@ -138,7 +138,7 @@ blood bench crates/leech_proto
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
 
-# Typecheck, run all 158 tests, and lint all 7 workspace crates
+# Typecheck, run all 182 tests, and lint all 7 workspace crates
 blood check
 blood test
 blood lint crates/leech_core crates/leech_proto crates/leech_engine crates/leech_ui crates/leech_preview crates/leech_app crates/leech_wasm

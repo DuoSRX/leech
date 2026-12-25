@@ -34,7 +34,7 @@ blood guide ui
 blood guide testing
 
 # Build native & Wasm targets (local rustup provides wasm-ld on this machine)
-blood build leech_app.main --release -o ./leech
+blood build leech.app.main --release -o ./leech
 BLOOD_WASM_LD="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld" \
   blood build leech_wasm --target wasm32-unknown-unknown --emit cdylib -o ./web/leech.wasm
 ```
