@@ -1,7 +1,9 @@
 /// Interactive window over the selected session.
 namespace leech.app
 
-pub fn run_window(move state: leech.ui.UiState, o: Options) -> u8 needs { ui.WindowHost, leech.core.LeechSession } {
+priv fn run_window(move state: leech.ui.UiState, o: Options, meter: std.sync.Mutex<Meter>) -> u8
+    needs { ui.WindowHost, leech.core.LeechSession, std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio }
+{
     let spec = ui.app.WindowSpec {
         kind: .Standard {
             initial_size: ui.app.Size.new(o.width.to_f32(), o.height.to_f32())
@@ -20,6 +22,13 @@ pub fn run_window(move state: leech.ui.UiState, o: Options) -> u8 needs { ui.Win
         |mut s, move msg, mut cmds| {
             if leech.ui.update(mut s, move msg, mut cmds) is .Some(cmd) { dispatch(mut s, cmd.clone()) }
         },
-    )) {}
+    )) {
+        // The runner waits for a first window before it honors a close, so one that never opens would hang here.
+        if r.has_open_error(ui.app.MAIN) {
+            std.sys.Stdio.eprintln("leech: no window could be opened; use --daemon on a machine without a display")
+            return 3u8
+        }
+        meter.with { mut m => m.sample() }
+    }
     0u8
 }

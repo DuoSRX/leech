@@ -17,15 +17,31 @@ priv fn launch() -> u8
         }
     }
     if o.help {
-        std.sys.Stdio.eprintln(USAGE)
+        say(USAGE)
         return 0u8
     }
     if !o.mock {
-        let engine = configured(o) ?? {
-            std.sys.Stdio.eprintln("Could not initialize engine or load torrent")
-            return 1
+        try { o.check_live()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("leech: ${e.message()}")
+                return 2
+            }
+        }
+        let engine = try { configured(o)? } catch {
+            e => {
+                let why = match e {
+                    .Io => "the file could not be read",
+                    .BadPath => "it names an unsafe path, or the download directory is unusable",
+                    _ => "it is not a valid torrent or magnet link",
+                }
+                std.sys.Stdio.eprintln(if o.source == "" { "leech: could not start the engine" } else { "leech: could not load ${o.source}: $why" })
+                return 1
+            }
         }
         if o.daemon {
+            if o.config.auth_token.is_none() && !is_loopback(o.config.listen_ip) {
+                std.sys.Stdio.eprintln("leech: warning: anyone who can reach ${o.config.listen_ip.text()} controls this daemon; set --auth-token")
+            }
             run_daemon(o.config, move engine) ?? {
                 std.sys.Stdio.eprintln("Daemon failed to start or serve")
                 return 1
@@ -36,7 +52,6 @@ priv fn launch() -> u8
         state.ingest(engine.snapshot(std.sys.Clock.now() / 1000000))
         decorate(mut state, o)
         if o.out != "" {
-            if o.select is .Some(ix) && ix != 0 { return 2 }
             return render_png(move state, o)
         }
         return live(move engine, move state, o)
@@ -47,7 +62,11 @@ priv fn launch() -> u8
         let state = leech.ui.UiState.new()
         prepare(mut state, o)
         if o.record_demo != "" { record_demo(move state, o) }
-        else if o.out == "" { run_window(move state, o) }
+        else if o.out == "" {
+            let meter = std.sync.Mutex.new(Meter {})
+            defer { let _ = meter.into_inner() }
+            run_window(move state, o, meter)
+        }
         else { render_png(move state, o) }
     }
 }
@@ -75,7 +94,17 @@ pub fn refresh(mut state: leech.ui.UiState) needs { leech.core.LeechSession } {
             return
         }
     }
-    if snap is .Some(s) { state.ingest(s) }
+    let .Some(s) = snap else { return }
+    let was_live = seedbox_live(state)
+    state.ingest(s)
+    // The outage this notice speaks of is over.
+    if !was_live && seedbox_live(state) && std.text.starts_with(state.notice, "Disconnected: ") { state.report("") }
+}
+
+priv fn seedbox_live(state: leech.ui.UiState) -> bool {
+    let .Some(m) = state.model else { return false }
+    for h in m.hosts { if h.active { return h.connected && h.id != "local" } }
+    false
 }
 
 /// Puts the deck in the state the options ask for, through the same commands a person would send.
@@ -125,6 +154,8 @@ priv fn live(move engine: leech.engine.SwarmEngine, move state: leech.ui.UiState
     defer outgoing.release()
     let bridge = std.sync.Mutex.new(Bridge { start_remote: o.host == "remote" })
     defer { let _ = bridge.into_inner() }
+    let meter = std.sync.Mutex.new(Meter {})
+    defer { let _ = meter.into_inner() }
     // Transfer ownership once. Retaining a second copy of all piece metadata
     // for the lifetime of the window would skew the download benchmark.
     let startup = std.sync.Mutex.new(Option.Some(move engine))
@@ -135,15 +166,9 @@ priv fn live(move engine: leech.engine.SwarmEngine, move state: leech.ui.UiState
             let .Some(e) = move startup.with({ mut slot => std.mem.replace(mut slot, .None) }) else { fail leech.engine.EngineError.Closed }
             swarm(move e, o.config, handle)?
         }
-        let remote = fork {
-            if client is .Some(c) { remote_worker(c, bridge, outgoing) }
-        }
-        let result = if o.download { benchmark(o, handle, stop) } else {
-            desktop(handle, o, bridge, outgoing, move state)
-        }
-        outgoing.close()
+        let result = if o.download { benchmark(o, handle, stop) }
+            else { desktop(client, handle, o, stop, meter, bridge, outgoing, move state) }
         handle.shutdown()
-        remote.join_ok()
         if worker.join() is .Err(_) {
             std.sys.Stdio.eprintln("Swarm engine failed")
             return 1
@@ -152,10 +177,24 @@ priv fn live(move engine: leech.engine.SwarmEngine, move state: leech.ui.UiState
     }
 }
 
-priv fn desktop(handle: leech.engine.EngineHandle, o: Options, bridge: std.sync.Mutex<Bridge>,
-    outgoing: std.sync.Channel<leech.core.UiCommand>, move state: leech.ui.UiState) -> u8 needs { ui.WindowHost }
+/// Shows the window, with the seedbox link beside it, until the person closes it.
+priv fn desktop(client: Option<RemoteWsClient>, handle: leech.engine.EngineHandle, o: Options, stop: std.tasks.CancelSource,
+    meter: std.sync.Mutex<Meter>, bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<leech.core.UiCommand>,
+    move state: leech.ui.UiState) -> u8
+    needs { std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random,
+        std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost }
 {
-    provide { Desktop(handle, o.remote, bridge, outgoing) } {
-        run_window(move state, o)
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let remote = fork {
+            defer done.store(true, .Release)
+            if client is .Some(c) { remote_worker(c, bridge, outgoing) }
+        }
+        let code = provide { Desktop(handle, o.remote, stop, meter, bridge, outgoing) } { run_window(move state, o, meter) }
+        outgoing.close()
+        handle.shutdown()
+        await_flush(done)
+        remote.cancel()
+        code
     }
 }
