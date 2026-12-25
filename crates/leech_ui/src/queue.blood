@@ -1,0 +1,142 @@
+/// Left sidebar: filter pills over the list of transfers.
+namespace leech.ui
+
+/// Inner width of a card's right column: sidebar less list padding, card padding, tile and gap.
+priv const STRIP_W: f32 = 270.0
+priv const STRIP_H: f32 = 7.0
+
+pub fn queue(mut v: ui.View<UiMsg>, m: Model, filter: Filter) {
+    let pane = v.style(ui.Style { bg: .Some(ink(OBSIDIAN)), pad: ui.Insets { left: 12.0, top: 14.0, right: 12.0, bottom: 12.0 } })
+    v.col("queue", ui.Box { style: pane, w: .Fixed { pt: QUEUE_W }, h: .Fill, gap: 12.0 }) { v =>
+        v.row("filters", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, justify: .SpaceBetween, align: .Center }) { v =>
+            for i in 0u64..FILTERS.len() { filter_pill(mut v, i, FILTERS[i], m.filter_counts[i], FILTERS[i] == filter) }
+        }
+        v.scroll("list", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { v =>
+            let shown: u64 = 0
+            for c in m.cards {
+                if filter.admits(c.status) {
+                    card(mut v, c)
+                    shown += 1u64
+                }
+            }
+            if shown == 0u64 { empty_filter(mut v, filter) }
+        }
+        let paste = v.style(ui.Style {
+            radius: RADIUS_M
+            font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+            text_trim: .Cap
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(ink(SURFACE_RAISED))
+            border_w: 1.0
+            border: .Some(tint(HAIRLINE, EDGE_SOFT))
+            color: .Some(ink(BONE_MUTED))
+            hover_color: .Some(ink(BONE))
+        })
+        v.button_box("paste", "Paste a magnet link", .Fill, .Fixed { pt: 40.0 }, paste, UiMsg.OpenMagnet)
+    }
+}
+
+priv fn filter_pill(mut v: ui.View<UiMsg>, ix: u64, f: Filter, count: str, on: bool) {
+    let st = v.style(ui.Style {
+        radius: 7.0
+        pad: ui.Insets.xy(6.0, 0.0)
+        bg: .Some(if on { ink(SURFACE_HOVER) } else { ui.Color.clear() })
+        hover_bg: .Some(if on { ink(SURFACE_HOVER) } else { ink(SURFACE_RAISED) })
+        border_w: 1.0
+        border: .Some(if on { tint(HAIRLINE, EDGE) } else { ui.Color.clear() })
+    })
+    v.row_ix(ix, ui.Box { style: st, w: .Hug, h: .Fill, gap: 4.0, align: .Center }) { v =>
+        v.on_click(UiMsg.ShowFilter { filter: f })
+        if on { v.describe(ui.SELECTED, "") }
+        let name = type_style(mut v, 11.5, ui.FACE_MEDIUM, if on { BONE } else { BONE_MUTED })
+        v.text("name", f.label(), name)
+        let num = type_style(mut v, 11.5, ui.FACE_REGULAR, if on { BONE_MUTED } else { BONE_DIM })
+        v.text("count", count, num)
+    }
+}
+
+priv fn empty_filter(mut v: ui.View<UiMsg>, f: Filter) {
+    v.col("empty", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(12.0, 28.0) }), w: .Fill, h: .Hug, gap: 5.0, align: .Center }) { v =>
+        let title = type_style(mut v, 13.0, ui.FACE_MEDIUM, BONE_MUTED)
+        let text = match f {
+            .All => "No transfers yet",
+            .Downloading => "Nothing downloading",
+            .Streaming => "Nothing streaming",
+            .Seeding => "Nothing seeding",
+            .Paused => "Nothing paused",
+        }
+        v.text("title", text, title)
+    }
+}
+
+/// Blood type over the ratio that earned it.
+priv fn blood_tile(mut v: ui.View<UiMsg>, c: Card) {
+    let hue = blood_ink(c.blood)
+    let st = v.style(ui.Style {
+        radius: RADIUS_M
+        bg: .Some(tint(hue, 0.022))
+        border_w: 1.0
+        border: .Some(tint(hue, 0.16))
+    })
+    v.col("tile", ui.Box { style: st, w: .Fixed { pt: 48.0 }, h: .Fixed { pt: 54.0 }, align: .Center, justify: .Center, gap: 2.0 }) { v =>
+        let code = type_style(mut v, 16.0, ui.FACE_SEMIBOLD, hue)
+        v.text("code", c.code, code)
+        let ratio = type_style(mut v, 11.0, ui.FACE_REGULAR, BONE_MUTED)
+        v.text("ratio", c.ratio, ratio)
+    }
+}
+
+priv fn card(mut v: ui.View<UiMsg>, c: Card) {
+    let st = v.style(ui.Style {
+        radius: 10.0
+        pad: ui.Insets { left: 12.0, top: 11.0, right: 14.0, bottom: 11.0 }
+        bg: .Some(if c.selected { ink(SURFACE_CARD) } else { ui.Color.clear() })
+        hover_bg: .Some(if c.selected { ink(SURFACE_CARD) } else { ink(SURFACE_RAISED) })
+        border_w: 1.0
+        border: .Some(if c.selected { tint(ARTERY, 0.32) } else { ui.Color.clear() })
+    })
+    v.row_at("card", c.key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 78.0 }, gap: 12.0, align: .Center }) { v =>
+        v.on_click(UiMsg.Select { key: c.key })
+        if c.selected { v.describe(ui.SELECTED, "") }
+        blood_tile(mut v, c)
+        v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { v =>
+            v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Start, gap: 8.0 }) { v =>
+                let name = type_style(mut v, 13.0, ui.FACE_MEDIUM, BONE)
+                one_line(mut v, "name", c.name, 17.0, name)
+                if c.rate != "" {
+                    let rate = type_style(mut v, 13.0, ui.FACE_MEDIUM, if c.uploading { VEIN } else { ARTERY_SOFT })
+                    v.text("rate", c.rate, rate)
+                }
+            }
+            strip(mut v, c)
+            v.row("foot", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { v =>
+                let hue = status_ink(c.status)
+                dot(mut v, "dot", 6.0, hue)
+                let label = type_style(mut v, 12.0, ui.FACE_MEDIUM, hue)
+                v.text("status", status_label(c.status), label)
+                v.space()
+                let detail = type_style(mut v, 12.0, ui.FACE_REGULAR, BONE_MUTED)
+                v.text("detail", c.detail, detail)
+            }
+        }
+    }
+}
+
+/// The torrent's bitfield in 64 buckets, brighter where more of the bucket is verified.
+priv fn strip(mut v: ui.View<UiMsg>, c: Card) {
+    let st = v.style(ui.Style { bg: .Some(ink(0x32121cu32)), radius: 2.0, clip_children: true })
+    let hue = if c.uploading { 0x2ca9a3u32 } else if c.status is .Paused { 0xa8743fu32 } else { ARTERY }
+    v.row("strip", ui.Box { style: st, w: .Fixed { pt: STRIP_W }, h: .Fixed { pt: STRIP_H } }) { v =>
+        v.decorative()
+        let pitch = STRIP_W / 64.0
+        for r in c.strip {
+            if r.level > 0u8 {
+                let level = r.level.to_f32() / 255.0
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(r.from.to_f32() * pitch, 0.0, r.len.to_f32() * pitch, STRIP_H)
+                    fill: ui.Color.mix_srgb(ink(0x32121cu32), ink(hue), level)
+                })
+            }
+        }
+    }
+}

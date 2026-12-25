@@ -1,0 +1,268 @@
+/// Top deck bar (wordmark, host switcher, flow presets, Add Magnet), the magnet dialog, and the
+/// small controls the other panels reuse.
+namespace leech.ui
+
+/// The Leech mark: a horseshoe magnet with one arterial and one venous pole.
+pub fn mark<Msg>(mut v: ui.View<Msg>, size: f32) {
+    v.canvas_static("mark", ui.Size { w: size, h: size }) { mut c =>
+        let u = size / 26.0
+        let limb = ui.canvas.StrokeStyle { width: 6.4 * u, ink: ink(ARTERY) }
+        let mid = ui.canvas.Pt.new(13.0 * u, 14.0 * u)
+        c.arc(mid, 7.6 * u, 0.0, 3.1415927, limb)
+        c.line(ui.canvas.Pt.new(5.4 * u, 14.2 * u), ui.canvas.Pt.new(5.4 * u, 8.4 * u), limb)
+        c.line(ui.canvas.Pt.new(20.6 * u, 14.2 * u), ui.canvas.Pt.new(20.6 * u, 8.4 * u), limb)
+        let north = ui.canvas.StrokeStyle { width: 6.4 * u, ink: ink(BONE) }
+        c.line(ui.canvas.Pt.new(5.4 * u, 6.9 * u), ui.canvas.Pt.new(5.4 * u, 2.6 * u), north)
+        let south = ui.canvas.StrokeStyle { width: 6.4 * u, ink: ink(VEIN) }
+        c.line(ui.canvas.Pt.new(20.6 * u, 6.9 * u), ui.canvas.Pt.new(20.6 * u, 2.6 * u), south)
+    }
+    v.decorative()
+}
+
+pub fn top_bar(mut v: ui.View<UiMsg>, m: Model) {
+    let bar = v.style(ui.Style { bg: .Some(ink(OBSIDIAN)), pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 0.0 } })
+    v.row("top", ui.Box { style: bar, w: .Fill, h: .Fixed { pt: TOP_BAR_H }, align: .Center }) { v =>
+        let brand = v.style(ui.Style { pad: ui.Insets.xy(20.0, 0.0) })
+        v.row("brand", ui.Box { style: brand, w: .Fixed { pt: QUEUE_W + 1.0 }, h: .Fill, align: .Center, gap: 11.0 }) { v =>
+            mark(mut v, 26.0)
+            let word = type_style(mut v, 20.0, ui.FACE_SEMIBOLD, BONE)
+            v.text("wordmark", "Leech", word)
+            v.space()
+            pill(mut v, "build", "0 unsafe · 0 GC", 11.0, ui.FACE_MONO, BONE_MUTED, 0.10)
+        }
+        v.spacer("inset", .Fixed { pt: GUTTER }, .Fixed { pt: 1.0 })
+        host_switcher(mut v, m)
+        v.space()
+        flow_presets(mut v, m.preset)
+        v.spacer("gap", .Fixed { pt: 14.0 }, .Fixed { pt: 1.0 })
+        let add = primary_style(mut v, true)
+        v.button_box("add_magnet", "+ Add Magnet", .Fixed { pt: 132.0 }, .Fixed { pt: 38.0 }, add, UiMsg.OpenMagnet)
+    }
+}
+
+/// The one filled button style. Disabled keeps its shape and stays readable.
+pub fn primary_style<Msg>(mut v: ui.View<Msg>, enabled: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: RADIUS_M
+        font: ui.Font.aligned(13.0, ui.FACE_SEMIBOLD, .Center)
+        text_trim: .Cap
+        bg: .Some(if enabled { ink(ARTERY_FILL) } else { ink(SURFACE_HOVER) })
+        hover_bg: .Some(if enabled { ink(0xb9122bu32) } else { ink(SURFACE_HOVER) })
+        pressed_bg: .Some(if enabled { ink(0x9d0d23u32) } else { ink(SURFACE_HOVER) })
+        color: .Some(if enabled { ink(0xffffffu32) } else { ink(BONE_DIM) })
+    })
+}
+
+/// Outlined secondary button.
+pub fn quiet_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: RADIUS_M
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+        bg: .Some(ink(SURFACE_RAISED))
+        hover_bg: .Some(ink(SURFACE_HOVER))
+        pressed_bg: .Some(ink(SURFACE_CARD))
+        border_w: 1.0
+        border: .Some(tint(HAIRLINE, EDGE))
+        color: .Some(ink(BONE))
+    })
+}
+
+priv fn host_switcher(mut v: ui.View<UiMsg>, m: Model) {
+    let well = v.style(ui.Style {
+        bg: .Some(ink(SURFACE_WELL))
+        radius: 10.0
+        pad: ui.Insets.all(3.0)
+        border_w: 1.0
+        border: .Some(tint(HAIRLINE, EDGE_SOFT))
+    })
+    v.row("hosts", ui.Box { style: well, w: .Hug, h: .Fixed { pt: 38.0 }, gap: 2.0, align: .Center }) { v =>
+        for i in 0u64..m.hosts.len() {
+            let h = m.hosts[i]
+            let seg = v.style(ui.Style {
+                radius: 7.0
+                pad: ui.Insets.xy(13.0, 0.0)
+                bg: .Some(if h.active { ink(SURFACE_HOVER) } else { ui.Color.clear() })
+                hover_bg: .Some(if h.active { ink(SURFACE_HOVER) } else { ink(SURFACE_RAISED) })
+                border_w: 1.0
+                border: .Some(if h.active { tint(HAIRLINE, EDGE) } else { ui.Color.clear() })
+            })
+            v.row_ix(i, ui.Box { style: seg, w: .Hug, h: .Fill, gap: 8.0, align: .Center }) { v =>
+                v.on_click(UiMsg.SwitchHost { slot: i })
+                if h.active { v.describe(ui.SELECTED, "") }
+                dot(mut v, "link", 6.0, if h.connected { VEIN } else { AMBER })
+                let st = type_style(mut v, 13.0, ui.FACE_MEDIUM, if h.active { BONE } else { BONE_MUTED })
+                v.text("label", h.label, st)
+            }
+        }
+    }
+}
+
+priv struct PresetCopy { name: str, note: str, hue: u32, fill: u32 }
+
+priv fn preset_copy(p: leech.core.FlowPreset) -> PresetCopy {
+    match p {
+        .Stealth => PresetCopy { name: "Stealth", note: "µTP only, 4 MiB/s", hue: VERIFY, fill: 0x232444u32 },
+        .OpenVein => PresetCopy { name: "Open Vein", note: "No rate caps", hue: ARTERY, fill: 0x4d0f1eu32 },
+        .Donor => PresetCopy { name: "Donor", note: "Upload first", hue: VEIN, fill: 0x0f3437u32 },
+    }
+}
+
+priv fn flow_presets(mut v: ui.View<UiMsg>, active: leech.core.FlowPreset) {
+    let well = v.style(ui.Style {
+        bg: .Some(ink(SURFACE_WELL))
+        radius: 11.0
+        pad: ui.Insets.all(3.0)
+        border_w: 1.0
+        border: .Some(tint(HAIRLINE, EDGE_SOFT))
+    })
+    v.row("presets", ui.Box { style: well, w: .Hug, h: .Fixed { pt: 46.0 }, gap: 2.0, align: .Center }) { v =>
+        for i in 0u64..3u64 {
+            let p = if i == 0u64 { leech.core.FlowPreset.Stealth } else if i == 1u64 { leech.core.FlowPreset.OpenVein } else { leech.core.FlowPreset.Donor }
+            let copy = preset_copy(p)
+            let on = p == active
+            let seg = v.style(ui.Style {
+                radius: 8.0
+                pad: ui.Insets.xy(14.0, 0.0)
+                bg: .Some(if on { ink(copy.fill) } else { ui.Color.clear() })
+                hover_bg: .Some(if on { ink(copy.fill) } else { ink(SURFACE_RAISED) })
+                border_w: 1.0
+                border: .Some(if on { tint(copy.hue, 0.34) } else { ui.Color.clear() })
+            })
+            v.col_ix(i, ui.Box { style: seg, w: .Hug, h: .Fill, justify: .Center, gap: 1.0 }) { v =>
+                v.on_click(UiMsg.SetPreset { preset: p })
+                if on { v.describe(ui.SELECTED, "") }
+                let name = type_style(mut v, 13.0, ui.FACE_SEMIBOLD, if on { BONE } else { BONE_MUTED })
+                v.text("name", copy.name, name)
+                let note = type_style(mut v, 11.0, ui.FACE_REGULAR, if on { BONE_MUTED } else { BONE_DIM })
+                v.text("note", copy.note, note)
+            }
+        }
+    }
+}
+
+/// A switch with its label: one button for pointer and keyboard, the track is paint.
+pub fn toggle(mut v: ui.View<UiMsg>, key: str, label: str, on: bool, move msg: UiMsg) {
+    v.stack(key, ui.Box { w: .Fixed { pt: 40.0 }, h: .Fixed { pt: 24.0 } }) { v =>
+        let action = v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        v.button_box("action", label, .Fill, .Fill, action, move msg)
+        v.describe_switch(on)
+        let track = v.style(ui.Style {
+            corners: .Capsule
+            pad: ui.Insets.all(3.0)
+            bg: .Some(if on { ink(ARTERY_FILL) } else { ink(0x4a2530u32) })
+            border_w: 1.0
+            border: .Some(if on { ink(ARTERY) } else { tint(HAIRLINE, EDGE_STRONG) })
+            transition: .Curve(ui.motion.SNAP.enter)
+        })
+        v.row("track", ui.Box { style: track, w: .Fill, h: .Fill, align: .Center, justify: if on { .End } else { .Start } }) { v =>
+            v.decorative()
+            let knob = v.style(ui.Style { corners: .Circle, bg: .Some(ink(BONE)), transition: .Curve(ui.motion.SNAP.enter) })
+            v.rect("knob", ui.Box { style: knob, w: .Fixed { pt: 18.0 }, h: .Fixed { pt: 18.0 } })
+        }
+    }
+}
+
+/// Where the magnet field lives in the tree, so opening the dialog can focus it.
+pub fn magnet_field_id() -> ui.Id {
+    ui.key("leech").child("magnet").child("center").child("middle").child("panel").child("entry").child("uri")
+}
+
+priv fn magnet_hint(c: MagnetCheck) -> str {
+    match c {
+        .Empty => "Leech fetches the file list from peers, then starts.",
+        .NotMagnet => "A magnet link starts with magnet:?",
+        .NoHash => "This link has no BitTorrent info hash (xt=urn:btih).",
+        .V1 => "BitTorrent v1 info hash found.",
+        .V2 => "BitTorrent v2 info hash found, SHA-256 verified.",
+    }
+}
+
+pub fn magnet_dialog(mut v: ui.View<UiMsg>, draft: MagnetDraft) {
+    let check = check_magnet(draft.uri)
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(tint(0x080204u32, 0.74)) })
+    v.stack("magnet", ui.Box { style: scrim, w: .Fill, h: .Fill }) { v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(UiMsg.CloseMagnet)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill }) { v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { w: .Fill, h: .Hug }) { v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                let panel = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(ink(SURFACE_RAISED))
+                    border_w: 1.0
+                    border: .Some(tint(HAIRLINE, EDGE))
+                    radius: RADIUS_L
+                    pad: ui.Insets.all(24.0)
+                    shadow_blur: 48.0
+                    shadow_dy: 18.0
+                    shadow_alpha: 0.55
+                })
+                v.col("panel", ui.Box { style: panel, w: .Fixed { pt: 540.0 }, h: .Hug, gap: 18.0 }) { v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, UiMsg.CloseMagnet)
+                    magnet_body(mut v, draft, check)
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+priv fn magnet_body(mut v: ui.View<UiMsg>, draft: MagnetDraft, check: MagnetCheck) {
+    v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 11.0 }) { v =>
+        mark(mut v, 22.0)
+        let title = type_style(mut v, 18.0, ui.FACE_SEMIBOLD, BONE)
+        v.text("title", "Add Magnet", title)
+    }
+    let wrong = check is .NotMagnet || check is .NoHash
+    let edge = if wrong { tint(AMBER, 0.45) } else if check.ready() { tint(VEIN, 0.30) } else { tint(HAIRLINE, EDGE_STRONG) }
+    v.stack("entry", ui.Box { w: .Fill, h: .Fixed { pt: 42.0 } }) { v =>
+        let field = v.style(ui.Style {
+            bg: .Some(ink(SURFACE_WELL))
+            radius: RADIUS_M
+            border_w: 1.0
+            border: .Some(edge)
+            // The field centers one line only while its text box is close to line height.
+            pad: ui.Insets.xy(13.0, 8.0)
+            font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            color: .Some(ink(BONE))
+        })
+        v.field("uri", "Paste a magnet link", draft.uri, ui.FieldSpec { w: .Fill, h: .Fill, style: field }) { move s => UiMsg.MagnetTyped { text: s } }
+        v.key(.Enter, ui.Mods {}, UiMsg.SubmitMagnet)
+    }
+    v.row("hint", ui.Box { w: .Fill, h: .Hug, align: .Center }) { v =>
+        let st = type_style(mut v, 12.0, ui.FACE_REGULAR, if wrong { AMBER } else if check.ready() { VEIN } else { BONE_MUTED })
+        v.text("text", magnet_hint(check), st)
+        v.space()
+        let sample = v.style(ui.Style {
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+            color: .Some(ink(ARTERY_SOFT))
+            hover_color: .Some(ink(BONE))
+            bg: .Some(ui.Color.clear())
+            pad: ui.Insets.xy(4.0, 4.0)
+        })
+        v.button_box("sample", "Use sample magnet", .Hug, .Hug, sample, UiMsg.UseSampleMagnet)
+    }
+    hairline_h(mut v, "rule")
+    v.row("stream", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 14.0 }) { v =>
+        v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { v =>
+            let name = type_style(mut v, 13.0, ui.FACE_MEDIUM, BONE)
+            v.text("name", "Sequential Stream", name)
+            let note = type_style(mut v, 12.0, ui.FACE_REGULAR, BONE_MUTED)
+            v.text("note", "Fetch pieces in playback order so you can watch while it downloads.", note)
+        }
+        toggle(mut v, "switch", "Sequential Stream", draft.sequential, UiMsg.ToggleMagnetSequential)
+    }
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, justify: .End }) { v =>
+        let cancel = quiet_style(mut v)
+        v.button_box("cancel", "Cancel", .Fixed { pt: 92.0 }, .Fixed { pt: 38.0 }, cancel, UiMsg.CloseMagnet)
+        let add = primary_style(mut v, check.ready())
+        v.button_box("add", "Add Magnet", .Fixed { pt: 124.0 }, .Fixed { pt: 38.0 }, add, UiMsg.SubmitMagnet)
+    }
+}

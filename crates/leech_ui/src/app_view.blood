@@ -1,0 +1,282 @@
+/// The whole deck as one pure component: `UiState` in, a frame out, messages back.
+///
+/// A host owns the session and does three things: polls a snapshot and hands it to
+/// `UiState.ingest`, passes `draw` to its window, and feeds every `UiMsg` through `update`,
+/// dispatching the engine command it returns. Nothing here knows whether that host is a desktop
+/// window with an in-process engine or a browser tab talking to a seedbox.
+namespace leech.ui
+
+@derive(Copy, Eq, Show)
+pub enum Tab { Swarm, Pieces, Files, Peers, Trackers }
+
+pub const TABS: [Tab; 5] = [Tab.Swarm, Tab.Pieces, Tab.Files, Tab.Peers, Tab.Trackers]
+
+pub fn Tab.label(t: Tab) -> str {
+    match t {
+        .Swarm => "Swarm",
+        .Pieces => "Pieces",
+        .Files => "Files",
+        .Peers => "Peers",
+        .Trackers => "Trackers",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Filter { All, Downloading, Streaming, Seeding, Paused }
+
+pub const FILTERS: [Filter; 5] = [Filter.All, Filter.Downloading, Filter.Streaming, Filter.Seeding, Filter.Paused]
+
+pub fn Filter.label(f: Filter) -> str {
+    match f {
+        .All => "All",
+        .Downloading => "Downloading",
+        .Streaming => "Streaming",
+        .Seeding => "Seeding",
+        .Paused => "Paused",
+    }
+}
+
+/// Transfers on their way to downloading count as Downloading; ones that stopped count as Paused.
+pub fn Filter.admits(f: Filter, s: leech.core.TransferStatus) -> bool {
+    match f {
+        .All => true,
+        .Downloading => match s {
+            .Downloading => true,
+            .Metadata => true,
+            .Checking => true,
+            .Stalled => true,
+            _ => false,
+        },
+        .Streaming => s is .Streaming,
+        .Seeding => s is .Seeding,
+        .Paused => s is .Paused || s is .Error,
+    }
+}
+
+/// The magnet dialog's draft. It survives an accidental close.
+pub struct MagnetDraft {
+    pub open: bool = false
+    pub uri: str = ""
+    pub sequential: bool = false
+}
+
+pub struct UiState {
+    pub tab: Tab = Tab.Swarm
+    pub filter: Filter = Filter.All
+    pub magnet: MagnetDraft = MagnetDraft {}
+    /// What went wrong with the last command, shown in the footer until one succeeds.
+    pub notice: str = ""
+    pub model: Option<Model> = .None
+}
+
+pub enum UiMsg {
+    /// The host's clock. Only an engine that needs one (the mock) acts on the command it returns.
+    Tick { dt_ms: u32 }
+    ShowTab { tab: Tab }
+    ShowFilter { filter: Filter }
+    Select { key: u64 }
+    SwitchHost { slot: u64 }
+    SetPreset { preset: leech.core.FlowPreset }
+    TogglePause
+    Reannounce
+    Recheck
+    ToggleSequential
+    /// Playhead position in thousandths of the torrent.
+    Seek { milli: u16 }
+    CyclePriority { file_index: u32 }
+    OpenMagnet
+    CloseMagnet
+    MagnetTyped { text: str }
+    UseSampleMagnet
+    ToggleMagnetSequential
+    SubmitMagnet
+}
+
+/// Sintel, the Blender Foundation's freely licensed short film.
+pub const SAMPLE_MAGNET: str = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel"
+
+pub fn UiState.new() -> UiState { UiState {} }
+
+/// Takes the engine's latest snapshot. View choices (tab, filter, dialog) are untouched.
+pub fn UiState.ingest(mut s: UiState, snap: leech.core.UiSnapshot) {
+    s.model = .Some(Model.build(snap))
+}
+
+/// Records the outcome of a dispatched command; an empty `detail` clears the last notice.
+pub fn UiState.report(mut s: UiState, detail: str) {
+    s.notice = fit_text(detail, 12.0, 420.0)
+}
+
+/// What to tell a person when the engine turns a command down.
+pub fn trouble_text(e: leech.core.SessionError) -> str {
+    match e {
+        .Disconnected { detail } => "Disconnected: $detail",
+        .InvalidCommand { detail } => "Not accepted: $detail",
+        .NotFound { info_hash: _ } => "That transfer is no longer in the engine",
+        .Io { detail } => "I/O error: $detail",
+    }
+}
+
+/// Why a magnet draft cannot be added yet, or that it can.
+@derive(Copy, Eq, Show)
+pub enum MagnetCheck { Empty, NotMagnet, NoHash, V1, V2 }
+
+pub fn check_magnet(uri: str) -> MagnetCheck {
+    let text = std.text.trim_view(uri)
+    if std.text.len(text) == 0u64 { return .Empty }
+    if !std.text.starts_with(text, "magnet:?") { return .NotMagnet }
+    if std.text.contains(text, "xt=urn:btmh:") { return .V2 }
+    if std.text.contains(text, "xt=urn:btih:") { return .V1 }
+    .NoHash
+}
+
+pub fn MagnetCheck.ready(c: MagnetCheck) -> bool { c is .V1 || c is .V2 }
+
+/// Skip, Low, Normal, High, Immediate, then back to Skip.
+pub fn next_priority(p: leech.core.FilePriority) -> leech.core.FilePriority {
+    match p {
+        .Skip => leech.core.FilePriority.Low,
+        .Low => leech.core.FilePriority.Normal,
+        .Normal => leech.core.FilePriority.High,
+        .High => leech.core.FilePriority.Immediate,
+        .Immediate => leech.core.FilePriority.Skip,
+    }
+}
+
+priv fn card_hash(s: UiState, key: u64) -> Option<str> {
+    let .Some(m) = s.model else { return .None }
+    for c in m.cards { if c.key == key { return .Some(c.info_hash.clone()) } }
+    .None
+}
+
+priv fn selected_hash(s: UiState) -> Option<str> {
+    let .Some(m) = s.model else { return .None }
+    let .Some(i) = m.inspector else { return .None }
+    .Some(i.info_hash.clone())
+}
+
+priv fn pause_command(s: UiState) -> Option<leech.core.UiCommand> {
+    let .Some(m) = s.model else { return .None }
+    let .Some(i) = m.inspector else { return .None }
+    let info_hash = i.info_hash.clone()
+    if i.status is .Paused { .Some(leech.core.UiCommand.Resume { info_hash }) }
+    else { .Some(leech.core.UiCommand.Pause { info_hash }) }
+}
+
+priv fn sequential_command(s: UiState, seek: Option<u16>) -> Option<leech.core.UiCommand> {
+    let .Some(m) = s.model else { return .None }
+    let .Some(i) = m.inspector else { return .None }
+    let playhead: Option<u32> = if seek is .Some(milli) {
+        let last = i.piece_states.len().saturating_sub(1u64)
+        .Some((std.num.min<u64>(milli.to_u64(), 1_000u64) * last / 1_000u64).to_u32())
+    } else { .None }
+    // Moving the playhead only means something while streaming, so a seek turns it on.
+    let enabled = if seek is .Some(_) { true } else { !i.sequential }
+    .Some(leech.core.UiCommand.SetSequential { info_hash: i.info_hash.clone(), enabled, playhead_piece: playhead })
+}
+
+priv fn priority_command(s: UiState, file_index: u32) -> Option<leech.core.UiCommand> {
+    let .Some(m) = s.model else { return .None }
+    let .Some(i) = m.inspector else { return .None }
+    for f in i.files {
+        if f.index == file_index {
+            return .Some(leech.core.UiCommand.SetFilePriority {
+                info_hash: i.info_hash.clone(),
+                file_index,
+                priority: next_priority(f.priority),
+            })
+        }
+    }
+    .None
+}
+
+priv fn host_command(s: UiState, slot: u64) -> Option<leech.core.UiCommand> {
+    let .Some(m) = s.model else { return .None }
+    if slot >= m.hosts.len() || m.hosts[slot].active { return .None }
+    .Some(leech.core.UiCommand.SwitchHost { host_id: m.hosts[slot].id.clone() })
+}
+
+/// Applies `msg` to the view and returns the engine command it implies, if any. The host
+/// dispatches that command and ingests the next snapshot, so the deck never shows a state the
+/// engine has not confirmed.
+pub fn update(mut state: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> Option<leech.core.UiCommand> {
+    match msg {
+        .Tick { dt_ms } => .Some(leech.core.UiCommand.Tick { dt_ms }),
+        .ShowTab { tab } => { state.tab = tab; .None },
+        .ShowFilter { filter } => { state.filter = filter; .None },
+        .Select { key } => match card_hash(state, key) {
+            .Some(info_hash) => .Some(leech.core.UiCommand.SelectTorrent { info_hash }),
+            .None => .None,
+        },
+        .SwitchHost { slot } => host_command(state, slot),
+        .SetPreset { preset } => .Some(leech.core.UiCommand.SetFlowPreset { preset }),
+        .TogglePause => pause_command(state),
+        .Reannounce => match selected_hash(state) {
+            .Some(info_hash) => .Some(leech.core.UiCommand.Reannounce { info_hash }),
+            .None => .None,
+        },
+        .Recheck => match selected_hash(state) {
+            .Some(info_hash) => .Some(leech.core.UiCommand.Recheck { info_hash }),
+            .None => .None,
+        },
+        .ToggleSequential => sequential_command(state, .None),
+        .Seek { milli } => sequential_command(state, .Some(milli)),
+        .CyclePriority { file_index } => priority_command(state, file_index),
+        .OpenMagnet => {
+            state.magnet.open = true
+            cmds.focus(magnet_field_id())
+            .None
+        },
+        .CloseMagnet => { state.magnet.open = false; .None },
+        .MagnetTyped { text } => { state.magnet.uri = text; .None },
+        .UseSampleMagnet => { state.magnet.uri = SAMPLE_MAGNET; .None },
+        .ToggleMagnetSequential => { state.magnet.sequential = !state.magnet.sequential; .None },
+        .SubmitMagnet => {
+            if !check_magnet(state.magnet.uri).ready() { return .None }
+            let uri = std.text.trim(state.magnet.uri)
+            let sequential = state.magnet.sequential
+            state.magnet = MagnetDraft {}
+            state.filter = Filter.All
+            .Some(leech.core.UiCommand.AddMagnet { uri, save_dir: .None, sequential })
+        },
+    }
+}
+
+/// Width of the inspector column in a window `w` points wide.
+pub fn main_width(w: f32) -> f32 { ui.nonneg_f32(w - QUEUE_W - 1.0) }
+
+pub fn draw(state: UiState, mut v: ui.View<UiMsg>) {
+    let w = v.width()
+    let h = v.height()
+    let page = v.style(ui.Style { bg: .Some(ink(SURFACE)) })
+    v.stack("leech", ui.Box { style: page, w: .Fill, h: .Fill }) { v =>
+        if state.model is .Some(m) {
+            v.col("deck", ui.Box { w: .Fill, h: .Fill }) { v =>
+                top_bar(mut v, m)
+                hairline_h(mut v, "rule_top")
+                v.row("body", ui.Box { w: .Fill, h: .Fill }) { v =>
+                    queue(mut v, m, state.filter)
+                    hairline_v(mut v, "rule_queue", .Fill)
+                    inspector(mut v, m, state.tab, main_width(w), h - TOP_BAR_H - DECK_H - FOOTER_H - 3.0)
+                }
+                hairline_h(mut v, "rule_deck")
+                throughput(mut v, m.deck, w)
+                hairline_h(mut v, "rule_footer")
+                footer(mut v, m.deck, state.notice)
+            }
+        } else {
+            waiting(mut v)
+        }
+        if state.magnet.open { magnet_dialog(mut v, state.magnet) }
+    }
+}
+
+priv fn waiting(mut v: ui.View<UiMsg>) {
+    v.col("waiting", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 14.0 }) { v =>
+        mark(mut v, 40.0)
+        let title = type_style(mut v, 17.0, ui.FACE_SEMIBOLD, BONE)
+        v.text("title", "Connecting to the engine", title)
+        let hint = type_style(mut v, 13.0, ui.FACE_REGULAR, BONE_MUTED)
+        v.text("hint", "Transfers appear as soon as it answers.", hint)
+    }
+}
