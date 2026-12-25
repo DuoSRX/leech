@@ -9,7 +9,9 @@ priv const SIDE_W: f32 = 190.0
 priv const AXIS_W: f32 = 38.0
 /// Share of the chart above the zero line.
 priv const ZERO_AT: f32 = 0.68
-priv const MAX_SAMPLES: u64 = 64
+// The fills use two triangles per interval. Alternating beats cost at most
+// 63 + 32 * 4 strokes on the download trace, well within CTX_STROKES.
+priv const MAX_SAMPLES: u64 = ui.canvas.CTX_TRIS / 2u64
 /// Chart fraction a beat adds above the trace.
 priv const BEAT_UP: f32 = 0.30
 
@@ -73,7 +75,8 @@ priv fn area(mut v: ui.View<UiMsg>, key: str, p: Plot, pts: Vec<EcgPoint>, down:
 
 /// Download trace with its beats: a short dip, a tall spike, a rebound, back to the measured line.
 priv fn paint_down(mut c: ui.canvas.Ctx, p: Plot, pts: Vec<EcgPoint>) {
-    let n = pts.len()
+    let n = std.num.min<u64>(pts.len(), MAX_SAMPLES)
+    if n < 2u64 { return }
     let prev = ui.canvas.Pt.new(0.0, down_y(p, pts[0u64].down))
     let gap = p.w / std.num.max<f32>(1.0, (n - 1u64).to_f32())
     for i in 1u64..n {
@@ -81,7 +84,7 @@ priv fn paint_down(mut c: ui.canvas.Ctx, p: Plot, pts: Vec<EcgPoint>) {
         let ink_now = aged(ARTERY, 0x5c1626u32, q.x)
         let st = ui.canvas.StrokeStyle { width: 1.8, ink: ink_now, caps: ui.CAP_ROUND }
         let x = q.x * p.w
-        if q.beat {
+        if q.beat && !pts[i - 1u64].beat {
             let k = std.num.min<f32>(gap * 0.22, 4.0)
             let marks: [(f32, f32); 5] = [(-2.2 * k, 0.0), (-1.1 * k, -0.07), (0.0, BEAT_UP), (1.0 * k, -0.13), (2.0 * k, 0.0)]
             for m in marks {
@@ -98,8 +101,10 @@ priv fn paint_down(mut c: ui.canvas.Ctx, p: Plot, pts: Vec<EcgPoint>) {
 }
 
 priv fn paint_up(mut c: ui.canvas.Ctx, p: Plot, pts: Vec<EcgPoint>) {
+    let n = std.num.min<u64>(pts.len(), MAX_SAMPLES)
+    if n < 2u64 { return }
     let prev = ui.canvas.Pt.new(0.0, up_y(p, pts[0u64].up))
-    for i in 1u64..pts.len() {
+    for i in 1u64..n {
         let q = pts[i]
         let next = ui.canvas.Pt.new(q.x * p.w, up_y(p, q.up))
         c.line(prev, next, ui.canvas.StrokeStyle { width: 1.8, ink: aged(VEIN, 0x174e50u32, q.x), caps: ui.CAP_ROUND })

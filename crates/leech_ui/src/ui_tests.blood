@@ -165,17 +165,17 @@ test "typing, Enter and Escape work in the magnet dialog" {
     let r = rig()
     let s = scene(r, W, H)
     assert click(mut s, mut r, top_id().child("add_magnet"))
-    s.input_with(mut r, ui.Input.Focus { id: magnet_field_id() }, rig_draw, rig_on)
-    s.input_with(mut r, ui.Input.Commit { text: "magnet:?xt=urn:btih:abc" }, rig_draw, rig_on)
+    assert s.focused() == magnet_field_id()
+    s.input_with(mut r, ui.Input.Commit { text: SAMPLE_MAGNET }, rig_draw, rig_on)
     step(mut s, r)
-    assert r.ui.magnet.uri == "magnet:?xt=urn:btih:abc"
+    assert r.ui.magnet.uri == SAMPLE_MAGNET
     s.input_with(mut r, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, rig_draw, rig_on)
     step(mut s, r)
     assert !r.ui.magnet.open
     // The draft survives, so reopening picks up where it was left.
     assert click(mut s, mut r, top_id().child("add_magnet"))
-    assert r.ui.magnet.uri == "magnet:?xt=urn:btih:abc"
-    s.input_with(mut r, ui.Input.Focus { id: magnet_field_id() }, rig_draw, rig_on)
+    assert r.ui.magnet.uri == SAMPLE_MAGNET
+    assert s.focused() == magnet_field_id()
     s.input_with(mut r, ui.Input.Key { key: ui.KeyIn.Enter, mods: ui.Mods {} }, rig_draw, rig_on)
     assert r.sent.len() == 1u64
     assert !r.ui.magnet.open
@@ -340,7 +340,7 @@ test "magnet checks tell v1, v2 and missing hashes apart" {
     assert check_magnet("http://x") == MagnetCheck.NotMagnet
     assert check_magnet("magnet:?dn=x") == MagnetCheck.NoHash
     assert check_magnet(SAMPLE_MAGNET) == MagnetCheck.V1
-    assert check_magnet("magnet:?xt=urn:btmh:1220aa") == MagnetCheck.V2
+    assert check_magnet("magnet:?xt=urn:btmh:1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == MagnetCheck.V2
 }
 
 test "piece grids fill the box they are given" {
@@ -377,10 +377,10 @@ priv fn crowd(per_side: u64) -> Vec<PeerRow> {
 }
 
 test "a full swarm fits the stroke budget of every canvas layer" {
-    let peers = crowd(MAX_VESSELS + 3u64)
+    let peers = crowd(120u64)
     let r = roster_of(peers)
     assert r.left_n == MAX_VESSELS && r.right_n == MAX_VESSELS
-    assert r.left_all == MAX_VESSELS + 3u64 && r.right_all == MAX_VESSELS + 3u64
+    assert r.left_all == 120u64 && r.right_all == 120u64
     let f = field_of(1059.0, 446.0)
     let box = ui.Rect.new(0.0, 0.0, f.w, f.h)
     // A canvas silently drops whatever lands past CTX_STROKES, so each layer must stop short of it.
@@ -399,4 +399,237 @@ test "a full swarm fits the stroke budget of every canvas layer" {
     paint_nodes(mut c, f, .Right, peers, r.right, r.right_n, true)
     let node_strokes = c.len()
     assert node_strokes > 0u64 && node_strokes < ui.canvas.CTX_STROKES
+}
+
+test "maximum counters, ratios and fractional progress are safe" {
+    let max = std.u64.MAX
+    assert rate_text(max) == "18.4 EB/s"
+    assert mib_text(max) == "17592186044416 MiB"
+    assert permille(max, 0u64) == 0u64
+    assert permille(max, max) == 1_000u64
+    assert permille(max - 1u64, max) == 999u64
+    assert permille(max / 2u64, max) == 499u64
+    assert permille(max / 2u64 + 1u64, max) == 500u64
+    assert ratio_text(std.f64.NAN) == "0.00"
+    assert ratio_text(std.f64.INFINITY) == "999+"
+    assert ratio_text(std.f64.NEG_INFINITY) == "0.00"
+    assert ratio_text(-1.0) == "0.00"
+}
+
+test "ECG layers share the latest window and fit the canvas at extreme rates" {
+    let snap = leech.core.MockSwarm.new().snapshot()
+    snap.global_down_bps = std.u64.MAX
+    snap.global_up_bps = 5_000_000_000u64
+    snap.ecg_history = []
+    for j in 0u64..1_024u64 {
+        snap.ecg_history.push(leech.core.EcgSample {
+            t_ms: j * 1_000u64,
+            down_bps: if j == 1_023u64 { std.u64.MAX } else { 0u64 },
+            up_bps: std.u64.MAX, verified_pieces: std.u32.MAX,
+        })
+    }
+    let d = build_deck(snap)
+    let r = rig()
+    r.ui.ingest(snap)
+    let s = scene(r, 1180.0, 760.0)
+    for finding in ui.lint_layout(s, ui.LayoutLintConfig {}) {
+        std.r#test.fail_msg("ECG ${finding.rule.slug()} ${finding.detail} at ${finding.rect.x},${finding.rect.y}")
+    }
+    assert d.window == "−63 s"
+    assert d.ecg.len() == MAX_SAMPLES
+    assert d.ecg[0].x == 0.0 && d.ecg[63].x == 1.0 && d.ecg[63].down == 1.0
+    assert d.down_axis[0] == "18.4"
+    for width in [1.0f32, 7_680.0f32] {
+        let p = plot_of(width, 127.0)
+        let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, width, 127.0), 0u64)
+        paint_grid(mut c, p)
+        assert c.len() < ui.canvas.CTX_STROKES
+        c.begin()
+        paint_down(mut c, p, d.ecg)
+        assert c.len() > 63u64 && c.len() < ui.canvas.CTX_STROKES
+        c.begin()
+        paint_up(mut c, p, d.ecg)
+        assert c.len() == 63u64
+        for down in [false, true] {
+            c.begin()
+            paint_area(mut c, p, d.ecg, down)
+            assert c.tri_len() == 126u64 && c.tri_len() < ui.canvas.CTX_TRIS
+        }
+    }
+}
+
+test "a busy map samples glow evenly across the whole canvas" {
+    for lit in [1u64, 17u64, 241u64, 420u64, 8_192u64] {
+        let strokes = 0u64
+        for k in 1u64..(lit + 1u64) {
+            if show_halo(k, lit) { strokes += halo_steps(lit) }
+        }
+        assert show_halo(lit, lit)
+        assert strokes > 0u64 && strokes < ui.canvas.CTX_STROKES
+    }
+    for size in [(1.0f32, 4320.0f32), (7680.0f32, 120.0f32)] {
+        let f = field_of(size.0, size.1)
+        let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, size.0, size.1), 0u64)
+        paint_light(mut c, f, ARTERY, VEIN)
+        assert c.tri_len() == 124u64 && c.tri_len() < ui.canvas.CTX_TRIS
+        c.begin()
+        paint_capillaries(mut c, f)
+        assert c.len() == 52u64
+    }
+}
+
+test "an empty queue, stale detail and empty histories render without actions" {
+    let r = rig()
+    let snap = r.engine.snapshot()
+    snap.torrents = []
+    snap.ecg_history = []
+    snap.disk_ring_cap_bytes = 0u64
+    r.ui.ingest(snap)
+    let s = scene(r, W, H)
+    assert s.rect_of(inspector_id().child("none")) is .Some(_)
+    assert s.rect_of(queue_id().child("list").child("empty")) is .Some(_)
+    let cmds = ui.Cmds.new<UiMsg>()
+    assert update(mut r.ui, .TogglePause, mut cmds) is .None
+    assert update(mut r.ui, .Seek { milli: 500u16 }, mut cmds) is .None
+}
+
+test "metadata can arrive with no peers, pieces, strips or bytes" {
+    let r = rig()
+    let snap = r.engine.snapshot()
+    let .Some(d) = snap.selected else { fail std.NotFound {} }
+    let detail = d.clone()
+    detail.piece_count = 0u32
+    detail.piece_states = []
+    detail.peers = []
+    snap.selected = .Some(move detail)
+    for t in mut snap.torrents {
+        t.micro_strip = []
+        t.total_bytes = 0u64
+        t.piece_count = 0u32
+    }
+    r.ui.ingest(snap)
+    let cmds = ui.Cmds.new<UiMsg>()
+    assert update(mut r.ui, .Seek { milli: 500u16 }, mut cmds) is .None
+    for tab in TABS {
+        r.ui.tab = tab
+        let s = scene(r, 1180.0, 760.0)
+        assert s.rect_of(inspector_id().child("panel")) is .Some(_)
+    }
+}
+
+test "large swarms redraw without allocations and seek in original piece coordinates" {
+    let r = rig()
+    let snap = r.engine.snapshot()
+    let .Some(d) = snap.selected else { fail std.NotFound {} }
+    let detail = d.clone()
+    let name = std.text.repeat("🧲東京é", 4_000u64)
+    detail.files[0].path = "$name/$name"
+    detail.piece_count = 200_002u32
+    detail.piece_states = Vec.filled(100_001u64, 3u8)
+    detail.piece_states[100_000] = 5u8
+    let peer = detail.peers[0].clone()
+    peer.down_bps = std.u64.MAX
+    peer.up_bps = std.u64.MAX
+    peer.progress_milli = 65_535u16
+    detail.peers = []
+    for j in 0u64..240u64 {
+        peer.is_seed = j % 2u64 == 0u64
+        detail.peers.push(peer.clone())
+    }
+    for t in mut snap.torrents {
+        t.name = name.clone()
+        t.piece_count = detail.piece_count
+        t.ratio = std.f64.NAN
+    }
+    snap.selected = .Some(move detail)
+    r.ui.ingest(snap)
+    let i = inspected(r)?
+    assert i.piece_states.len() == MAP_LIMIT
+    assert i.piece_states[MAP_LIMIT - 1u64] == 5u8
+    assert i.counts[3] == 100_000u32
+    assert std.text.ends_with(i.name, "…") && std.text.ends_with(i.files[0].name, "…")
+    assert i.peers[0].milli == 1000u64
+    let cmds = ui.Cmds.new<UiMsg>()
+    let cmd = update(mut r.ui, .Seek { milli: 1_000u16 }, mut cmds)
+    assert cmd == .Some(leech.core.UiCommand.SetSequential { info_hash: i.info_hash.clone(), enabled: true, playhead_piece: .Some(200_001u32) })
+    for tab in [Tab.Swarm, Tab.Pieces, Tab.Peers, Tab.Files] {
+        r.ui.tab = tab
+        let s = scene(r, 1180.0, 760.0)
+        let n = rebuild_allocs(mut s, r)
+        if n != 0u64 { std.r#test.fail_msg("${tab.label()} allocated $n times") }
+        for f in ui.lint_layout(s, ui.LayoutLintConfig {}) {
+            std.r#test.fail_msg("${tab.label()} ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y}")
+        }
+    }
+}
+
+test "filtered selection is inert and a new host reveals its own queue" {
+    let r = rig()
+    let s = scene(r, W, H)
+    let i = inspected(r)?
+    assert click(mut s, mut r, queue_id().child("filters").index(3u64))
+    assert s.rect_of(inspector_id().child("none")) is .Some(_)
+    let cmds = ui.Cmds.new<UiMsg>()
+    assert update(mut r.ui, .TogglePause, mut cmds) is .None
+    assert update(mut r.ui, .Select { key: i.key }, mut cmds) is .None
+    assert click(mut s, mut r, top_id().child("hosts").index(1u64))
+    assert r.ui.filter == .All
+    assert inspected(r)?.key != i.key
+    assert click(mut s, mut r, top_id().child("hosts").index(0u64))
+    assert inspected(r)?.key == i.key
+}
+
+test "magnet validation requires a complete exact topic and respects dialog focus" {
+    for uri in [" \t\n", "magnet:?xt=urn:btih:", "magnet:?xt=urn:btih:abc", "magnet:?xt=urn:btmh:1220aa",
+        "magnet:?dn=xt=urn:btih:0123456789abcdef0123456789abcdef01234567", "magnet:?xt=urn:btih:00000000000000000000000000000000"] {
+        assert !check_magnet(uri).ready()
+    }
+    assert check_magnet("magnet:?xt=urn%3Abtih%3Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") == .V1
+    let r = rig()
+    let s = scene(r, W, H)
+    assert click(mut s, mut r, top_id().child("add_magnet"))
+    s.input_with(mut r, ui.Input.Commit { text: "   " }, rig_draw, rig_on)
+    s.input_with(mut r, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, rig_draw, rig_on)
+    assert r.ui.magnet.open && r.sent.len() == 0u64
+    let long = std.text.repeat("字", 20_000u64)
+    assert check_magnet("magnet:?xt=urn:btih:$long") == .NoHash
+    assert check_magnet("$SAMPLE_MAGNET&xt=urn:btih:0123456789abcdef0123456789abcdef01234567") == .NoHash
+    let uri = "magnet:?dn=$long&xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+    let cmds = ui.Cmds.new<UiMsg>()
+    assert update(mut r.ui, .MagnetTyped { text: "  $uri  " }, mut cmds) is .None
+    s.invalidate()
+    step(mut s, r)
+    let before = std.perf.heap_allocs()
+    let check = check_magnet(r.ui.magnet.uri)
+    let n = std.perf.heap_allocs() - before
+    assert check == .V1
+    assert n == 0u64
+    assert rebuild_allocs(mut s, r) == 0u64
+    s.input_with(mut r, ui.Input.Focus { id: dialog_id().child("actions").child("cancel") }, rig_draw, rig_on)
+    s.input_with(mut r, ui.Input.Key { key: .Enter, mods: ui.Mods {} }, rig_draw, rig_on)
+    assert !r.ui.magnet.open && r.sent.len() == 0u64
+    assert update(mut r.ui, .SubmitMagnet, mut cmds) is .None
+    let _ = update(mut r.ui, .OpenMagnet, mut cmds)
+    assert update(mut r.ui, .SubmitMagnet, mut cmds) == .Some(leech.core.UiCommand.AddMagnet { uri, save_dir: .None, sequential: false })
+}
+
+test "one-way downloads keep their direction on both halves of the swarm" {
+    let peers = crowd(120u64)
+    for p in mut peers {
+        p.is_seed = false
+        p.down_bps = std.u64.MAX
+        p.up_bps = 0u64
+    }
+    let r = roster_of(peers)
+    assert !r.venous_left && !r.venous_right
+    assert r.left_n == MAX_VESSELS && r.right_n == MAX_VESSELS
+    let f = field_of(7680.0, 120.0)
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0, 0.0, f.w, f.h), 0u64)
+    paint_vessels(mut c, f, .Left, peers, r.left, r.left_n, r.venous_left)
+    paint_vessels(mut c, f, .Right, peers, r.right, r.right_n, r.venous_right)
+    assert c.len() == 220u64
+    c.begin()
+    paint_pulses(mut c, f, .Left, peers, r.left, r.left_n, r.venous_left)
+    paint_pulses(mut c, f, .Right, peers, r.right, r.right_n, r.venous_right)
+    assert c.len() == 22u64
 }

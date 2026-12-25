@@ -5,7 +5,7 @@ pub const USAGE: str = """
     leech_preview                              open the deck in a window, on mock data
     leech_preview --headless-render out.png    draw one frame offscreen and write it as PNG
 
-      --width 1440 --height 900                logical size in points
+      --width 1440 --height 900                logical size in points (PNGs below 1180 by 760 fit the full deck)
       --scale 1                                pixels per point, 1 or 2
       --tab swarm|pieces|files|peers|trackers  inspector tab
       --modal magnet|magnet-empty              open the Add Magnet dialog
@@ -81,12 +81,19 @@ pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
         if i >= args.len() { fail BadOption.Missing { flag } }
         let value = args[i].clone()
         i += 1u64
-        if flag == "--headless-render" { o.out = move value }
+        if std.text.starts_with(value, "--") { fail BadOption.Missing { flag } }
+        if flag == "--headless-render" {
+            if value == "" { fail BadOption.Invalid { flag, value } }
+            o.out = move value
+        }
         else if flag == "--width" { o.width = number(flag, value, 640u64, 7_680u64)?.to_u32() }
         else if flag == "--height" { o.height = number(flag, value, 480u64, 4_320u64)?.to_u32() }
         else if flag == "--scale" { o.scale = number(flag, value, 1u64, 2u64)?.to_u32() }
         else if flag == "--tab" { o.tab = parse_tab(flag, value)? }
-        else if flag == "--host" { o.host = move value }
+        else if flag == "--host" {
+            if value != "local" && value != "seedbox-hel1" { fail BadOption.Invalid { flag, value } }
+            o.host = move value
+        }
         else if flag == "--select" { o.select = .Some(number(flag, value, 0u64, 1_000u64)?) }
         else if flag == "--preset" { o.preset = .Some(parse_preset(flag, value)?) }
         else if flag == "--modal" {
@@ -123,4 +130,25 @@ test "options name the flag that is wrong" {
     assert missing == "--tab needs a value"
     let invalid = try { parse_options(["--tab", "heart"])?; "" } catch { e => e.message() }
     assert invalid == "--tab does not accept 'heart'"
+}
+
+test "preview rejects missing destinations and unknown hosts" {
+    for args in [["--headless-render", ""], ["--host", "other"], ["--headless-render", "--help"]] {
+        let message = try { let _ = parse_options([args[0].clone(), args[1].clone()])?; "" } catch { e => e.message() }
+        assert std.text.starts_with(message, args[0])
+    }
+}
+
+test "preview validates selection against the active queue and keeps errors through ticks" {
+    let shared = std.sync.Shared.new_mutex(leech.core.MockSwarm.new())
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { leech.core.LeechSession.Mock(shared) } {
+        let state = leech.ui.UiState.new()
+        assert !prepare(mut state, Options { host: "seedbox-hel1", select: .Some(2u64) })
+        state.report("rejected")
+        dispatch(mut state, leech.core.UiCommand.Tick { dt_ms: TICK_MS })
+        assert state.notice == "rejected"
+        dispatch(mut state, leech.core.UiCommand.SwitchHost { host_id: "local" })
+        assert state.notice == ""
+    }
 }

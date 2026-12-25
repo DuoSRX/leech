@@ -101,7 +101,10 @@ pub struct Inspector {
     pub copies: Quantity
     pub failures: Quantity
     pub hash_mode: str
+    pub piece_count: u64
+    /// Display cells, grouped for large maps. Engine commands use piece_count.
     pub piece_states: Vec<u8>
+    pub seek_levels: Vec<f32>
     /// How many pieces are in each `leech.core.PieceState`, and the same as text.
     pub counts: [u32; 6]
     pub count_texts: Vec<str>
@@ -113,6 +116,8 @@ pub struct Inspector {
     pub save_dir: str
     pub files: Vec<FileRow>
     pub files_summary: str
+    priv roster: Roster
+    priv overflow_notes: Vec<str>
     pub peers: Vec<PeerRow>
     pub trackers: Vec<TrackerRow>
     pub tab_counts: Vec<str>
@@ -151,6 +156,7 @@ pub struct Deck {
 }
 
 pub struct Model {
+    pub host_id: str
     pub seq: u64
     pub preset: leech.core.FlowPreset
     pub hosts: Vec<HostChoice>
@@ -202,7 +208,7 @@ priv fn build_card(t: leech.core.TorrentSummary, selected_key: Option<u64>) -> C
         ratio: ratio_text(t.ratio),
         rate: if bps == 0u64 { "" } else { rate_text(bps) },
         uploading,
-        detail: card_detail(t),
+        detail: fit_text(card_detail(t), 12.0, 168.0),
         strip: strip_runs(t.micro_strip.view_of()),
         selected: selected_key == .Some(key),
     }
@@ -228,10 +234,10 @@ priv fn build_peer(p: leech.core.PeerView) -> PeerRow {
         down: if p.down_bps == 0u64 { "–" } else { rate_text(p.down_bps) },
         up: if p.up_bps == 0u64 { "–" } else { rate_text(p.up_bps) },
         percent: permille_text(p.progress_milli.to_u64()),
-        milli: p.progress_milli.to_u64(),
+        milli: std.num.min<u64>(p.progress_milli.to_u64(), 1_000u64),
         rtt: "${p.rtt_ms} ms",
         in_flight: "${p.in_flight_blocks}",
-        caption: "${p.country} · ${client_name(p.client)} · $wire",
+        caption: fit_text("${p.country} · ${client_name(p.client)} · $wire", 11.5, 174.0),
     }
 }
 
@@ -263,7 +269,7 @@ priv fn build_files(files: Vec<leech.core.FileView>) -> Vec<FileRow> {
         let milli = permille(f.done_bytes, f.size_bytes)
         out.push(FileRow {
             index: f.index,
-            folder: if opens { .Some(folder.clone()) } else { .None },
+            folder: if opens { .Some(fit_text(folder, 13.0, 660.0)) } else { .None },
             nested,
             name: fit_text(name, 13.0, 400.0),
             size: size_text(f.size_bytes),
@@ -323,14 +329,18 @@ priv fn hash_phrase(mode: str) -> str {
 
 priv fn build_inspector(d: leech.core.TorrentDetail, t: leech.core.TorrentSummary) -> Inspector {
     let counts: [u32; 6] = [0u32; 6]
-    for s in d.piece_states { counts[std.num.min<u64>(s.to_u64(), 5u64)] += 1u32 }
+    for s in d.piece_states {
+        let index = leech.core.PieceState.from_u8(s).to_u8().to_u64()
+        counts[index] = counts[index].saturating_add(1u32)
+    }
     let count_texts: Vec<str> = []
     for c in counts { count_texts.push(count_text(c.to_u64())) }
     let pieces = d.piece_count.to_u64()
     let states = d.piece_states.view_of()
     let playhead_milli = std.num.min<u64>(t.sequential_playhead_pct.to_u64(), 1_000u64)
     let playhead = if pieces == 0u64 { 0u64 } else { playhead_milli * (pieces - 1u64) / 1_000u64 }
-    let buffered = buffered_ahead(states, playhead)
+    let sampled = pieces != states.len()
+    let buffered = if sampled { 0u64 } else { buffered_ahead(states, playhead) }
     let peers: Vec<PeerRow> = []
     let giving: u64 = 0
     let taking: u64 = 0
@@ -339,6 +349,7 @@ priv fn build_inspector(d: leech.core.TorrentDetail, t: leech.core.TorrentSummar
         if p.up_bps > 0u64 { taking += 1u64 }
         peers.push(build_peer(p))
     }
+    let roster = roster_of(peers)
     let trackers: Vec<TrackerRow> = []
     for tr in d.trackers { trackers.push(build_tracker(tr)) }
     let milli = permille(t.done_bytes, t.total_bytes)
@@ -373,18 +384,22 @@ priv fn build_inspector(d: leech.core.TorrentDetail, t: leech.core.TorrentSummar
         copies: Quantity { num: "${t.availability_tenths / 10u32}.${t.availability_tenths % 10u32}", unit: "" },
         failures: Quantity { num: count_text(counts[5u64].to_u64()), unit: "" },
         hash_mode: hash_phrase(d.hash_mode),
-        piece_states: d.piece_states.clone(),
+        piece_count: pieces,
+        piece_states: map_cells(states),
+        seek_levels: seek_levels(states),
         counts,
         count_texts: move count_texts,
         sequential: t.sequential_enabled,
         playhead_milli,
         playhead_text: "Piece ${count_text(playhead)} of ${count_text(pieces)}",
         buffered,
-        buffered_text: if buffered == 1u64 { "1 piece ready ahead" } else { "${count_text(buffered)} pieces ready ahead" },
+        buffered_text: if sampled { "Sampled map" } else if buffered == 1u64 { "1 piece ready ahead" } else { "${count_text(buffered)} pieces ready ahead" },
         save_dir: fit_text(d.save_dir, 12.0, 320.0),
         files: build_files(d.files),
         files_summary: files_summary(d.files),
-        tab_counts: ["", "${d.piece_states.len()}", "${d.files.len()}", "${d.peers.len()}", "${d.trackers.len()}"],
+        tab_counts: ["", "$pieces", "${d.files.len()}", "${d.peers.len()}", "${d.trackers.len()}"],
+        overflow_notes: overflow_notes(roster),
+        roster: move roster,
         peers: move peers,
         trackers: move trackers,
     }
@@ -395,7 +410,10 @@ priv fn axis_max(peak: u64, unit: u64) -> u64 {
     let steps: [u64; 10] = [2u64, 3u64, 4u64, 5u64, 6u64, 8u64, 10u64, 12u64, 16u64, 20u64]
     let scale: u64 = unit / 10u64
     while scale > 0u64 {
-        for s in steps { if peak <= s * scale { return s * scale } }
+        for s in steps {
+            let limit = s.saturating_mul(scale)
+            if peak <= limit { return limit }
+        }
         scale = scale.saturating_mul(10u64)
     }
     unit
@@ -406,7 +424,8 @@ priv const DOWN_HEADROOM_PCT: u64 = 140u64
 priv const UP_HEADROOM_PCT: u64 = 115u64
 
 priv fn axis_labels(max: u64) -> Vec<str> {
-    let unit: u64 = if max >= 1_000_000u64 { 1_000_000u64 } else { 1_000u64 }
+    let unit = 1_000u64
+    while max / unit >= 1_000u64 { unit *= 1_000u64 }
     let half = max / 2u64
     let half_text = if half % unit == 0u64 { "${half / unit}" } else { "${half / unit}.${half % unit * 10u64 / unit}" }
     let max_text = if max % unit == 0u64 { "${max / unit}" } else { "${max / unit}.${max % unit * 10u64 / unit}" }
@@ -417,13 +436,13 @@ priv fn axis_labels(max: u64) -> Vec<str> {
 priv const BEATS_WANTED: u64 = 14
 
 /// Verified pieces per beat: like a pulse, the faster the swarm delivers the closer beats sit.
-priv fn pieces_per_beat(samples: Vec<leech.core.EcgSample>) -> u64 {
+priv fn pieces_per_beat(samples: [leech.core.EcgSample]) -> u64 {
     let total: u64 = 0
     for s in samples { total += s.verified_pieces.to_u64() }
     std.num.max<u64>(1u64, (total + BEATS_WANTED / 2u64) / BEATS_WANTED)
 }
 
-priv fn build_ecg(samples: Vec<leech.core.EcgSample>, down_max: u64, up_max: u64) -> Vec<EcgPoint> {
+priv fn build_ecg(samples: [leech.core.EcgSample], down_max: u64, up_max: u64) -> Vec<EcgPoint> {
     let out: Vec<EcgPoint> = []
     let n = samples.len()
     if n < 2u64 { return out }
@@ -447,28 +466,34 @@ priv fn build_ecg(samples: Vec<leech.core.EcgSample>, down_max: u64, up_max: u64
 }
 
 priv fn build_deck(snap: leech.core.UiSnapshot) -> Deck {
+    // One window for the axes, fills, traces, beats and time labels. At most 63
+    // segments, 31 of which can have a four-stroke beat, and 126 triangles per fill.
+    let end = snap.ecg_history.len()
+    let samples = snap.ecg_history.view_of()[end.saturating_sub(MAX_SAMPLES)..end]
     let peak_down: u64 = 1_000u64
     let peak_up: u64 = 1_000u64
     let verified: u64 = 0
-    for s in snap.ecg_history {
+    for s in samples {
         peak_down = std.num.max<u64>(peak_down, s.down_bps)
         peak_up = std.num.max<u64>(peak_up, s.up_bps)
         verified += s.verified_pieces.to_u64()
     }
-    let down_max = axis_max(peak_down / 100u64 * DOWN_HEADROOM_PCT, 1_000_000u64)
-    let up_max = axis_max(peak_up / 100u64 * UP_HEADROOM_PCT, 1_000_000u64)
-    let n = snap.ecg_history.len()
-    let span_ms = if n < 2u64 { 0u64 } else { snap.ecg_history[n - 1u64].t_ms.saturating_sub(snap.ecg_history[0u64].t_ms) }
+    let down_max = axis_max((peak_down / 100u64).saturating_mul(DOWN_HEADROOM_PCT), 1_000_000u64)
+    let up_max = axis_max((peak_up / 100u64).saturating_mul(UP_HEADROOM_PCT), 1_000_000u64)
+    let down_unit = quantity(down_max).unit
+    let up_unit = quantity(up_max).unit
+    let n = samples.len()
+    let span_ms = if n < 2u64 { 0u64 } else { samples[n - 1u64].t_ms.saturating_sub(samples[0u64].t_ms) }
     let remote = snap.host.kind is .RemoteSeedbox
     let ring_milli = permille(snap.disk_ring_used_bytes, snap.disk_ring_cap_bytes)
     Deck {
         down: flow_quantity(snap.global_down_bps, ""),
         up: flow_quantity(snap.global_up_bps, ""),
-        ecg: build_ecg(snap.ecg_history, down_max, up_max),
+        ecg: build_ecg(samples, down_max, up_max),
         down_axis: axis_labels(down_max),
         up_axis: axis_labels(up_max),
         window: "−${span_ms / 1_000u64} s",
-        legend: "MB/s. Download rises, upload falls. One beat is ${pieces_per_beat(snap.ecg_history)} verified pieces.",
+        legend: "Down $down_unit/s · Up $up_unit/s · ${count_text(pieces_per_beat(samples))} verified per beat",
         verified_rate: Quantity {
             num: if span_ms == 0u64 { "0" } else { count_text(verified * 60_000u64 / span_ms) },
             unit: "pieces per min",
@@ -518,6 +543,7 @@ pub fn Model.build(snap: leech.core.UiSnapshot) -> Model {
         })
     }
     Model {
+        host_id: snap.host.id.clone(),
         seq: snap.seq,
         preset: snap.flow_preset,
         hosts: move hosts,

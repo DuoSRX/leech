@@ -1,12 +1,42 @@
-/// The Pieces tab: every piece as a cell, and the Sequential Stream bar under it.
+/// The Pieces tab: a map of the pieces, and the Sequential Stream bar under it.
 ///
 /// States differ in shape as well as hue (outline, half fill, ring, cross), so the map still reads
 /// without color.
 namespace leech.ui
 
-priv const LABEL_COL: f32 = 40.0
+priv const LABEL_COL: f32 = 54.0
 priv const CELL_MAX: f32 = 34.0
 priv const SEEK_BUCKETS: u64 = 160
+
+/// Bound draw work on large torrents. Each cell covers a contiguous range.
+priv const MAP_LIMIT: u64 = 8_192
+
+priv fn map_cells(states: [u8]) -> Vec<u8> {
+    let n = states.len()
+    let cells = std.num.min<u64>(MAP_LIMIT, n)
+    let out = Vec.with_capacity<u8>(cells)
+    // Surface damage and work in progress, and only mark fully verified ranges complete.
+    let rank = [1u8, 2u8, 3u8, 4u8, 0u8, 5u8]
+    for k in 0u64..cells {
+        let best = 4u8
+        for j in (k * n / cells)..((k + 1u64) * n / cells) {
+            let state = leech.core.PieceState.from_u8(states[j]).to_u8()
+            if rank[state.to_u64()] > rank[best.to_u64()] { best = state }
+        }
+        out.push(best)
+    }
+    out
+}
+
+priv fn seek_levels(states: [u8]) -> Vec<f32> {
+    let n = states.len()
+    let buckets = std.num.min<u64>(SEEK_BUCKETS, n)
+    let levels = Vec.with_capacity<f32>(buckets)
+    for b in 0u64..buckets {
+        levels.push(bucket_level(states, b * n / buckets, (b + 1u64) * n / buckets))
+    }
+    levels
+}
 
 /// Cell grid that best fills a box: `cols` across, `pitch` points per cell.
 @derive(Copy, Eq, Show)
@@ -15,9 +45,10 @@ pub struct CellGrid { pub cols: u64, pub rows: u64, pub pitch: f32 }
 /// Widest-pitch grid for `n` cells in `w` by `h` points, using column counts people can add up.
 pub fn cell_grid(n: u64, w: f32, h: f32) -> CellGrid {
     let widths: [u64; 13] = [16u64, 20u64, 24u64, 28u64, 32u64, 40u64, 48u64, 64u64, 80u64, 96u64, 128u64, 160u64, 200u64]
-    let best = CellGrid { cols: 200u64, rows: (n + 199u64) / 200u64, pitch: 1.0 }
+    let best = CellGrid { cols: 1u64, rows: n, pitch: 0.0 }
+    if n == 0u64 || w <= 0.0 || h <= 0.0 { return best }
     for cols in widths {
-        let rows = std.num.max<u64>(1u64, (n + cols - 1u64) / cols)
+        let rows = 1u64 + (n - 1u64) / cols
         let pitch = std.num.min<f32>(CELL_MAX, std.num.min<f32>(w / cols.to_f32(), h / rows.to_f32()))
         if pitch >= best.pitch { best = CellGrid { cols, rows, pitch } }
     }
@@ -52,6 +83,10 @@ priv fn legend(mut v: ui.View<UiMsg>, i: Inspector) {
 priv fn cell(mut v: ui.View<UiMsg>, x: f32, y: f32, size: f32, state: u8, ix: u64) {
     let radius = std.num.min<f32>(5.0, size * 0.24)
     let at = ui.Rect.new(x, y, size, size)
+    if size < 5.0 {
+        let _ = v.paint_rect(ui.PaintRect { at, fill: piece_fill(state, ix) })
+        return
+    }
     match leech.core.PieceState.from_u8(state) {
         .Missing => {
             let _ = v.paint_rect(ui.PaintRect { at, fill: ink(0x2a0f18u32), radius, border_w: 1.0, border_color: tint(HAIRLINE, EDGE_SOFT) })
@@ -86,8 +121,11 @@ priv fn hash_glow(mut v: ui.View<UiMsg>, g: CellGrid, states: Vec<u8>, w: f32, h
         let lit: u64 = 0
         for s in states { if s == 3u8 { lit += 1u64 } }
         let steps = halo_steps(lit)
+        let seen = 0u64
         for i in 0u64..states.len() {
             if states[i] != 3u8 { continue }
+            seen += 1u64
+            if !show_halo(seen, lit) { continue }
             let at = ui.canvas.Pt.new((i % g.cols).to_f32() * g.pitch + g.pitch * 0.5, (i / g.cols).to_f32() * g.pitch + g.pitch * 0.5)
             let breathe = ui.canvas.Drift.Breathe { period_ns: 1_300_000_000u64 + (i % 4u64) * 210_000_000u64, low: 0.25 }
             halo(mut c, at, g.pitch * 1.25, VERIFY, 0.42, steps, breathe)
@@ -98,6 +136,7 @@ priv fn hash_glow(mut v: ui.View<UiMsg>, g: CellGrid, states: Vec<u8>, w: f32, h
 
 priv fn matrix(mut v: ui.View<UiMsg>, i: Inspector, w: f32, h: f32) {
     let g = cell_grid(i.piece_states.len(), w - LABEL_COL, h)
+    if g.pitch < 0.5 { return }
     let grid_h = g.pitch * g.rows.to_f32()
     let grid_w = g.pitch * g.cols.to_f32()
     v.row("matrix", ui.Box { w: .Fill, h: .Fixed { pt: grid_h } }) { v =>
@@ -107,7 +146,7 @@ priv fn matrix(mut v: ui.View<UiMsg>, i: Inspector, w: f32, h: f32) {
             let every = std.num.max<u64>(1u64, std.f32.ceil(15.0 / g.pitch).to_u64())
             for r in 0u64..g.rows {
                 if r % every != 0u64 { continue }
-                let _ = v.paint_text("${r * g.cols}", ui.PaintText {
+                let _ = v.paint_text("${r * g.cols * i.piece_count / i.piece_states.len()}", ui.PaintText {
                     at: ui.Rect.new(0.0, (r.to_f32() + 0.5) * g.pitch - 7.0, LABEL_COL - 10.0, 14.0)
                     color: ink(BONE_DIM)
                     font: ui.Font.sized(11.0, ui.FACE_REGULAR)
@@ -118,7 +157,7 @@ priv fn matrix(mut v: ui.View<UiMsg>, i: Inspector, w: f32, h: f32) {
             hash_glow(mut v, g, i.piece_states, grid_w, grid_h)
             v.stack("body", ui.Box { w: .Fill, h: .Fill }) { v =>
                 v.decorative()
-                let gap = if g.pitch >= 20.0 { 4.0 } else if g.pitch >= 9.0 { 2.0 } else { 0.5 }
+                let gap = if g.pitch >= 20.0 { 4.0 } else if g.pitch >= 9.0 { 2.0 } else { std.num.min<f32>(0.5, g.pitch * 0.20) }
                 for k in 0u64..i.piece_states.len() {
                     let x = (k % g.cols).to_f32() * g.pitch + gap * 0.5
                     let y = (k / g.cols).to_f32() * g.pitch + gap * 0.5
@@ -130,7 +169,7 @@ priv fn matrix(mut v: ui.View<UiMsg>, i: Inspector, w: f32, h: f32) {
 }
 
 /// Best state inside a bucket of the seek track, as a brightness.
-priv fn bucket_level(states: Vec<u8>, from: u64, to: u64) -> f32 {
+priv fn bucket_level(states: [u8], from: u64, to: u64) -> f32 {
     let have: u64 = 0
     for i in from..to { if states[i] == 4u8 { have += 1u64 } }
     if to <= from { 0.0 } else { have.to_f32() / (to - from).to_f32() }
@@ -147,11 +186,10 @@ priv fn seek_track(mut v: ui.View<UiMsg>, i: Inspector, w: f32) {
         v.stack("paint", ui.Box { w: .Fill, h: .Fill }) { v =>
             v.decorative()
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 8.0, w, 8.0), fill: ink(0x34131eu32), radius: 2.0 })
-            let n = i.piece_states.len()
-            let buckets = std.num.min<u64>(SEEK_BUCKETS, n)
+            let buckets = i.seek_levels.len()
             let step = if buckets == 0u64 { 0.0 } else { w / buckets.to_f32() }
             for b in 0u64..buckets {
-                let level = bucket_level(i.piece_states, b * n / buckets, std.num.max<u64>(b * n / buckets + 1u64, (b + 1u64) * n / buckets))
+                let level = i.seek_levels[b]
                 if level <= 0.0 { continue }
                 let x = b.to_f32() * step
                 let ahead = x + step * 0.5 >= head
@@ -190,14 +228,14 @@ pub fn sequential_bar(mut v: ui.View<UiMsg>, i: Inspector, w: f32) {
                 v.text("playhead", i.playhead_text, at)
             }
         }
-        seek_track(mut v, i, w - 36.0)
+        if i.piece_count > 0u64 && w > 36.0 { seek_track(mut v, i, w - 36.0) }
     }
 }
 
 /// The Pieces tab, `w` by `h` points.
 pub fn pieces_panel(mut v: ui.View<UiMsg>, i: Inspector, w: f32, h: f32) {
     let pad = v.style(ui.Style { pad: ui.Insets { left: GUTTER, top: 18.0, right: GUTTER, bottom: 18.0 } })
-    let inner = w - GUTTER * 2.0
+    let inner = ui.nonneg_f32(w - GUTTER * 2.0)
     v.col("pieces", ui.Box { style: pad, w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 16.0 }) { v =>
         v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 20.0 }, align: .Center }) { v =>
             legend(mut v, i)

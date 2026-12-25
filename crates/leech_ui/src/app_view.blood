@@ -97,8 +97,12 @@ pub const SAMPLE_MAGNET: str = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df67
 
 pub fn UiState.new() -> UiState { UiState {} }
 
-/// Takes the engine's latest snapshot. View choices (tab, filter, dialog) are untouched.
+/// Takes the engine's latest snapshot. A different host starts with its full queue visible.
 pub fn UiState.ingest(mut s: UiState, snap: leech.core.UiSnapshot) {
+    if s.model is .Some(old) && old.host_id != snap.host.id {
+        s.filter = .All
+        s.notice = ""
+    }
     s.model = .Some(Model.build(snap))
 }
 
@@ -121,13 +125,66 @@ pub fn trouble_text(e: leech.core.SessionError) -> str {
 @derive(Copy, Eq, Show)
 pub enum MagnetCheck { Empty, NotMagnet, NoHash, V1, V2 }
 
+/// Decode an exact topic into stack storage so validation can also run during draw.
+priv fn topic_digest(value: [u8]) -> Option<leech.core.InfoHash> {
+    let buf = [0u8; 77]
+    let n = std.enc.percent_decode_form_into(value, mut buf) ?? return .None
+    let topic = buf[0u64..n]
+    if std.bytes.starts_with(topic, "urn:btih:") {
+        let bytes = [0u8; 20]
+        if n == 41u64 {
+            let upper = [0u8; 32]
+            for j in 0u64..32u64 { upper[j] = std.text.ascii_upper(topic[9u64 + j]) }
+            let count = std.enc.base32_decode_into(upper, .StandardNoPad, mut bytes) ?? return .None
+            if count != 20u64 { return .None }
+        } else if n == 49u64 {
+            if !digest_hex(topic[9u64..n], mut bytes) { return .None }
+        } else { return .None }
+        return .Some(leech.core.InfoHash.V1 { bytes })
+    }
+    if n == 77u64 && std.bytes.starts_with(topic, "urn:btmh:1220") {
+        let bytes = [0u8; 32]
+        if digest_hex(topic[13u64..n], mut bytes) { return .Some(leech.core.InfoHash.V2 { bytes }) }
+    }
+    .None
+}
+
+priv fn digest_hex(hex: [u8], mut bytes: [u8]) -> bool {
+    if hex.len() != 2u64 * bytes.len() { return false }
+    for i in 0u64..bytes.len() {
+        let .Some(hi) = std.enc.hex_nibble(hex[i * 2u64]) else { return false }
+        let .Some(lo) = std.enc.hex_nibble(hex[i * 2u64 + 1u64]) else { return false }
+        bytes[i] = hi * 16u8 + lo
+    }
+    true
+}
+
 pub fn check_magnet(uri: str) -> MagnetCheck {
     let text = std.text.trim_view(uri)
-    if std.text.len(text) == 0u64 { return .Empty }
+    if text.len() == 0u64 { return .Empty }
     if !std.text.starts_with(text, "magnet:?") { return .NotMagnet }
-    if std.text.contains(text, "xt=urn:btmh:") { return .V2 }
-    if std.text.contains(text, "xt=urn:btih:") { return .V1 }
-    .NoHash
+    magnet_topics(text)
+}
+
+priv fn magnet_topics(text: [u8]) -> MagnetCheck {
+    let v1: Option<leech.core.InfoHash> = .None
+    let v2: Option<leech.core.InfoHash> = .None
+    let start = 8u64
+    while start < text.len() {
+        let end = std.bytes.find_byte(text, start, text.len(), '&')
+        if std.bytes.starts_with(text[start..end], "xt=") {
+            let .Some(hash) = topic_digest(text[start + 3u64..end]) else { return .NoHash }
+            if hash is .V1 { .. } {
+                if v1 is .Some(old) && old != hash { return .NoHash }
+                v1 = .Some(hash)
+            } else {
+                if v2 is .Some(old) && old != hash { return .NoHash }
+                v2 = .Some(hash)
+            }
+        }
+        start = end + 1u64
+    }
+    if v2 is .Some(_) { .V2 } else if v1 is .Some(_) { .V1 } else { .NoHash }
 }
 
 pub fn MagnetCheck.ready(c: MagnetCheck) -> bool { c is .V1 || c is .V2 }
@@ -145,19 +202,21 @@ pub fn next_priority(p: leech.core.FilePriority) -> leech.core.FilePriority {
 
 priv fn card_hash(s: UiState, key: u64) -> Option<str> {
     let .Some(m) = s.model else { return .None }
-    for c in m.cards { if c.key == key { return .Some(c.info_hash.clone()) } }
+    for c in m.cards { if c.key == key && s.filter.admits(c.status) { return .Some(c.info_hash.clone()) } }
     .None
 }
 
 priv fn selected_hash(s: UiState) -> Option<str> {
     let .Some(m) = s.model else { return .None }
     let .Some(i) = m.inspector else { return .None }
+    if !s.filter.admits(i.status) { return .None }
     .Some(i.info_hash.clone())
 }
 
 priv fn pause_command(s: UiState) -> Option<leech.core.UiCommand> {
     let .Some(m) = s.model else { return .None }
     let .Some(i) = m.inspector else { return .None }
+    if !s.filter.admits(i.status) { return .None }
     let info_hash = i.info_hash.clone()
     if i.status is .Paused { .Some(leech.core.UiCommand.Resume { info_hash }) }
     else { .Some(leech.core.UiCommand.Pause { info_hash }) }
@@ -166,8 +225,10 @@ priv fn pause_command(s: UiState) -> Option<leech.core.UiCommand> {
 priv fn sequential_command(s: UiState, seek: Option<u16>) -> Option<leech.core.UiCommand> {
     let .Some(m) = s.model else { return .None }
     let .Some(i) = m.inspector else { return .None }
+    if !s.filter.admits(i.status) { return .None }
     let playhead: Option<u32> = if seek is .Some(milli) {
-        let last = i.piece_states.len().saturating_sub(1u64)
+        if i.piece_count == 0u64 { return .None }
+        let last = i.piece_count - 1u64
         .Some((std.num.min<u64>(milli.to_u64(), 1_000u64) * last / 1_000u64).to_u32())
     } else { .None }
     // Moving the playhead only means something while streaming, so a seek turns it on.
@@ -178,6 +239,7 @@ priv fn sequential_command(s: UiState, seek: Option<u16>) -> Option<leech.core.U
 priv fn priority_command(s: UiState, file_index: u32) -> Option<leech.core.UiCommand> {
     let .Some(m) = s.model else { return .None }
     let .Some(i) = m.inspector else { return .None }
+    if !s.filter.admits(i.status) { return .None }
     for f in i.files {
         if f.index == file_index {
             return .Some(leech.core.UiCommand.SetFilePriority {
@@ -232,7 +294,7 @@ pub fn update(mut state: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> 
         .UseSampleMagnet => { state.magnet.uri = SAMPLE_MAGNET; .None },
         .ToggleMagnetSequential => { state.magnet.sequential = !state.magnet.sequential; .None },
         .SubmitMagnet => {
-            if !check_magnet(state.magnet.uri).ready() { return .None }
+            if !state.magnet.open || !check_magnet(state.magnet.uri).ready() { return .None }
             let uri = std.text.trim(state.magnet.uri)
             let sequential = state.magnet.sequential
             state.magnet = MagnetDraft {}
@@ -257,7 +319,7 @@ pub fn draw(state: UiState, mut v: ui.View<UiMsg>) {
                 v.row("body", ui.Box { w: .Fill, h: .Fill }) { v =>
                     queue(mut v, m, state.filter)
                     hairline_v(mut v, "rule_queue", .Fill)
-                    inspector(mut v, m, state.tab, main_width(w), h - TOP_BAR_H - DECK_H - FOOTER_H - 3.0)
+                    inspector(mut v, m, state.tab, main_width(w), h - TOP_BAR_H - DECK_H - FOOTER_H - 3.0, state.filter)
                 }
                 hairline_h(mut v, "rule_deck")
                 throughput(mut v, m.deck, w)
