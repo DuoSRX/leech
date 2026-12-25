@@ -45,6 +45,27 @@ priv fn compact(mut out: Vec<u8>, addr: std.sys.SocketAddr) {
     out.push_u16_be(addr.port())
 }
 
+priv fn is_loopback(addr: std.sys.SocketAddr) -> bool {
+    match addr {
+        .V4 { ip, .. } => ip.octets()[0] == 127,
+        .V6 { .. } => addr.ip() == std.sys.SocketAddr.localhost_v6(0).ip(),
+    }
+}
+
+// An unspecified, multicast or broadcast address is never a peer. Loopback is
+// only believable from someone who is on this host too: gossip must not aim
+// the engine at its own machine.
+priv fn dialable(addr: std.sys.SocketAddr, local: bool) -> bool {
+    if addr.port() == 0 || (is_loopback(addr) && !local) { return false }
+    match addr {
+        .V4 { ip, .. } => {
+            let first = ip.octets()[0]
+            first != 0 && first < 224
+        },
+        .V6 { ip, .. } => ip.octets()[0] != 255 && addr.ip() != std.sys.SocketAddr.unspecified_v6(0).ip(),
+    }
+}
+
 pub struct Pex {
     pub added: Vec<leech.core.PeerEndpoint> = []
     pub flags: Vec<u8> = []
@@ -130,7 +151,11 @@ pub struct PexWindow {
 pub fn PexWindow.update(mut w: PexWindow, now_ms: u64, peers: [leech.core.PeerEndpoint]) -> Option<Pex> {
     if now_ms < w.next_ms { return .None }
     let delta = Pex.diff(w.sent, peers)
-    if delta.added.is_empty() && delta.dropped.is_empty() { return .None }
+    if delta.added.is_empty() && delta.dropped.is_empty() {
+        // The comparison is quadratic. Do not repeat it on every turn.
+        w.next_ms = now_ms + 1000
+        return .None
+    }
     w.next_ms = now_ms + 60000
     w.sent.retain { x => !delta.dropped.contains(x) }
     w.sent.append_copy(delta.added)

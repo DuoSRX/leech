@@ -39,6 +39,28 @@ priv fn authorized(config: DaemonConfig, req: http.Request) -> bool {
     token != "" && std.crypto.ct_eq(token, value)
 }
 
+// Any page that the operator's browser has open can send requests to this
+// server. WebSockets and plain POSTs need no CORS approval, and a proxy may
+// add the token to them. So a request that names an origin must name ours.
+//
+// Without a token, the Host must also be one that a stranger's DNS record
+// cannot take over by pointing at this machine.
+priv fn is_trusted_site(config: DaemonConfig, req: http.Request) -> bool {
+    let host = std.text.lower(req.header("Host") ?? "")
+    if req.header("Origin") is .Some(origin) {
+        let site = std.text.lower(origin)
+        if host == "" || (site != "http://${host}" && site != "https://${host}") { return false }
+    }
+    config.auth_token.is_some() || host == "" || is_direct_host(host)
+}
+
+priv fn is_direct_host(host: str) -> bool {
+    let url = http.parse_url("http://${host}") ?? return false
+    if url.host == "localhost" { return true }
+    let _ = std.sys.IpAddr.parse(bare_host(url.host)) ?? return false
+    true
+}
+
 priv fn submit(handle: EngineHandle, data: [u8]) -> u16 {
     let text = std.text.from_utf8_slice(data) ?? return 400
     let cmd = leech.core.decode_command_json(text) ?? return 400
@@ -95,6 +117,7 @@ priv layer Seedbox(handle: EngineHandle, config: DaemonConfig,
         if !authorized(config, req) {
             return .Reply(http.Response.status(401).with_header("WWW-Authenticate", "Bearer"))
         }
+        if !is_trusted_site(config, req) { return .Reply(http.Response.status(403)) }
         .Proceed
     }
 
@@ -115,7 +138,9 @@ priv layer Seedbox(handle: EngineHandle, config: DaemonConfig,
             5 | 6 | 7 => asset(config, req.route_id() == 7),
             _ => http.Response.status(404),
         }
-        http.write_response(mut tx, move response, date, close, .Full)
+        // No framing: a click on a disguised page could remove a torrent.
+        let safe = response.with_header("X-Content-Type-Options", "nosniff").with_header("X-Frame-Options", "DENY")
+        http.write_response(mut tx, move safe, date, close, .Full)
         .Respond
     }
 
@@ -213,7 +238,7 @@ pub fn serve_daemon(listener: std.os.Fd, handle: EngineHandle, config: DaemonCon
 {
     std.sys.Net.set_nonblocking(listener, true) ?? fail EngineError.Io
     let transport = http.SocketTransport { listener: listener.borrow().raw_fd() }
-    let reactor = http.Reactor.open(http.Config { max_body: 4194304 }, transport.listener, 128) ?? fail EngineError.Io
+    let reactor = http.Reactor.open(http.Config { max_body: 4194304, read_progress_ms: 10000 }, transport.listener, 128) ?? fail EngineError.Io
     defer reactor.close_sockets(transport)
     let peers = Vec.new<WebPeer>()
     let pending = std.sync.Mutex.new(Vec.new<http.DetachedConn>())
@@ -259,10 +284,14 @@ priv fn daemon_swarm(config: DaemonConfig, handle: EngineHandle)
         std.sys.TlsRoots, std.tasks.Tasks } fails { EngineError }
 {
     let engine = SwarmEngine.new(config.save_dir)?
+    let found = false
     for host in config.bootstrap {
         let url = http.parse_url("http://${host}") ?? fail EngineError.Protocol
-        engine.bootstrap(resolve_addr(url.host, url.port)?)
+        // One dead name among several is no reason not to start.
+        engine.bootstrap(resolve_addr(url.host, url.port) ?? continue)
+        found = true
     }
+    if !found && !config.bootstrap.is_empty() { fail .Io }
     engine.run(std.sys.SocketAddr.from_ip(config.peer_ip, config.peer_port), handle)?
 }
 

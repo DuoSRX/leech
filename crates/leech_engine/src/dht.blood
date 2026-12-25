@@ -4,6 +4,9 @@ namespace leech.engine
 pub struct Contact {
     pub id: [u8; 20]
     pub addr: std.sys.SocketAddr
+    /// When it last answered, and how many queries it has ignored since.
+    pub seen: u64 = 0
+    pub misses: u8 = 0
 }
 
 priv fn id20(raw: [u8]) -> [u8; 20] fails { EngineError } {
@@ -64,6 +67,7 @@ pub struct Dht {
     priv port: u16 = 0
     priv replies: u32 = 0
     priv reset_at: u64 = 0
+    priv refresh_at: u64 = 0
 }
 
 pub fn Dht.new() -> Dht needs { std.sys.Random } fails { EngineError } {
@@ -81,11 +85,70 @@ pub fn Dht.routing_table_node_count(d: Dht) -> u32 {
 // one node across all 160 buckets, even if it rotates its claimed ID.
 priv fn Dht.remember(mut d: Dht, c: Contact) {
     let i = bucket(xor_distance(d.id, c.id))
-    if i == 160 || d.table[i].len() >= 8 || !c.addr.is_v4() { return }
-    for row in d.table {
-        for other in row { if other.id == c.id || other.addr.ip() == c.addr.ip() { return } }
+    if i == 160 || !c.addr.is_v4() || c.addr.port() == 0 { return }
+    for row in mut d.table {
+        for other in mut row {
+            if other.id != c.id && other.addr.ip() != c.addr.ip() { continue }
+            if other.id == c.id && other.addr == c.addr {
+                other.seen = c.seen
+                other.misses = 0
+            }
+            return
+        }
     }
-    d.table[i].push(c)
+    if d.table[i].len() < 8 {
+        d.table[i].push(c)
+        return
+    }
+    // A live node keeps its place however many newcomers turn up, so only
+    // one that has stopped answering can be displaced.
+    for other in mut d.table[i] {
+        if other.misses > 0 {
+            other = c
+            return
+        }
+    }
+}
+
+// Unanswered queries age a contact out. Without this, dead nodes would hold
+// their buckets for good and the table would slowly stop working.
+priv fn Dht.missed(mut d: Dht, addr: std.sys.SocketAddr) {
+    for i in 0u64..d.table.len() {
+        for j in 0u64..d.table[i].len() {
+            if d.table[i][j].addr != addr { continue }
+            d.table[i][j].misses += 1
+            if d.table[i][j].misses >= 3 { let _ = d.table[i].swap_remove(j) ?? return }
+            return
+        }
+    }
+}
+
+priv fn Dht.expire(mut d: Dht, now: u64) {
+    for i in 0u64..d.pending.len() {
+        if d.pending[i].expires > now { continue }
+        let addr = d.pending[i].addr
+        d.missed(addr)
+    }
+    d.pending.retain { p => p.expires > now }
+}
+
+// Ping at most one contact per second, the one unheard of for longest.
+priv fn Dht.refresh(mut d: Dht, fd: std.os.Fd, now: u64)
+    needs { std.sys.Net, std.sys.Random }
+{
+    if now < d.refresh_at { return }
+    d.refresh_at = now + 1000
+    let oldest: Option<Contact> = .None
+    for row in d.table {
+        for c in row {
+            if now - smaller(now, c.seen) < (if c.misses == 0 { 900000u64 } else { 10000u64 }) { continue }
+            if oldest is .Some(o) && o.seen <= c.seen { continue }
+            oldest = .Some(c)
+        }
+    }
+    let .Some(c) = oldest else { return }
+    for p in d.pending { if p.addr == c.addr { return } }
+    d.query(fd, c.addr, "ping", d.id, b"", now) ?? ()
 }
 
 priv fn nearest(mut nodes: Vec<Contact>, target: [u8; 20]) {
@@ -112,7 +175,7 @@ priv fn Dht.query(mut d: Dht, fd: std.os.Fd, addr: std.sys.SocketAddr, method: s
     target: [u8; 20], cookie: [u8], now: u64)
     needs { std.sys.Net, std.sys.Random } fails { EngineError }
 {
-    d.pending.retain { p => p.expires > now }
+    d.expire(now)
     if d.pending.len() >= 128 || addr.port() == 0 { fail .RingFull }
     let txn = std.sys.Random.bytes(4) ?? fail EngineError.Io
     let args: Vec<(Vec<u8>, leech.proto.BVal)> = [(bytes(b"id"), blob(d.id))]
@@ -141,13 +204,39 @@ pub fn Dht.lookup(mut d: Dht, fd: std.os.Fd, hash: [u8; 20], port: u16, now_ms: 
     d.port = port
     d.visited.clear()
     d.candidates = d.closest(hash)
-    d.advance(fd, now_ms)?
+    if d.candidates.is_empty() {
+        d.search = .None
+        fail .Closed
+    }
+    d.advance(fd, now_ms)
+}
+
+/// Abandon a lookup for `hash`. Answers still in flight no longer lead to
+/// an `announce_peer`.
+pub fn Dht.cancel(mut d: Dht) {
+    d.search = .None
+    d.candidates.clear()
+}
+
+// Keep the closest candidates, not the first ones to arrive: one hostile
+// answer could otherwise fill the list and hide every honest node.
+priv fn Dht.consider(mut d: Dht, node: Contact, hash: [u8; 20]) {
+    for c in d.candidates {
+        if c.addr == node.addr || c.id == node.id { return }
+        if c.addr.ip() == node.addr.ip() && !is_loopback(node.addr) { return }
+    }
+    d.candidates.push(node)
+    if d.candidates.len() > 64 {
+        nearest(mut d.candidates, hash)
+        d.candidates.truncate(64)
+    }
 }
 
 pub fn Dht.advance(mut d: Dht, fd: std.os.Fd, now: u64)
-    needs { std.sys.Net, std.sys.Random } fails { EngineError }
+    needs { std.sys.Net, std.sys.Random }
 {
-    d.pending.retain { p => p.expires > now }
+    d.expire(now)
+    d.refresh(fd, now)
     let .Some(hash) = d.search else { return }
     let busy = 0u64
     for p in d.pending { if p.query == "get_peers" && p.target == hash { busy += 1 } }
@@ -161,7 +250,8 @@ pub fn Dht.advance(mut d: Dht, fd: std.os.Fd, now: u64)
         d.candidates.drop_front(1)
         if d.visited.contains(node.addr) || node.id == d.id { continue }
         d.visited.push(node.addr)
-        d.query(fd, node.addr, "get_peers", hash, b"", now)?
+        // One unusable address must not end the whole lookup.
+        d.query(fd, node.addr, "get_peers", hash, b"", now) ?? continue
         busy += 1
     }
 }
@@ -212,7 +302,10 @@ priv fn Dht.answer(mut d: Dht, fd: std.os.Fd, addr: std.sys.SocketAddr, doc: lee
         if port == 0 || port > 65535 { fail .Protocol }
         let peer = addr.with_port(port.to_u16())
         d.records.retain { rec => rec.hash != hash || rec.addr != peer }
-        if d.records.len() < 2048 { d.records.push(Advertisement { hash: hash, addr: peer, expires: now + 1800000 }) }
+        // One host must not be able to use up the space for everyone.
+        let mine = 0u64
+        for rec in d.records { if rec.addr.ip() == peer.ip() { mine += 1 } }
+        if d.records.len() < 2048 && mine < 64 { d.records.push(Advertisement { hash: hash, addr: peer, expires: now + 1800000 }) }
     } else if method != "ping" { fail .Protocol }
     let reply = encode(.Dict([(bytes(b"r"), .Dict(move r)), (bytes(b"t"), blob(binary(doc, b"t")?)),
         (bytes(b"y"), blob(b"r"))]))?
@@ -236,30 +329,33 @@ pub fn Dht.ingest(mut d: Dht, fd: std.os.Fd, addr: std.sys.SocketAddr, raw: [u8]
         d.answer(fd, addr, doc, now)?
         return .None
     }
-    if std.bytes.cmp(y, b"r") != .Equal { fail .Protocol }
+    let refused = std.bytes.cmp(y, b"e") == .Equal
+    if !refused && std.bytes.cmp(y, b"r") != .Equal { fail .Protocol }
     for i in 0u64..d.pending.len() {
         if d.pending[i].addr != addr || std.bytes.cmp(txn, d.pending[i].txn) != .Equal { continue }
         let p = d.pending.swap_remove(i) ?? fail EngineError.Protocol
-        if p.expires <= now { return .None }
+        if refused || p.expires <= now { return .None }
         let r = field(doc, b"r")?
         let old = d.routing_table_node_count()
-        d.remember(Contact { id: id20(binary(r, b"id")?)?, addr: addr })
+        d.remember(Contact { id: id20(binary(r, b"id")?)?, addr: addr, seen: now })
         // A referral back to a known contact must not start a ping/find loop.
         if p.query == "ping" && d.routing_table_node_count() > old {
-            d.query(fd, addr, "find_node", d.id, b"", now)?
+            d.query(fd, addr, "find_node", d.id, b"", now) ?? ()
         }
         if p.query == "find_node" || p.query == "get_peers" {
             let nodes = parse_nodes(binary(r, b"nodes") ?? b"")?
+            // BEP 5 answers with the K = 8 closest nodes. More is a flood.
+            if nodes.len() > 8 { nodes.truncate(8) }
             for node in nodes {
-                if node.id == d.id || node.addr.port() == 0 { continue }
+                if node.id == d.id || !dialable(node.addr, is_loopback(addr)) { continue }
                 if p.query == "find_node" {
                     let known = false
                     for row in d.table {
                         for c in row { if c.id == node.id || c.addr == node.addr { known = true } }
                     }
                     for q in d.pending { if q.addr == node.addr { known = true } }
-                    if !known && d.pending.len() < 16 { d.query(fd, node.addr, "ping", d.id, b"", now)? }
-                } else if d.search == .Some(p.target) && d.candidates.len() < 64 { d.candidates.push(node) }
+                    if !known && d.pending.len() < 16 { d.query(fd, node.addr, "ping", d.id, b"", now) ?? () }
+                } else if d.search == .Some(p.target) { d.consider(node, p.target) }
             }
         }
         if p.query != "get_peers" { return .None }
@@ -267,16 +363,17 @@ pub fn Dht.ingest(mut d: Dht, fd: std.os.Fd, addr: std.sys.SocketAddr, raw: [u8]
         let values = field(r, b"values") ?? leech.proto.BVal.List([])
         if values is .List(items) {
             for v in items {
-                let b = as_bytes(v)?
+                let b = as_bytes(v) ?? continue
                 if b.len() != 6 && b.len() != 18 { continue }
                 result.peers.append_move(leech.proto.decode_compact_peers(b, b.len() == 18) ?? fail EngineError.Protocol)
             }
         }
         let tag = binary(r, b"token") ?? b""
         if d.port > 0 && tag.len() > 0 && tag.len() <= 128 && d.search == .Some(p.target) {
-            d.query(fd, addr, "announce_peer", p.target, tag, now)?
+            d.query(fd, addr, "announce_peer", p.target, tag, now) ?? ()
         }
-        d.advance(fd, now)?
+        // The peers are in hand. Trouble with the next hop must not lose them.
+        d.advance(fd, now)
         return .Some(move result)
     }
     .None

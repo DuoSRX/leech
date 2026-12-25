@@ -33,6 +33,12 @@ pub fn safe_path(path: str) -> bool {
     path != ""
 }
 
+// Names that differ only in case are one file on the default file systems of
+// macOS and Windows, so the later piece would overwrite the earlier one.
+priv fn file_key(path: str) -> str {
+    if std.os.target() is .Linux { path.clone() } else { std.text.lower(path) }
+}
+
 // Reject existing links at every component, including dangling links.
 // The root itself is configured by the operator.
 priv fn checked_path(root: str, path: str) -> str needs { std.sys.Fs } fails { EngineError } {
@@ -83,7 +89,7 @@ pub fn DiskRing.new(move meta: leech.proto.Metainfo, root: str, cap_bytes: u64 =
     let previous = 0u64
     for file in meta.files {
         if !safe_path(file.path) { fail .BadPath }
-        if !file.is_padding { paths.push(file.path.clone()) }
+        if !file.is_padding { paths.push(file_key(file.path)) }
         if file.offset < previous || file.offset > 4294967295u64 * size ||
             file.length > 4294967295u64 * size - file.offset { fail .Range }
         previous = file.offset + file.length
@@ -145,7 +151,25 @@ priv fn DiskRing.matches(d: DiskRing, piece: u32, data: [u8]) -> bool {
             return k < layer.hashes.len() && leech.proto.verify_piece_v2(data[0..n], size, layer.hashes[k])
         }
     }
-    false
+    // A hybrid fetched through a magnet has no layers at all. Its v1 piece
+    // hash, checked above, is then the only one and is sufficient.
+    d.meta.piece_layers.is_empty() && d.meta.info_hash.v1_bytes().is_some()
+}
+
+// Padding is never stored and always reads back as zeros. Settle this for
+// the whole piece before its first byte reaches a file.
+priv fn DiskRing.padding_is_zero(d: DiskRing, piece: u32, data: [u8]) -> bool {
+    let start = piece.to_u64() * d.meta.piece_length.to_u64()
+    let end = start + data.len()
+    for i in d.first_file(start)..d.meta.files.len() {
+        let f = d.meta.files[i]
+        if f.offset >= end { break }
+        if !f.is_padding || f.length == 0 { continue }
+        for j in (larger(start, f.offset) - start)..(smaller(end, f.offset + f.length) - start) {
+            if data[j] != 0 { return false }
+        }
+    }
+    true
 }
 
 priv fn write_span(path: str, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -172,12 +196,7 @@ priv fn DiskRing.transfer(d: DiskRing, piece: u32, offset: u32, mut data: Vec<u8
         if f.length == 0 { continue }
         let lo = larger(start, f.offset)
         let hi = smaller(end, f.offset + f.length)
-        if f.is_padding {
-            for j in (lo - start)..(hi - start) {
-                if data[j] != 0 { fail .Corrupt }
-            }
-            continue
-        }
+        if f.is_padding { continue }
         let path = checked_path(d.root, f.path)?
         if write {
             write_span(path, lo - f.offset, data.view_of()[lo - start..hi - start]) ?? fail EngineError.Io
@@ -280,9 +299,19 @@ pub fn DiskRing.write_block(mut d: DiskRing, b: leech.core.BlockSpec, data: [u8]
     if d.slots[i].count != d.slots[i].received.len() { return false }
     let done = d.take_slot(i)?
     if !d.matches(b.piece, done.data) { fail .Corrupt }
+    // The hash is right, so the torrent itself is at fault and not a peer.
+    if !d.padding_is_zero(b.piece, done.data) { fail .Protocol }
     d.transfer(b.piece, 0, mut done.data, true)?
     d.have.set(b.piece)
     true
+}
+
+/// No piece covers an empty file, so nothing else would ever create it.
+pub fn DiskRing.create_empty_files(d: DiskRing) needs { std.sys.Fs } fails { EngineError } {
+    for f in d.meta.files {
+        if f.length != 0 || f.is_padding { continue }
+        write_span(checked_path(d.root, f.path)?, 0, b"") ?? fail EngineError.Io
+    }
 }
 
 priv fn has_slot(d: DiskRing, piece: u32) -> bool { d.slot(piece).is_some() }
