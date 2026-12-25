@@ -1,0 +1,358 @@
+namespace leech.engine
+
+priv linear struct Link {
+    fd: Option<std.os.Fd>
+    peer: TcpPeerConn
+    connecting: bool = false
+    utp_id: u16 = 0
+}
+
+pub linear struct Network {
+    priv listener: std.os.Fd
+    priv socket: std.os.Fd
+    priv poll: std.sys.Poller
+    priv port: u16
+    priv links: Vec<Link>
+    priv mux: UtpMux = UtpMux {}
+    priv events: Vec<std.sys.PollEvent> = []
+}
+
+priv fn open_udp(listener: std.os.Fd, addr: std.sys.SocketAddr) -> std.os.Fd
+    needs { std.sys.Net } fails { EngineError }
+{
+    let port = std.sys.Net.local_port(listener) ?? fail EngineError.Io
+    std.sys.Net.set_nonblocking(listener, true) ?? fail EngineError.Io
+    std.sys.bind_udp(addr.with_port(port)) ?? fail EngineError.Io
+}
+
+priv fn watch(mut poll: std.sys.Poller, fd: std.os.Fd, id: u32, connect: bool)
+    needs { std.sys.Net, std.sys.Poll } fails { EngineError }
+{
+    std.sys.Net.set_nonblocking(fd, true) ?? fail EngineError.Io
+    let interest = if connect { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: id.to_u64() }, interest) ?? fail EngineError.Io
+}
+
+pub fn Network.bind(addr: std.sys.SocketAddr) -> Network
+    needs { std.sys.Net, std.sys.Poll } fails { EngineError }
+{
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {}) ?? fail EngineError.Io
+    let socket = open_udp(listener, addr) ?? {
+        std.sys.Net.close_quiet(move listener)
+        fail EngineError.Io
+    }
+    let poll = std.sys.Poll.open() ?? {
+        std.sys.Net.close_quiet(move listener)
+        std.sys.Net.close_quiet(move socket)
+        fail EngineError.Io
+    }
+    let net = Network { listener: move listener, socket: move socket, poll: move poll,
+        port: 0, links: Vec.new<Link>() }
+    net.port = std.sys.Net.local_port(net.listener) ?? 0
+    if net.port == 0 || !(setup(mut net) ?? false) {
+        net.close()
+        fail .Io
+    }
+    net
+}
+
+priv fn setup(mut net: Network) -> bool needs { std.sys.Net, std.sys.Poll } fails { EngineError } {
+    watch(mut net.poll, net.listener, 0, false)?
+    watch(mut net.poll, net.socket, 1, false)?
+    true
+}
+
+pub fn Network.port(n: Network) -> u16 { n.port }
+
+priv fn close_link(move link: Link) needs { std.sys.Net } {
+    let Link { fd, .. } = move link
+    match move fd { .Some(sock) => std.sys.Net.close_quiet(move sock), .None => {} }
+}
+
+pub fn Network.close(move n: Network) needs { std.sys.Net, std.sys.Poll } {
+    let Network { listener, socket, poll, links, .. } = move n
+    std.sys.Poll.close(mut poll) ?? ()
+    for link in move links { close_link(move link) }
+    std.sys.Net.close_quiet(move socket)
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn next_id(mut e: SwarmEngine) -> u32 {
+    if e.serial == 4294967295 { e.serial = 2 }
+    e.serial += 1
+    e.serial
+}
+
+priv fn Network.attach(mut net: Network, move fd: std.os.Fd, move p: TcpPeerConn, connecting: bool)
+    needs { std.sys.Net, std.sys.Poll } fails { EngineError }
+{
+    watch(mut net.poll, fd, p.id, connecting) ?? {
+        std.sys.Net.close_quiet(move fd)
+        fail EngineError.Io
+    }
+    net.links.push(Link { fd: .Some(move fd), peer: move p, connecting: connecting })
+}
+
+priv fn Network.dial(mut net: Network, mut e: SwarmEngine, addr: leech.core.PeerEndpoint,
+    hash: [u8; 20], now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { EngineError }
+{
+    let id = next_id(mut e)
+    let p = new_peer(id, addr, .Some(hash), e.peer_id, now)
+    if addr.transport is .Utp {
+        let seed = std.sys.Random.bytes(2) ?? fail EngineError.Io
+        let conn = std.bytes.load_u16_be(seed, 0)
+        net.mux.connect(net.socket, addr.addr, conn, now * 1000)?
+        net.links.push(Link { peer: move p, fd: .None, utp_id: conn })
+        return
+    }
+    let start = std.sys.Net.connect_start(addr.addr) ?? fail EngineError.Io
+    match move start {
+        .Connected { fd } => net.attach(move fd, move p, false)?,
+        .InProgress { fd } => net.attach(move fd, move p, true)?,
+    }
+}
+
+priv fn Network.incoming(mut net: Network, mut e: SwarmEngine, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random }
+{
+    let limit = e.rates.limits.max_global_peers.to_u64()
+    net.mux.limit = limit
+    for _ in 0u64..16u64 {
+        let fd = std.sys.Net.accept_nonblocking(net.listener) ?? break
+        if net.links.len() >= limit || e.rates.limits.utp_only {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        let endpoint = leech.core.PeerEndpoint { addr: std.sys.SocketAddr.unspecified(0) }
+        let id = next_id(mut e)
+        net.attach(move fd, new_peer(id, endpoint, .None, e.peer_id, now), false) ?? continue
+    }
+    let buf = std.bytes.Bytes.new()
+    for _ in 0u64..128u64 {
+        buf.clear()
+        let packet = std.sys.Net.recv_from(net.socket, mut buf, 65535) ?? break
+        if packet.len == 0 { continue }
+        let raw = buf.view_of()
+        if raw[0] == 'd' {
+            let result = e.dht.ingest(net.socket, packet.addr, raw, now) ?? continue
+            if result is .Some(found) && e.find(found.hash) is .Some(i) && !e.torrents[i].private_swarm {
+                let hash = e.torrents[i].hash
+                for peer in found.peers { e.add_peer(hash, peer) }
+            }
+        } else {
+            let before = net.mux.streams.len()
+            if net.links.len() >= limit && raw[0] == 65 { continue }
+            net.mux.ingest(net.socket, packet.addr, raw, now * 1000) ?? continue
+            if net.mux.streams.len() > before {
+                let id = next_id(mut e)
+                let endpoint = leech.core.PeerEndpoint { addr: packet.addr, transport: .Utp }
+                net.links.push(Link { peer: new_peer(id, endpoint, .None, e.peer_id, now), fd: .None,
+                    utp_id: net.mux.streams[before].recv_id })
+            }
+        }
+    }
+}
+
+priv fn tcp_io(mut link: Link, mut poll: std.sys.Poller, events: [std.sys.PollEvent], mut e: SwarmEngine,
+    port: u16, now: u64, mut budget: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } fails { EngineError }
+{
+    let .Some(fd) = link.fd else { fail .Closed }
+    let ready = false
+    for ev in events {
+        if ev.token.raw != link.peer.id.to_u64() { continue }
+        if ev.error || ev.hangup { fail .Closed }
+        ready = true
+    }
+    if link.connecting {
+        if now - link.peer.started > 10000 { fail .Timeout }
+        if !ready { return }
+        std.sys.Net.connect_finish(fd) ?? fail EngineError.Io
+        std.sys.Poll.modify_fd(mut poll, fd.borrow(), std.sys.Token { raw: link.peer.id.to_u64() },
+            std.sys.Interest.of(.Readable)) ?? fail EngineError.Io
+        link.connecting = false
+        ready = false
+    }
+    let rx = std.bytes.Bytes.new()
+    if ready {
+        let n = try { std.sys.Net.recv_upto(fd, mut rx, 131072)? }
+            catch { std.sys.IoError { kind: .WouldBlock, .. } => 1u64, _ => fail EngineError.Io }
+        if n == 0 { fail .Closed }
+    }
+    process_peer(mut link.peer, mut e, rx.view_of(), port, now, mut budget)?
+    if link.peer.tx.len() != 0 {
+        let sent = try { std.sys.Net.send_from(fd, link.peer.tx, 0)? }
+            catch { std.sys.IoError { kind: .WouldBlock, .. } => 0u64, _ => fail EngineError.Io }
+        link.peer.tx.consume(sent)
+        if sent > 0 { link.peer.last_tx = now }
+    }
+}
+
+priv fn utp_io(mut link: Link, mut mux: UtpMux, socket: std.os.Fd, mut e: SwarmEngine,
+    port: u16, now: u64, mut budget: u64)
+    needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { EngineError }
+{
+    for s in mut mux.streams {
+        if s.recv_id != link.utp_id || s.remote != link.peer.endpoint.addr { continue }
+        if s.closed || s.eof { fail .Closed }
+        s.retry(socket, now * 1000)?
+        let data = s.read()
+        process_peer(mut link.peer, mut e, data, port, now, mut budget)?
+        let sent = s.write(socket, link.peer.tx.view_of(), now * 1000)?
+        link.peer.tx.consume(sent)
+        if sent > 0 { link.peer.last_tx = now }
+        return
+    }
+    fail .Closed
+}
+
+priv fn disconnected(mut e: SwarmEngine, p: TcpPeerConn) {
+    let .Some(hash) = p.target else { return }
+    let .Some(i) = e.find(hash) else { return }
+    if p.remote.is_none() {
+        if p.endpoint.transport is .Tcp && p.endpoint.addr.port() != 0 {
+            e.torrents[i].enqueue(leech.core.PeerEndpoint { addr: p.endpoint.addr, transport: .Utp })
+        }
+        return
+    }
+    if e.torrents[i].generation != p.generation { return }
+    e.torrents[i].picker.release_peer(p.id)
+    e.torrents[i].availability.remove_bitfield(p.have)
+    if p.unchoked { e.torrents[i].slots -= 1 }
+    // A partial piece without any remaining source would otherwise keep
+    // capacity reserved forever, blocking unrelated transfers.
+    let stale = Vec.new<u32>()
+    for slot in e.torrents[i].disk.slots {
+        if !slot.data.is_empty() && e.torrents[i].availability.rarity(slot.piece) == 0 { stale.push(slot.piece) }
+    }
+    for piece in stale {
+        e.torrents[i].picker.reset_piece(piece)
+        e.torrents[i].disk.discard(piece)
+    }
+    for j in 0u64..e.torrents[i].joined.len() {
+        if e.torrents[i].joined[j] == p.endpoint {
+            let _ = e.torrents[i].joined.swap_remove(j) ?? return
+            break
+        }
+    }
+}
+
+priv fn Network.drop_peer(mut net: Network, mut e: SwarmEngine, i: u64, now: u64)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let link = net.links.swap_remove(i) ?? return
+    disconnected(mut e, link.peer)
+    if link.fd is .Some(fd) {
+        std.sys.Poll.deregister_fd(mut net.poll, fd.borrow()) ?? ()
+    } else {
+        for j in 0u64..net.mux.streams.len() {
+            if net.mux.streams[j].recv_id == link.utp_id && net.mux.streams[j].remote == link.peer.endpoint.addr {
+                let s = net.mux.streams.swap_remove(j) ?? break
+                s.finish(net.socket, now * 1000) ?? ()
+                break
+            }
+        }
+    }
+    close_link(move link)
+}
+
+// Each worker borrows a read-only torrent for the duration of this
+// scope. Only the reactor publishes verified bits after joining workers.
+priv fn check_batch(torrents: [Torrent], work: [u64]) -> Vec<bool>
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    scope(max_concurrency = 4) {
+        let tasks = Vec.new<std.tasks.Task<bool, std.tasks.NoError>>()
+        for index in work {
+            let i = index
+            let task = fork { check_piece(torrents[i].disk, torrents[i].checking - 1) }
+            tasks.push(move task)
+        }
+        let results = Vec.new<bool>()
+        for task in move tasks { results.push(task.join_ok()) }
+        results
+    }
+}
+
+priv fn check_torrents(mut e: SwarmEngine, budget: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    let room = budget
+    let work = Vec.new<u64>()
+    for i in 0u64..e.torrents.len() {
+        let t = e.torrents[i]
+        if t.paused || t.checking == 0 { continue }
+        let n = t.disk.length(t.checking - 1).to_u64()
+        if n > room { continue }
+        room -= n
+        work.push(i)
+        if work.len() == 4 { break }
+    }
+    if work.is_empty() { return }
+    let valid = check_batch(e.torrents, work)
+    for j in 0u64..work.len() {
+        let i = work[j]
+        let piece = e.torrents[i].checking - 1
+        e.torrents[i].checking = piece
+        if valid[j] {
+            e.torrents[i].disk.have.set(piece)
+            e.torrents[i].verified(piece)
+        }
+    }
+}
+
+pub fn SwarmEngine.step(mut e: SwarmEngine, mut net: Network, wait_ms: u64 = 5)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { EngineError }
+{
+    net.events.clear()
+    let _ = std.sys.Poll.wait(mut net.poll, mut net.events, .Some(wait_ms * 1000000)) ?? fail EngineError.Io
+    let now = std.sys.Clock.now() / 1000000
+    for event in net.events {
+        if event.token.raw < 2 {
+            net.incoming(mut e, now)
+            break
+        }
+    }
+    for node in e.bootstrap_nodes { e.dht.bootstrap(net.socket, node, now) ?? continue }
+    e.bootstrap_nodes.clear()
+    e.dht.advance(net.socket, now) ?? ()
+    let budget = DEFAULT_RING_BYTES
+    for t in mut e.torrents {
+        t.peers.clear()
+        budget -= t.disk.used_bytes()
+    }
+    check_torrents(mut e, budget)
+    for i in 0u64..e.torrents.len() {
+        if e.torrents[i].paused { continue }
+        let hash = e.torrents[i].hash.announce_hash()
+        if !e.torrents[i].private_swarm && now >= e.torrents[i].dht_due &&
+            e.dht.search.is_none() && e.dht.routing_table_node_count() > 0 {
+            e.dht.lookup(net.socket, hash, net.port, now) ?? ()
+            e.torrents[i].dht_due = now + 600000
+        }
+        if e.torrents[i].checking > 0 || e.torrents[i].candidates.is_empty() ||
+            net.links.len() >= e.rates.limits.max_global_peers.to_u64() { continue }
+        let count = 0u32
+        for link in net.links { if link.peer.target == .Some(hash) { count += 1 } }
+        if count >= e.rates.limits.max_peers_per_torrent { continue }
+        let endpoint = e.torrents[i].candidates.pop() ?? continue
+        if e.rates.limits.utp_only { endpoint.transport = .Utp }
+        net.dial(mut e, endpoint, hash, now) ?? continue
+    }
+    let i = 0u64
+    while i < net.links.len() {
+        if (e.rates.limits.utp_only && net.links[i].fd.is_some()) ||
+            i >= e.rates.limits.max_global_peers.to_u64() {
+            net.drop_peer(mut e, i, now)
+            continue
+        }
+        let ok = try {
+            if net.links[i].fd.is_some() {
+                tcp_io(mut net.links[i], mut net.poll, net.events, mut e, net.port, now, mut budget)?
+            } else {
+                utp_io(mut net.links[i], mut net.mux, net.socket, mut e, net.port, now, mut budget)?
+            }
+            true
+        } catch { EngineError.Closed | EngineError.Protocol | EngineError.Timeout | EngineError.Io |
+            EngineError.Corrupt | EngineError.BadPath | EngineError.Range | EngineError.RingFull => false }
+        if ok { i += 1 } else { net.drop_peer(mut e, i, now) }
+    }
+}

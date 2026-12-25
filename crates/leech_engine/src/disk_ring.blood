@@ -1,0 +1,288 @@
+namespace leech.engine
+
+pub const DEFAULT_RING_BYTES: u64 = 67108864
+
+@derive(Copy, Eq)
+pub enum EngineError {
+    RingFull
+    BadPath
+    Range
+    Corrupt
+    Io
+    Protocol
+    Timeout
+    Closed
+}
+
+priv fn bytes(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    out.push_bytes(data)
+    out
+}
+
+priv fn smaller(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+pub fn safe_path(path: str) -> bool {
+    for ch in std.bytes.of_str(path) {
+        if ch == 0 || ch == 92 || ch == ':' { return false }
+    }
+    for part in std.text.split(path, "/") {
+        if part == "" || part == "." || part == ".." { return false }
+    }
+    path != ""
+}
+
+// Reject existing links at every component, including dangling links.
+// The root itself is configured by the operator.
+priv fn checked_path(root: str, path: str) -> str needs { std.sys.Fs } fails { EngineError } {
+    if !safe_path(path) { fail .BadPath }
+    let name = root.clone()
+    for component in std.text.split(path, "/") {
+        name = std.path.join(name, component)
+        try {
+            let st = std.sys.Fs.lstat(name)?
+            if st.kind is .Symlink | .Other { fail EngineError.BadPath }
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue,
+            std.sys.IoError { .. } => fail EngineError.Io,
+            _ => ?,
+        }
+    }
+    name
+}
+
+priv struct Slot {
+    piece: u32
+    data: Vec<u8>
+    received: Vec<bool>
+    count: u64 = 0
+}
+
+/// Each unfinished piece reserves its entire payload before the first block.
+/// Completing a slot verifies and flushes it immediately, in any order.
+pub struct DiskRing {
+    pub meta: leech.proto.Metainfo
+    pub root: str
+    pub have: leech.proto.Bitfield
+    priv lengths: Vec<u32>
+    priv slots: Vec<Slot>
+    priv cursor: u64 = 0
+    priv occupied: u64 = 0
+    priv used: u64 = 0
+    priv cap: u64
+}
+
+pub fn DiskRing.new(move meta: leech.proto.Metainfo, root: str, cap_bytes: u64 = DEFAULT_RING_BYTES)
+    -> DiskRing fails { EngineError }
+{
+    let size = meta.piece_length.to_u64()
+    if size == 0 || root == "" { fail .Range }
+    let lengths = Vec.new<u32>()
+    let paths = Vec.new<str>()
+    let previous = 0u64
+    for file in meta.files {
+        if !safe_path(file.path) { fail .BadPath }
+        if !file.is_padding { paths.push(file.path.clone()) }
+        if file.offset < previous || file.offset > 4294967295u64 * size ||
+            file.length > 4294967295u64 * size - file.offset { fail .Range }
+        previous = file.offset + file.length
+        if file.length == 0 { continue }
+        let end = (previous + size - 1) / size
+        if end > 16777208 || file.offset / size > lengths.len() { fail .Range }
+        for i in (file.offset / size)..end {
+            if i == lengths.len() { lengths.push(0) }
+            lengths[i] = smaller(previous - i * size, size).to_u32()
+        }
+    }
+    paths.sort()
+    for i in 1u64..paths.len() {
+        if paths[i] == paths[i - 1] { fail .BadPath }
+    }
+    let have = leech.proto.Bitfield.new(lengths.len().to_u32())
+    DiskRing { meta: move meta, root: root.clone(), have: move have,
+        lengths: move lengths, slots: [], cap: cap_bytes }
+}
+
+pub fn DiskRing.used_bytes(d: DiskRing) -> u64 { d.used }
+pub fn DiskRing.cap_bytes(d: DiskRing) -> u64 { d.cap }
+pub fn DiskRing.length(d: DiskRing, piece: u32) -> u32 {
+    d.lengths.get(piece.to_u64()) ?? 0
+}
+
+pub fn DiskRing.first_file(d: DiskRing, start: u64) -> u64 {
+    let lo = 0u64
+    let hi = d.meta.files.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let f = d.meta.files[mid]
+        if f.offset + f.length <= start { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn DiskRing.matches(d: DiskRing, piece: u32, data: [u8]) -> bool {
+    let i = piece.to_u64()
+    if data.len() == 0 || data.len() != d.length(piece).to_u64() { return false }
+    if d.meta.info_hash.v1_bytes().is_some() {
+        if i >= d.meta.pieces.len() || !leech.proto.verify_piece_v1(data, d.meta.pieces[i]) { return false }
+    }
+    if d.meta.info_hash.v2_bytes().is_none() { return true }
+    let size = d.meta.piece_length
+    let start = i * size.to_u64()
+    let idx = d.first_file(start)
+    if idx >= d.meta.file_roots.len() { return false }
+    let .Some(root) = d.meta.file_roots[idx] else { return false }
+    let file = d.meta.files[idx]
+    if file.offset > start { return false }
+    let n = smaller(file.offset + file.length - start, data.len())
+    if file.length <= size.to_u64() {
+        return leech.proto.verify_piece_v2(data[0..n], n.to_u32(), root)
+    }
+    for layer in d.meta.piece_layers {
+        if layer.root == root {
+            let k = (start - file.offset) / size.to_u64()
+            return k < layer.hashes.len() && leech.proto.verify_piece_v2(data[0..n], size, layer.hashes[k])
+        }
+    }
+    false
+}
+
+priv fn write_span(path: str, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.path.parent_view(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let pos = 0u64
+    while pos < data.len() {
+        let n = std.sys.Fs.write_at(fd, at + pos, data[pos..data.len()])?
+        if n == 0 { fail std.sys.io(.UnexpectedEof, path) }
+        pos += n
+    }
+}
+
+priv fn DiskRing.transfer(d: DiskRing, piece: u32, offset: u32, mut data: Vec<u8>, write: bool)
+    needs { std.sys.Fs } fails { EngineError }
+{
+    if data.is_empty() || offset.to_u64() + data.len() > d.length(piece).to_u64() { fail .Range }
+    let start = piece.to_u64() * d.meta.piece_length.to_u64() + offset.to_u64()
+    let end = start + data.len()
+    for i in d.first_file(start)..d.meta.files.len() {
+        let f = d.meta.files[i]
+        if f.offset >= end { break }
+        if f.length == 0 { continue }
+        let lo = larger(start, f.offset)
+        let hi = smaller(end, f.offset + f.length)
+        if f.is_padding {
+            for j in (lo - start)..(hi - start) {
+                if data[j] != 0 { fail .Corrupt }
+            }
+            continue
+        }
+        let path = checked_path(d.root, f.path)?
+        if write {
+            write_span(path, lo - f.offset, data.view_of()[lo - start..hi - start]) ?? fail EngineError.Io
+        } else {
+            let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail EngineError.Io
+            defer std.sys.Fs.close_quiet(move fd)
+            let part = std.sys.Fs.read_exact_at(fd, lo - f.offset, hi - lo) ?? fail EngineError.Io
+            data.copy_from_slice(lo - start, part, 0, part.len())
+        }
+    }
+}
+
+pub fn DiskRing.read_block(d: DiskRing, b: leech.core.BlockSpec) -> Vec<u8>
+    needs { std.sys.Fs } fails { EngineError }
+{
+    if !d.have.has(b.piece) || b.length > leech.core.MAX_BLOCK_LEN { fail .Range }
+    let data = Vec.filled(b.length.to_u64(), 0u8)
+    d.transfer(b.piece, b.offset, mut data, false)?
+    data
+}
+
+pub fn DiskRing.recheck(mut d: DiskRing, piece: u32) -> bool needs { std.sys.Fs } {
+    d.discard(piece)
+    d.have.clear(piece)
+    if !check_piece(d, piece) { return false }
+    d.have.set(piece)
+    true
+}
+
+priv fn check_piece(d: DiskRing, piece: u32) -> bool needs { std.sys.Fs } {
+    let n = d.length(piece).to_u64()
+    if n == 0 || n > d.cap - d.used { return false }
+    let data = Vec.filled(n, 0u8)
+    d.transfer(piece, 0, mut data, false) ?? return false
+    d.matches(piece, data)
+}
+
+priv fn DiskRing.slot(d: DiskRing, piece: u32) -> Option<u64> {
+    for i in 0u64..d.slots.len() {
+        if !d.slots[i].data.is_empty() && d.slots[i].piece == piece { return .Some(i) }
+    }
+    .None
+}
+
+// Vacant slots keep only the descriptor. Rotate through them so an
+// out-of-order completion never moves another in-flight piece.
+priv fn DiskRing.take_slot(mut d: DiskRing, i: u64) -> Slot fails { EngineError } {
+    let vacant = Slot { piece: 0, data: [], received: [] }
+    let slot = std.Vec.replace(mut d.slots, i, move vacant) ?? fail EngineError.Range
+    d.used -= slot.data.len()
+    d.occupied -= 1
+    slot
+}
+
+pub fn DiskRing.discard(mut d: DiskRing, piece: u32) {
+    let .Some(i) = d.slot(piece) else { return }
+    let _ = d.take_slot(i) ?? return
+}
+
+pub fn DiskRing.clear_pending(mut d: DiskRing) {
+    d.slots.clear()
+    d.occupied = 0
+    d.cursor = 0
+    d.used = 0
+}
+
+pub fn DiskRing.reserve(mut d: DiskRing, piece: u32) -> u64 fails { EngineError } {
+    if d.slot(piece) is .Some(i) { return i }
+    let n = d.length(piece).to_u64()
+    if n == 0 || d.have.has(piece) { fail .Range }
+    if n > d.cap - d.used { fail .RingFull }
+    let slot = Slot { piece: piece, data: Vec.filled(n, 0u8),
+        received: Vec.filled((n + 16383) / 16384, false) }
+    let i = d.cursor
+    if d.occupied == d.slots.len() {
+        i = d.slots.len()
+        d.slots.push(move slot)
+    } else {
+        while !d.slots[i].data.is_empty() { i = (i + 1) % d.slots.len() }
+        d.slots[i] = move slot
+    }
+    d.cursor = (i + 1) % d.slots.len()
+    d.used += n
+    d.occupied += 1
+    i
+}
+
+pub fn DiskRing.write_block(mut d: DiskRing, b: leech.core.BlockSpec, data: [u8]) -> bool
+    needs { std.sys.Fs } fails { EngineError }
+{
+    let size = d.length(b.piece)
+    if b.offset >= size || b.offset % leech.core.BLOCK_LEN != 0 || b.length.to_u64() != data.len() ||
+        data.len() != smaller((size - b.offset).to_u64(), 16384) { fail .Range }
+    let i = d.reserve(b.piece)?
+    let k = b.offset.to_u64() / 16384
+    if d.slots[i].received[k] { return false }
+    d.slots[i].data.copy_from_slice(b.offset.to_u64(), data, 0, data.len())
+    d.slots[i].received[k] = true
+    d.slots[i].count += 1
+    if d.slots[i].count != d.slots[i].received.len() { return false }
+    let done = d.take_slot(i)?
+    if !d.matches(b.piece, done.data) { fail .Corrupt }
+    d.transfer(b.piece, 0, mut done.data, true)?
+    d.have.set(b.piece)
+    true
+}
+
+priv fn has_slot(d: DiskRing, piece: u32) -> bool { d.slot(piece).is_some() }
