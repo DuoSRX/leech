@@ -30,9 +30,9 @@ priv fn summary(t: Torrent) -> leech.core.TorrentSummary {
     leech.core.TorrentSummary {
         info_hash: t.key.clone(), name: t.disk.meta.name.clone(), status: status(t),
         total_bytes: t.total, done_bytes: t.done, uploaded_bytes: t.uploaded, down_bps: t.down, up_bps: t.up,
-        eta_secs: if t.down == 0 { .None } else { .Some((t.total - t.done) / t.down) },
+        eta_secs: if t.down == 0 { .None } else if t.done >= t.total { .Some(0) } else { .Some((t.total - t.done) / t.down) },
         ratio: ratio, blood_type: leech.core.blood_type_from_ratio(ratio), sequential_enabled: t.sequential,
-        sequential_playhead_pct: smaller(100, t.playhead.to_u64() * 100 / larger(n.to_u64(), 1)).to_u16(),
+        sequential_playhead_pct: smaller(1000, t.playhead.to_u64() * 1000 / larger(n.to_u64(), 1)).to_u16(),
         seeders: seeders, leechers: t.peers.len().to_u32() - seeders, connected_peers: t.peers.len().to_u32(),
         availability_tenths: (available * 10 / larger(n.to_u64(), 1)).to_u32(),
         piece_count: n, verified_pieces: t.disk.have.count_have(), micro_strip: leech.proto.rollup_micro_strip(t.states),

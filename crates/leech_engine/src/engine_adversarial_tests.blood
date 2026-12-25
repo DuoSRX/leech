@@ -1870,6 +1870,6 @@ test "commands for unknown or bare transfers fail without side effects" {
             .Recheck { info_hash: key.clone() }, .Reannounce { info_hash: key.clone() }, .Pause { info_hash: key.clone() },
             .Resume { info_hash: key.clone() }] { e.apply(cmd)? }
         let snap = e.snapshot(1000)
-        assert snap.torrents.len() == 1 && snap.torrents[0].status is .Metadata && snap.torrents[0].sequential_playhead_pct == 100
+        assert snap.torrents.len() == 1 && snap.torrents[0].status is .Metadata && snap.torrents[0].sequential_playhead_pct == 1000
     }
 }
