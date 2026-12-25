@@ -1,5 +1,6 @@
 Workspace {
     members: [
-        "crates/leech_core"
+        "crates/leech_core",
+        "crates/leech_proto"
     ]
 }

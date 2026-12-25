@@ -1,0 +1,52 @@
+namespace leech.proto
+
+pub fn verify_piece_v1(data: [u8], expected: [u8; 20]) -> bool {
+    std.crypto.sha1(data) == expected
+}
+
+priv fn parent_hash(left: [u8; 32], right: [u8; 32]) -> [u8; 32] {
+    let pair = [0u8; 64]
+    for i in 0u64..32u64 {
+        pair[i] = left[i]
+        pair[i + 32] = right[i]
+    }
+    std.crypto.sha256(pair)
+}
+
+// Pad at the current tree height. An absent subtree has a different hash
+// from either an empty block or a block of 16 KiB of zero bytes.
+priv fn fold_layer(move nodes: Vec<[u8; 32]>, width: u64, pad: [u8; 32]) -> [u8; 32] {
+    let zero = pad
+    let span = 1u64
+    if nodes.is_empty() { return zero }
+    while nodes.len() > 1 || span < width {
+        if nodes.len() % 2 != 0 { nodes.push(zero) }
+        let n = nodes.len() / 2
+        for i in 0u64..n {
+            nodes[i] = parent_hash(nodes[2 * i], nodes[2 * i + 1])
+        }
+        nodes.truncate(n)
+        zero = parent_hash(zero, zero)
+        span *= 2
+    }
+    nodes[0]
+}
+
+/// Use the nominal piece length for a multi-piece file, including its tail.
+/// For a one-piece file pass its actual length to obtain the file root.
+pub fn compute_merkle_root_v2(piece_data: [u8], piece_length: u32) -> [u8; 32] {
+    let size = leech.core.BLOCK_LEN.to_u64()
+    let nodes = Vec.new<[u8; 32]>()
+    let start = 0u64
+    while start < piece_data.len() {
+        let end = if piece_data.len() - start > size { start + size } else { piece_data.len() }
+        nodes.push(std.crypto.sha256(piece_data[start..end]))
+        start = end
+    }
+    fold_layer(move nodes, (piece_length.to_u64() + size - 1) / size, [0u8; 32])
+}
+
+pub fn verify_piece_v2(piece_data: [u8], piece_length: u32, expected_root: [u8; 32]) -> bool {
+    piece_data.len() > 0 && piece_data.len() <= piece_length.to_u64() &&
+        compute_merkle_root_v2(piece_data, piece_length) == expected_root
+}
