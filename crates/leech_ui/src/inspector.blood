@@ -6,9 +6,9 @@ priv const HEADER_H: f32 = 84.0
 priv const TABS_H: f32 = 40.0
 priv const STATS_H: f32 = 60.0
 
-pub fn inspector(mut v: ui.View<UiMsg>, m: Model, tab: Tab, w: f32, h: f32) {
+pub fn inspector(mut v: ui.View<UiMsg>, m: Model, tab: Tab, w: f32, h: f32, filter: Filter = Filter.All) {
     v.col("inspector", ui.Box { w: .Fixed { pt: w }, h: .Fill }) { v =>
-        if m.inspector is .Some(i) {
+        if m.inspector is .Some(i) && filter.admits(i.status) {
             header(mut v, i, w)
             tabs(mut v, i, tab)
             hairline_h(mut v, "rule_tabs")
@@ -39,7 +39,8 @@ priv fn header(mut v: ui.View<UiMsg>, i: Inspector, w: f32) {
     v.row("header", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: GUTTER, top: 6.0, right: GUTTER, bottom: 0.0 } }), w: .Fill, h: .Fixed { pt: HEADER_H }, align: .Center, gap: 16.0 }) { v =>
         v.col("title", ui.Box { w: .Fill, h: .Hug, gap: 7.0 }) { v =>
             let name = type_style(mut v, 22.0, ui.FACE_SEMIBOLD, BONE)
-            one_line(mut v, "name", if w >= ROOMY_W { i.name } else { i.name_short }, 27.0, name)
+            if w >= ROOMY_W { one_line(mut v, "name", i.name, 27.0, name) }
+            else { one_line(mut v, "name", i.name_short, 27.0, name) }
             v.row("meta", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 9.0 }) { v =>
                 let hue = blood_ink(i.blood)
                 pill(mut v, "code", i.code, 12.0, ui.FACE_SEMIBOLD, hue, 0.20)

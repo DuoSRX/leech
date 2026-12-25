@@ -13,13 +13,18 @@ pub struct Quantity {
 
 priv fn three_digits(value: u64, unit: u64) -> str {
     let whole = value / unit
-    if whole >= 100u64 { return "${(value + unit / 2u64) / unit}" }
+    if whole >= 100u64 {
+        let rounded = if value % unit >= unit / 2u64 { whole + 1u64 } else { whole }
+        return "$rounded"
+    }
     let tenths = value / (unit / 10u64)
     "${tenths / 10u64}.${tenths % 10u64}"
 }
 
 pub fn quantity(n: u64) -> Quantity {
-    if n >= 1_000_000_000_000u64 { Quantity { num: three_digits(n, 1_000_000_000_000u64), unit: "TB" } }
+    if n >= 1_000_000_000_000_000_000u64 { Quantity { num: three_digits(n, 1_000_000_000_000_000_000u64), unit: "EB" } }
+    else if n >= 1_000_000_000_000_000u64 { Quantity { num: three_digits(n, 1_000_000_000_000_000u64), unit: "PB" } }
+    else if n >= 1_000_000_000_000u64 { Quantity { num: three_digits(n, 1_000_000_000_000u64), unit: "TB" } }
     else if n >= 1_000_000_000u64 { Quantity { num: three_digits(n, 1_000_000_000u64), unit: "GB" } }
     else if n >= 1_000_000u64 { Quantity { num: three_digits(n, 1_000_000u64), unit: "MB" } }
     else if n >= 1_000u64 { Quantity { num: "${n / 1_000u64}", unit: "KB" } }
@@ -63,7 +68,17 @@ pub fn eta_text(eta: Option<u64>) -> str {
 
 pub fn permille(part: u64, whole: u64) -> u64 {
     if whole == 0u64 { return 0u64 }
-    std.num.min<u64>(1_000u64, part.saturating_mul(1_000u64) / whole)
+    if part >= whole { return 1_000u64 }
+    if part <= std.u64.MAX / 1_000u64 { return part * 1_000u64 / whole }
+    // Find the greatest k with ceil(k * whole / 1000) <= part, without a wide product.
+    let lo = 0u64
+    let hi = 1_000u64
+    while hi - lo > 1u64 {
+        let k = (lo + hi) / 2u64
+        let threshold = whole / 1_000u64 * k + (whole % 1_000u64 * k + 999u64) / 1_000u64
+        if threshold <= part { lo = k } else { hi = k }
+    }
+    lo
 }
 
 /// "62.1%", without a pointless ".0" at the ends.

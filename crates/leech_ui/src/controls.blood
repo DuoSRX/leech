@@ -172,9 +172,9 @@ priv fn magnet_hint(c: MagnetCheck) -> str {
     match c {
         .Empty => "Leech fetches the file list from peers, then starts.",
         .NotMagnet => "A magnet link starts with magnet:?",
-        .NoHash => "This link has no BitTorrent info hash (xt=urn:btih).",
+        .NoHash => "Enter a valid BitTorrent info hash (btih or btmh).",
         .V1 => "BitTorrent v1 info hash found.",
-        .V2 => "BitTorrent v2 info hash found, SHA-256 verified.",
+        .V2 => "BitTorrent v2 info hash found.",
     }
 }
 
@@ -234,7 +234,7 @@ priv fn magnet_body(mut v: ui.View<UiMsg>, draft: MagnetDraft, check: MagnetChec
             color: .Some(ink(BONE))
         })
         v.field("uri", "Paste a magnet link", draft.uri, ui.FieldSpec { w: .Fill, h: .Fill, style: field }) { move s => UiMsg.MagnetTyped { text: s } }
-        v.key(.Enter, ui.Mods {}, UiMsg.SubmitMagnet)
+        v.on_key(.Enter, ui.Mods {}, UiMsg.SubmitMagnet)
     }
     v.row("hint", ui.Box { w: .Fill, h: .Hug, align: .Center }) { v =>
         let st = type_style(mut v, 12.0, ui.FACE_REGULAR, if wrong { AMBER } else if check.ready() { VEIN } else { BONE_MUTED })
@@ -264,5 +264,6 @@ priv fn magnet_body(mut v: ui.View<UiMsg>, draft: MagnetDraft, check: MagnetChec
         v.button_box("cancel", "Cancel", .Fixed { pt: 92.0 }, .Fixed { pt: 38.0 }, cancel, UiMsg.CloseMagnet)
         let add = primary_style(mut v, check.ready())
         v.button_box("add", "Add Magnet", .Fixed { pt: 124.0 }, .Fixed { pt: 38.0 }, add, UiMsg.SubmitMagnet)
+        if !check.ready() { v.describe(ui.DISABLED, "") }
     }
 }

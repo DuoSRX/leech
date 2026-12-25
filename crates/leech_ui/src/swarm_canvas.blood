@@ -35,28 +35,29 @@ priv fn side_sign(s: Side) -> f32 { if s is .Left { -1.0 } else { 1.0 } }
 
 /// Peers that give without taking anything back sit on the arterial side. When the swarm is
 /// one-sided (a finished seed, say) both sides are shared so the figure stays balanced.
-priv struct Roster { left: [u16; 8], right: [u16; 8], left_n: u64, right_n: u64, left_all: u64, right_all: u64, venous_left: bool }
+priv struct Roster { left: [u64; 8], right: [u64; 8], left_n: u64, right_n: u64, left_all: u64, right_all: u64, venous_left: bool, venous_right: bool }
 
 priv fn roster_of(peers: Vec<PeerRow>) -> Roster {
-    let r = Roster { left: [0u16; 8], right: [0u16; 8], left_n: 0, right_n: 0, left_all: 0, right_all: 0, venous_left: false }
+    let r = Roster { left: [0u64; 8], right: [0u64; 8], left_n: 0, right_n: 0, left_all: 0, right_all: 0, venous_left: false, venous_right: true }
     let donors: u64 = 0
     let active: u64 = 0
     for p in peers {
         if p.down_bps > 0u64 || p.up_bps > 0u64 { active += 1u64 }
-        if p.is_seed && p.down_bps > 0u64 { donors += 1u64 }
+        if (p.is_seed || p.up_bps == 0u64) && p.down_bps > 0u64 { donors += 1u64 }
     }
     r.venous_left = donors == 0u64
+    r.venous_right = donors != active
     let seen: u64 = 0
     for i in 0u64..peers.len() {
         let p = peers[i]
         if p.down_bps == 0u64 && p.up_bps == 0u64 { continue }
-        let to_left = if donors == 0u64 { seen * 2u64 < active } else { p.is_seed && p.down_bps > 0u64 }
+        let to_left = if donors == 0u64 || donors == active { seen * 2u64 < active } else { (p.is_seed || p.up_bps == 0u64) && p.down_bps > 0u64 }
         seen += 1u64
         if to_left {
-            if r.left_n < MAX_VESSELS { r.left[r.left_n] = i.to_u16(); r.left_n += 1u64 }
+            if r.left_n < MAX_VESSELS { r.left[r.left_n] = i; r.left_n += 1u64 }
             r.left_all += 1u64
         } else {
-            if r.right_n < MAX_VESSELS { r.right[r.right_n] = i.to_u16(); r.right_n += 1u64 }
+            if r.right_n < MAX_VESSELS { r.right[r.right_n] = i; r.right_n += 1u64 }
             r.right_all += 1u64
         }
     }
@@ -72,7 +73,7 @@ priv fn node_at(f: Field, side: Side, i: u64, n: u64) -> ui.canvas.Pt {
     let spread = std.num.min<f32>(1.0, 0.34 + 0.18 * n.to_f32())
     let mid = (top + bottom) * 0.5
     let y = mid + (k - 0.5) * (bottom - top) * spread
-    let t = (y - f.cy) / (f.h * 0.5)
+    let t = (y - f.cy) / std.num.max<f32>(1.0, f.h * 0.5)
     let room = std.num.max<f32>(60.0, std.num.min<f32>(196.0, f.w * 0.5 - f.r - LABEL_W - 30.0))
     let bow = room * (1.0 - 0.52 * t * t)
     ui.canvas.Pt.new(f.cx + side_sign(side) * (f.r + bow), y)
@@ -110,7 +111,7 @@ priv fn trunk_width(carried: u64) -> f32 { std.num.min<f32>(12.5, rate_width(car
 
 /// Seconds for one pulse to travel the vessel: faster peers beat faster.
 priv fn pulse_ns(bps: u64, ix: u64) -> u64 {
-    let quick = std.num.min<u64>(1_100_000_000u64, bps * 180u64)
+    let quick = std.num.min<u64>(1_100_000_000u64, bps.saturating_mul(180u64))
     2_500_000_000u64 - quick + (ix % 5u64) * 130_000_000u64
 }
 
@@ -144,6 +145,11 @@ pub fn halo_steps(lit: u64) -> u64 {
     std.num.max<u64>(1u64, std.num.min<u64>(14u64, HALO_STROKES / std.num.max<u64>(1u64, lit)))
 }
 
+/// Spread the available one-stroke halos across the whole map when it is busy.
+priv fn show_halo(ordinal: u64, lit: u64) -> bool {
+    lit <= HALO_STROKES || ordinal * HALO_STROKES / lit != (ordinal - 1u64) * HALO_STROKES / lit
+}
+
 /// Soft round glow of radius `r`: stacked translucent discs, so it can breathe with the frame clock
 /// the way a gradient mesh cannot. `alpha` is what the center adds up to.
 pub fn halo(mut c: ui.canvas.Ctx, at: ui.canvas.Pt, r: f32, hue: u32, alpha: f32, steps: u64, drift: ui.canvas.Drift) {
@@ -167,7 +173,7 @@ priv fn trunk_span(g: u64, n: u64) -> (u64, u64) {
 
 /// One side's vessels, back to front: every wall first, then every bore, so junctions read as one
 /// continuous tube instead of stacked ones.
-priv fn paint_vessels(mut c: ui.canvas.Ctx, f: Field, side: Side, peers: Vec<PeerRow>, ids: [u16], n: u64, venous: bool) {
+priv fn paint_vessels(mut c: ui.canvas.Ctx, f: Field, side: Side, peers: Vec<PeerRow>, ids: [u64], n: u64, venous: bool) {
     let s = if venous { VENOUS } else { ARTERIAL }
     for pass in 0u64..2u64 {
         for g in 0u64..trunk_count(n) {
@@ -177,9 +183,9 @@ priv fn paint_vessels(mut c: ui.canvas.Ctx, f: Field, side: Side, peers: Vec<Pee
             let (first, last) = trunk_span(g, n)
             let carried: u64 = 0
             for i in first..last {
-                let p = peers[ids[i].to_u64()]
+                let p = peers[ids[i]]
                 let bps = if venous { p.up_bps } else { p.down_bps }
-                carried += bps
+                carried = carried.saturating_add(bps)
                 let node = node_at(f, side, i, n)
                 let knee = along(f, dir, f.r + 104.0)
                 let w = rate_width(bps)
@@ -194,7 +200,7 @@ priv fn paint_vessels(mut c: ui.canvas.Ctx, f: Field, side: Side, peers: Vec<Pee
 
 /// Pulses, on their own canvas so the still vessels never repaint. They run toward the dial in an
 /// artery and away from it in a vein; a peer trading both ways also shows its thin return flow.
-priv fn paint_pulses(mut c: ui.canvas.Ctx, f: Field, side: Side, peers: Vec<PeerRow>, ids: [u16], n: u64, venous: bool) {
+priv fn paint_pulses(mut c: ui.canvas.Ctx, f: Field, side: Side, peers: Vec<PeerRow>, ids: [u64], n: u64, venous: bool) {
     let s = if venous { VENOUS } else { ARTERIAL }
     for g in 0u64..trunk_count(n) {
         let dir = trunk_dir(f, side, g, n)
@@ -204,12 +210,12 @@ priv fn paint_pulses(mut c: ui.canvas.Ctx, f: Field, side: Side, peers: Vec<Peer
         let (first, last) = trunk_span(g, n)
         let carried: u64 = 0
         for i in first..last {
-            let p = peers[ids[i].to_u64()]
+            let p = peers[ids[i]]
             let bps = if venous { p.up_bps } else { p.down_bps }
-            carried += bps
+            carried = carried.saturating_add(bps)
             let node = node_at(f, side, i, n)
             let w = rate_width(bps)
-            let period = pulse_ns(bps, ids[i].to_u64())
+            let period = pulse_ns(bps, ids[i])
             let st = ui.canvas.StrokeStyle {
                 width: w * 0.62
                 ink: tint(s.pulse, 0.95)
@@ -251,10 +257,10 @@ priv fn paint_pulses(mut c: ui.canvas.Ctx, f: Field, side: Side, peers: Vec<Peer
 }
 
 /// Peer nodes: a dark well, a ring showing the peer's own completion, and a core in the flow hue.
-priv fn paint_nodes(mut c: ui.canvas.Ctx, f: Field, side: Side, peers: Vec<PeerRow>, ids: [u16], n: u64, venous: bool) {
+priv fn paint_nodes(mut c: ui.canvas.Ctx, f: Field, side: Side, peers: Vec<PeerRow>, ids: [u64], n: u64, venous: bool) {
     let hue = if venous { VEIN } else { ARTERY }
     for i in 0u64..n {
-        let p = peers[ids[i].to_u64()]
+        let p = peers[ids[i]]
         let at = node_at(f, side, i, n)
         halo(mut c, at, 28.0, hue, 0.17, 10u64, ui.canvas.Drift.Still)
         disc(mut c, at, 14.5, ink(SURFACE_WELL))
@@ -342,7 +348,7 @@ priv fn capillaries(mut v: ui.View<UiMsg>, f: Field) {
 priv fn vessels(mut v: ui.View<UiMsg>, f: Field, r: Roster, peers: Vec<PeerRow>) {
     v.canvas_static("vessels", ui.Size { w: f.w, h: f.h }) { mut c =>
         paint_vessels(mut c, f, .Left, peers, r.left, r.left_n, r.venous_left)
-        paint_vessels(mut c, f, .Right, peers, r.right, r.right_n, true)
+        paint_vessels(mut c, f, .Right, peers, r.right, r.right_n, r.venous_right)
     }
     v.decorative()
 }
@@ -350,7 +356,7 @@ priv fn vessels(mut v: ui.View<UiMsg>, f: Field, r: Roster, peers: Vec<PeerRow>)
 priv fn pulses(mut v: ui.View<UiMsg>, f: Field, r: Roster, peers: Vec<PeerRow>) {
     v.canvas("pulses", ui.Size { w: f.w, h: f.h }) { mut c, _t =>
         paint_pulses(mut c, f, .Left, peers, r.left, r.left_n, r.venous_left)
-        paint_pulses(mut c, f, .Right, peers, r.right, r.right_n, true)
+        paint_pulses(mut c, f, .Right, peers, r.right, r.right_n, r.venous_right)
     }
     v.decorative()
 }
@@ -358,7 +364,7 @@ priv fn pulses(mut v: ui.View<UiMsg>, f: Field, r: Roster, peers: Vec<PeerRow>) 
 priv fn nodes(mut v: ui.View<UiMsg>, f: Field, r: Roster, peers: Vec<PeerRow>) {
     v.canvas_static("nodes", ui.Size { w: f.w, h: f.h }) { mut c =>
         paint_nodes(mut c, f, .Left, peers, r.left, r.left_n, r.venous_left)
-        paint_nodes(mut c, f, .Right, peers, r.right, r.right_n, true)
+        paint_nodes(mut c, f, .Right, peers, r.right, r.right_n, r.venous_right)
     }
     v.decorative()
 }
@@ -420,8 +426,11 @@ priv fn hashing_beads(mut v: ui.View<UiMsg>, f: Field, states: Vec<u8>) {
         let lit: u64 = 0
         for i in 0u64..p.n { if states[i * states.len() / p.n] == 3u8 { lit += 1u64 } }
         let steps = halo_steps(lit)
+        let seen = 0u64
         for i in 0u64..p.n {
             if states[i * states.len() / p.n] != 3u8 { continue }
+            seen += 1u64
+            if !show_halo(seen, lit) { continue }
             let breathe = ui.canvas.Drift.Breathe { period_ns: 1_300_000_000u64 + (i % 4u64) * 210_000_000u64, low: 0.25 }
             halo(mut c, bead_at(f, p, i), p.size * 1.9, VERIFY, 0.55, steps, breathe)
         }
@@ -514,10 +523,14 @@ priv fn flow_total(mut v: ui.View<UiMsg>, key: str, q: Quantity, note: str, hue:
 /// The Swarm tab, `w` by `h` points.
 pub fn swarm_panel(mut v: ui.View<UiMsg>, i: Inspector, w: f32, h: f32) {
     let f = field_of(w, h)
-    let r = roster_of(i.peers)
+    let r = i.roster.clone()
+    // Leave a full label height between nodes on short displays.
+    let limit = std.num.min<f32>(MAX_VESSELS.to_f32(), 1.0 + ui.nonneg_f32(h - 128.0) / 38.0).to_u64()
+    r.left_n = std.num.min<u64>(r.left_n, limit)
+    r.right_n = std.num.min<u64>(r.right_n, limit)
     v.stack("swarm", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true }) }) { v =>
         let quiet = r.left_all + r.right_all == 0u64
-        light(mut v, f, if r.venous_left && !quiet { VEIN } else { ARTERY }, if quiet { ARTERY } else { VEIN })
+        light(mut v, f, if r.venous_left && !quiet { VEIN } else { ARTERY }, if quiet || !r.venous_right { ARTERY } else { VEIN })
         capillaries(mut v, f)
         vessels(mut v, f, r, i.peers)
         pulses(mut v, f, r, i.peers)
@@ -537,14 +550,14 @@ pub fn swarm_panel(mut v: ui.View<UiMsg>, i: Inspector, w: f32, h: f32) {
         rim(mut v, f, i)
         nodes(mut v, f, r, i.peers)
         core_readout(mut v, f, i)
-        for k in 0u64..r.left_n { peer_label(mut v, f, .Left, k, r.left_n, i.peers[r.left[k].to_u64()], r.venous_left) }
-        for k in 0u64..r.right_n { peer_label(mut v, f, .Right, k, r.right_n, i.peers[r.right[k].to_u64()], true) }
+        for k in 0u64..r.left_n { peer_label(mut v, f, .Left, k, r.left_n, i.peers[r.left[k]], r.venous_left) }
+        for k in 0u64..r.right_n { peer_label(mut v, f, .Right, k, r.right_n, i.peers[r.right[k]], r.venous_right) }
         v.row("totals", ui.Box { style: v.style(ui.Style { pad: ui.Insets { left: GUTTER, top: 14.0, right: GUTTER, bottom: 0.0 } }), w: .Fill, h: .Hug, justify: .SpaceBetween }) { v =>
             flow_total(mut v, "in", i.down, i.givers, ARTERY_SOFT, false)
             flow_total(mut v, "out", i.up, i.takers, VEIN, true)
         }
         if quiet { idle_swarm(mut v, i) }
-        overflow_note(mut v, r)
+        overflow_note(mut v, i.overflow_notes[limit - 1u64])
     }
 }
 
@@ -555,11 +568,19 @@ priv fn idle_swarm(mut v: ui.View<UiMsg>, i: Inspector) {
     }
 }
 
-priv fn overflow_note(mut v: ui.View<UiMsg>, r: Roster) {
-    let hidden = (r.left_all - r.left_n) + (r.right_all - r.right_n)
-    if hidden == 0u64 { return }
+priv fn overflow_notes(r: Roster) -> Vec<str> {
+    let notes: Vec<str> = []
+    for limit in 1u64..(MAX_VESSELS + 1u64) {
+        let hidden = r.left_all.saturating_sub(limit) + r.right_all.saturating_sub(limit)
+        notes.push(if hidden == 0u64 { "" } else { "+$hidden more in Peers" })
+    }
+    notes
+}
+
+priv fn overflow_note(mut v: ui.View<UiMsg>, note: str) {
+    if note == "" { return }
     v.col("more", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: v.style(ui.Style { pad: ui.Insets.xy(0.0, 10.0) }) }) { v =>
         let st = type_style(mut v, 12.0, ui.FACE_REGULAR, BONE_MUTED)
-        v.text("text", "+$hidden more in Peers", st)
+        v.text("text", note, st)
     }
 }

@@ -5,15 +5,25 @@ namespace leech.preview
 /// instant makes renders reproducible; this one catches the vessels mid-beat.
 priv const FRAME_NS: u64 = 10_450_000_000u64
 
+/// Small PNGs are thumbnails of the same layout as the desktop window.
+priv fn layout_size(o: Options) -> ui.Size {
+    let width = o.width.to_f32()
+    let height = o.height.to_f32()
+    let factor = std.num.max<f32>(1.0, std.num.max<f32>(MIN_WIDTH / width, MIN_HEIGHT / height))
+    ui.Size { w: std.f32.ceil(width * factor), h: std.f32.ceil(height * factor) }
+}
+
 pub fn render_png(move state: leech.ui.UiState, o: Options) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
-    let scale = if o.scale == 2u32 { ui.BackingScale.Retina2x } else { ui.BackingScale.Scale1x }
-    let sh = ui.Window.open(o.width.to_f32(), o.height.to_f32(), "Leech preview", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale })
+    let size = layout_size(o)
+    // A retina thumbnail of an extreme aspect ratio can exceed the GPU texture limit.
+    let scale = if o.scale == 2u32 && size.w <= 8192.0 && size.h <= 8192.0 { ui.BackingScale.Retina2x } else { ui.BackingScale.Scale1x }
+    let sh = ui.Window.open(size.w, size.h, "Leech preview", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale })
     if !sh.is_open() {
         std.sys.Stdio.eprintln("leech_preview: no GPU surface available for headless rendering")
         return 3u8
     }
     defer sh.close()
-    let w = ui.Scene.open<leech.ui.UiMsg>(1024, o.width.to_f32(), o.height.to_f32())
+    let w = ui.Scene.open<leech.ui.UiMsg>(1024, size.w, size.h)
     // Two frames: the first lays out and uploads glyphs, the second is the settled picture.
     for k in 0u64..2u64 {
         let at = FRAME_NS + k * 16_666_667u64
@@ -39,10 +49,17 @@ pub fn render_png(move state: leech.ui.UiState, o: Options) -> u8 needs { ui.Win
         std.sys.Stdio.eprintln("leech_preview: read back $got of $total bytes")
         return 4u8
     }
-    report_contrast(w, bgra.view_of(), ui.PixelGrid { width: sz.w, height: sz.h, stride: 0u32, px_per_pt: sz.w.to_f32() / o.width.to_f32(), bgra: true })
+    report_contrast(w, bgra.view_of(), ui.PixelGrid { width: sz.w, height: sz.h, stride: 0u32, px_per_pt: sz.w.to_f32() / size.w, bgra: true })
     report_layout(w)
     let picture = image.Image { w: sz.w, h: sz.h, pixels: rgba_from_bgra(move bgra) }
-    let png: Vec<u8> = try { image.png.encode(picture)? } catch {
+    let out_w = o.width * o.scale
+    let out_h = o.height * o.scale
+    let png: Vec<u8> = try {
+        if sz.w != out_w || sz.h != out_h {
+            picture = image.resize(picture, out_w, out_h)?
+        }
+        image.png.encode(picture)?
+    } catch {
         e => {
             std.sys.Stdio.eprintln("leech_preview: the frame could not be encoded as PNG: ${e}")
             return 5u8
@@ -54,7 +71,7 @@ pub fn render_png(move state: leech.ui.UiState, o: Options) -> u8 needs { ui.Win
             return 5u8
         }
     }
-    say("wrote ${o.out} (${sz.w}x${sz.h}, ${png.len()} bytes)")
+    say("wrote ${o.out} (${out_w}x${out_h}, ${png.len()} bytes)")
     0u8
 }
 
@@ -90,4 +107,14 @@ priv fn print_findings(what: str, found: Vec<ui.LayoutFinding>) needs { std.sys.
 /// One line of report. The PNG is the product, so a closed stdout is noted and never fatal.
 priv fn say(line: str) needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out("$line\n")? } catch { e => std.sys.Stdio.eprintln("leech_preview: stdout: ${e}") }
+}
+
+test "thumbnail layouts cover the minimum window at the requested aspect ratio" {
+    for width in [640u32, 1180u32, 7680u32] {
+        for height in [480u32, 760u32, 4320u32] {
+            let size = layout_size(Options { width, height })
+            assert size.w >= MIN_WIDTH && size.h >= MIN_HEIGHT
+            assert (size.w / width.to_f32() - size.h / height.to_f32()).abs() < 0.003
+        }
+    }
 }

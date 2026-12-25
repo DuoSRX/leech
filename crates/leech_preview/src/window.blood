@@ -1,11 +1,14 @@
 /// Interactive window on the mock engine.
 namespace leech.preview
 
+priv const MIN_WIDTH: f32 = 1180.0
+priv const MIN_HEIGHT: f32 = 760.0
+
 pub fn run_window(move state: leech.ui.UiState, o: Options) -> u8 needs { ui.WindowHost, leech.core.LeechSession } {
     let spec = ui.app.WindowSpec {
         kind: .Standard {
-            initial_size: ui.app.Size.new(o.width.to_f32(), o.height.to_f32())
-            min: .Some(ui.app.Size.new(1180.0, 760.0))
+            initial_size: ui.app.Size.new(std.num.max<f32>(o.width.to_f32(), MIN_WIDTH), std.num.max<f32>(o.height.to_f32(), MIN_HEIGHT))
+            min: .Some(ui.app.Size.new(MIN_WIDTH, MIN_HEIGHT))
         }
     }
     let r = ui.app.Runner.open<ui.app.Main, leech.ui.UiMsg>()

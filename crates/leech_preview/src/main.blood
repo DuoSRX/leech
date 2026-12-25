@@ -18,7 +18,10 @@ fn main() -> u8 {
         defer std.sync.Shared.release_mutex(move shared)
         provide { leech.core.LeechSession.Mock(shared) } {
             let state = leech.ui.UiState.new()
-            prepare(mut state, o)
+            if !prepare(mut state, o) {
+                std.sys.Stdio.eprintln("leech_preview: --select is outside this host's queue")
+                return 2u8
+            }
             if o.out == "" { run_window(move state, o) } else { render_png(move state, o) }
         }
     }
@@ -26,11 +29,12 @@ fn main() -> u8 {
 
 /// Sends one command and shows the engine's answer: the new snapshot, or why it refused.
 pub fn dispatch(mut state: leech.ui.UiState, move cmd: leech.core.UiCommand) needs { leech.core.LeechSession } {
+    let tick = cmd is .Tick { .. }
     let trouble = try {
         leech.core.LeechSession.dispatch(move cmd)?
         ""
     } catch { e => leech.ui.trouble_text(e) }
-    state.report(trouble)
+    if !tick || trouble != "" { state.report(trouble) }
     refresh(mut state)
 }
 
@@ -46,14 +50,15 @@ pub fn refresh(mut state: leech.ui.UiState) needs { leech.core.LeechSession } {
 }
 
 /// Puts the deck in the state the options ask for, through the same commands a person would send.
-priv fn prepare(mut state: leech.ui.UiState, o: Options) needs { leech.core.LeechSession } {
+priv fn prepare(mut state: leech.ui.UiState, o: Options) -> bool needs { leech.core.LeechSession } {
     if o.host != "" { dispatch(mut state, leech.core.UiCommand.SwitchHost { host_id: o.host.clone() }) }
     if o.preset is .Some(p) { dispatch(mut state, leech.core.UiCommand.SetFlowPreset { preset: p }) }
     // A couple of engine steps, so rates and verification are visibly under way.
     for _ in 0u64..2u64 { dispatch(mut state, leech.core.UiCommand.Tick { dt_ms: TICK_MS }) }
     if o.select is .Some(ix) {
         let hash: Option<str> = if state.model is .Some(m) { if ix < m.cards.len() { .Some(m.cards[ix].info_hash.clone()) } else { .None } } else { .None }
-        if hash is .Some(info_hash) { dispatch(mut state, leech.core.UiCommand.SelectTorrent { info_hash: info_hash.clone() }) }
+        let .Some(info_hash) = move hash else { return false }
+        dispatch(mut state, leech.core.UiCommand.SelectTorrent { info_hash })
     }
     state.tab = o.tab
     match o.modal {
@@ -65,6 +70,7 @@ priv fn prepare(mut state: leech.ui.UiState, o: Options) needs { leech.core.Leec
             state.magnet.sequential = true
         },
     }
+    true
 }
 
 /// How often the mock engine advances and the deck takes a new snapshot.
