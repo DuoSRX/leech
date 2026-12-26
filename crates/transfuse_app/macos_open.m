@@ -423,6 +423,17 @@ void transfuse_macos_open_notify(const uint8_t *title, size_t tlen, const uint8_
     }
 }
 
+void transfuse_macos_open_ensure_access(const uint8_t *path, size_t len) {
+    @autoreleasepool {
+        // Trigger macOS TCC folder permission prompt cleanly on the main thread when bundled.
+        if (!NSBundle.mainBundle.bundleIdentifier.length || !path || len == 0) return;
+        NSString *dir = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
+        if (!dir.length) return;
+        NSError *err = nil;
+        (void)[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:&err];
+    }
+}
+
 int32_t transfuse_macos_open_test_send(uint32_t kind, const uint8_t *items, size_t len) {
     @autoreleasepool {
         NSString *text = [[NSString alloc] initWithBytes:items length:len encoding:NSUTF8StringEncoding];

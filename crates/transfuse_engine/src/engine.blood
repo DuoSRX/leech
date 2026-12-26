@@ -80,7 +80,10 @@ pub struct Torrent {
     prev_up: u64 = 0
     error: Option<str> = .None
     private_swarm: bool = false
+    multi_file: bool = false
     dht_due: u64 = 0
+    web_seeds: Vec<WebSeedState> = []
+    ws_flights: Vec<WebSeedFlight> = []
 }
 
 priv fn add_tracker(mut t: Torrent, url: str) {
@@ -111,10 +114,12 @@ pub fn Torrent.install(mut t: Torrent, move meta: transfuse.proto.Metainfo, info
         let _ = field(doc, b"files")?
         true
     } catch { EngineError.Protocol => false, _ => ? }
-    if listed || meta.files.len() != 1 || meta.files[0].path != meta.name {
+    let multi = listed || meta.files.len() != 1 || meta.files[0].path != meta.name
+    if multi {
         let name = meta.name.clone()
         for file in mut meta.files { file.path = "${name}/${file.path}" }
     }
+    t.multi_file = multi
     let d = DiskRing.new(move meta, t.disk.root)?
     if d.meta.piece_length.to_u64() > d.cap_bytes() { fail .RingFull }
     let picker = transfuse.proto.Picker.new(d.meta.files, d.meta.piece_length) ?? fail EngineError.Protocol
@@ -143,6 +148,7 @@ pub fn Torrent.install(mut t: Torrent, move meta: transfuse.proto.Metainfo, info
     t.disk = move d
     t.picker = move picker
     t.checking = if t.disk.fetch.files.is_empty() { n } else { 0 }
+    init_web_seeds(mut t)
 }
 
 priv fn is_banned(t: Torrent, addr: std.sys.SocketAddr) -> bool { t.banned.contains(addr.ip()) }
@@ -310,6 +316,7 @@ pub struct SwarmEngine {
     priv port: u16 = 0
     priv farewells: Vec<TrackerJob> = []
     priv hashing: bool = false
+    priv busy: bool = false
     priv dirty: bool = false
     priv state_file: Option<str> = .None
     // Every spelling of the session file that a transfer could claim.
@@ -478,6 +485,8 @@ priv fn Torrent.reset_connections(mut t: Torrent) {
     }
     t.disk.clear_pending()
     t.sources.clear()
+    t.ws_flights.clear()
+    for ws in mut t.web_seeds { ws.in_flight = 0 }
 }
 
 priv fn Torrent.remove_files(t: Torrent) needs { std.sys.Fs } fails { EngineError } {
@@ -730,7 +739,8 @@ priv fn schedule_announces(mut e: SwarmEngine, jobs: std.sync.Channel<TrackerJob
 }
 
 priv fn SwarmEngine.reactor(mut e: SwarmEngine, mut net: Network, handle: EngineHandle,
-    jobs: std.sync.Channel<TrackerJob>, results: std.sync.Channel<TrackerResult>)
+    jobs: std.sync.Channel<TrackerJob>, results: std.sync.Channel<TrackerResult>,
+    ws_jobs: std.sync.Channel<WebSeedJob>, ws_results: std.sync.Channel<WebSeedResult>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
     fails { EngineError }
 {
@@ -745,6 +755,13 @@ priv fn SwarmEngine.reactor(mut e: SwarmEngine, mut net: Network, handle: Engine
         e.step(mut net)?
         let now = std.sys.Clock.now() / 1000000
         schedule_announces(mut e, jobs, results, net.port(), now)
+        schedule_web_seeds(mut e, ws_jobs, ws_results, now)
+        for t in e.torrents {
+            if !t.paused && t.checking == 0 && !t.info.is_empty() && t.disk.have.is_complete() && e.dirty {
+                publish = 0
+                break
+            }
+        }
         save_if_due(mut e, now, mut save_at)
         // Peers wait meanwhile. On a slow disk or with a long queue, save
         // less often, so that it never takes more than a tenth of the time.
@@ -771,6 +788,10 @@ pub fn SwarmEngine.run(mut e: SwarmEngine, addr: std.sys.SocketAddr, handle: Eng
     defer jobs.release()
     let results = std.sync.Channel.new<TrackerResult>(32)
     defer results.release()
+    let ws_jobs = std.sync.Channel.new<WebSeedJob>(16)
+    defer ws_jobs.release()
+    let ws_results = std.sync.Channel.new<WebSeedResult>(16)
+    defer ws_results.release()
     let cancel = handle.stop.share()
     defer cancel.close()
     scope {
@@ -779,12 +800,20 @@ pub fn SwarmEngine.run(mut e: SwarmEngine, addr: std.sys.SocketAddr, handle: Eng
             let worker = fork { tracker_worker(jobs, results, cancel) }
             workers.push(move worker)
         }
+        let ws_workers = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..WEB_SEED_WORKERS {
+            let worker = fork { web_seed_worker(ws_jobs, ws_results, cancel) }
+            ws_workers.push(move worker)
+        }
         defer {
             handle.shutdown()
             jobs.close()
             results.close()
+            ws_jobs.close()
+            ws_results.close()
             for worker in move workers { worker.join_ok() }
+            for worker in move ws_workers { worker.join_ok() }
         }
-        e.reactor(mut net, handle, jobs, results)?
+        e.reactor(mut net, handle, jobs, results, ws_jobs, ws_results)?
     }
 }

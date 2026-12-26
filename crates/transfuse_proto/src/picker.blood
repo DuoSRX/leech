@@ -190,6 +190,132 @@ pub fn Picker.pick(mut p: Picker, peer: u32, have: Bitfield, peer_have: Bitfield
     chosen
 }
 
+/// Picks the next block restricted to `candidates` (typically already-open partial
+/// pieces) so fast peers finish in-progress pieces before allocating new slots.
+pub fn Picker.pick_from(mut p: Picker, peer: u32, candidates: [u32], have: Bitfield, peer_have: Bitfield,
+    availability: Availability, mode: PickMode) -> Option<transfuse.core.BlockSpec> {
+    let best: Option<Rank> = .None
+    let chosen: Option<transfuse.core.BlockSpec> = .None
+    let total = p.piece_count()
+    for piece in candidates {
+        if piece >= total || have.has(piece) || !peer_have.has(piece) || p.priority(piece) is .Skip { continue }
+        let plan = p.plans[piece.to_u64()]
+        let rank = rank_piece(plan, piece, availability.rarity(piece), mode, false)
+        if best is .Some(prev) && prev <= rank { continue }
+        let blocks = block_count(plan.length)
+        let index = 0u32
+        if plan.received.count_have() + plan.reserved.count_have() < blocks {
+            while plan.received.has(index) || plan.reserved.has(index) { index += 1 }
+        } else {
+            if mode != .Endgame { continue }
+            rank.duplicate = true
+            if best is .Some(prev) && prev <= rank { continue }
+            let mine = Bitfield.new(blocks)
+            for r in p.pending {
+                if r.peer == peer && r.block.piece == piece { mine.set(block_index(r.block)) }
+            }
+            while index < blocks && (plan.received.has(index) || mine.has(index)) { index += 1 }
+            if index == blocks { continue }
+        }
+        let offset = index * transfuse.core.BLOCK_LEN
+        let left = plan.length - offset
+        let length = if left < transfuse.core.BLOCK_LEN { left } else { transfuse.core.BLOCK_LEN }
+        best = .Some(rank)
+        chosen = .Some(transfuse.core.BlockSpec { piece: piece, offset: offset, length: length })
+    }
+    if chosen is .Some(block) {
+        let i = block.piece.to_u64()
+        if p.plans[i].received.piece_count() == 0 {
+            let blocks = block_count(p.plans[i].length)
+            p.plans[i].received = Bitfield.new(blocks)
+            p.plans[i].reserved = Bitfield.new(blocks)
+        }
+        p.plans[i].reserved.set(block_index(block))
+        p.pending.push(Reservation { peer: peer, block: block })
+    }
+    chosen
+}
+
+/// Picks the first block of an untouched wanted piece (zero received, zero reserved)
+/// so fast peers claim whole pieces without getting stuck behind slow peers.
+pub fn Picker.pick_untouched(mut p: Picker, peer: u32, have: Bitfield, peer_have: Bitfield,
+    availability: Availability, mode: PickMode) -> Option<transfuse.core.BlockSpec> {
+    let best: Option<Rank> = .None
+    let chosen: Option<u32> = .None
+    for piece in 0u32..p.piece_count() {
+        if have.has(piece) || !peer_have.has(piece) || p.priority(piece) is .Skip { continue }
+        let plan = p.plans[piece.to_u64()]
+        if plan.received.count_have() != 0 || plan.reserved.count_have() != 0 { continue }
+        let rank = rank_piece(plan, piece, availability.rarity(piece), mode, false)
+        if best is .Some(prev) && prev <= rank { continue }
+        best = .Some(rank)
+        chosen = .Some(piece)
+    }
+    let .Some(piece) = chosen else { return .None }
+    let i = piece.to_u64()
+    let len = p.plans[i].length
+    let blocks = block_count(len)
+    p.plans[i].received = Bitfield.new(blocks)
+    p.plans[i].reserved = Bitfield.new(blocks)
+    p.plans[i].reserved.set(0)
+    let length = if len < transfuse.core.BLOCK_LEN { len } else { transfuse.core.BLOCK_LEN }
+    let block = transfuse.core.BlockSpec { piece: piece, offset: 0, length: length }
+    p.pending.push(Reservation { peer: peer, block: block })
+    .Some(block)
+}
+
+/// Picks an untouched wanted piece and reserves all of its blocks for `peer`
+/// (used by BEP 19 HTTP web-seeds so P2P peers do not duplicate the piece).
+pub fn Picker.pick_whole_piece(mut p: Picker, peer: u32, have: Bitfield,
+    availability: Availability, mode: PickMode) -> Option<u32> {
+    let best: Option<Rank> = .None
+    let chosen: Option<u32> = .None
+    for piece in 0u32..p.piece_count() {
+        if have.has(piece) || p.priority(piece) is .Skip { continue }
+        let plan = p.plans[piece.to_u64()]
+        if plan.received.count_have() != 0 || plan.reserved.count_have() != 0 { continue }
+        let rank = rank_piece(plan, piece, availability.rarity(piece), mode, false)
+        if best is .Some(prev) && prev <= rank { continue }
+        best = .Some(rank)
+        chosen = .Some(piece)
+    }
+    if chosen is .Some(piece) {
+        let i = piece.to_u64()
+        let len = p.plans[i].length
+        let blocks = block_count(len)
+        p.plans[i].received = Bitfield.new(blocks)
+        p.plans[i].reserved = Bitfield.new(blocks)
+        for k in 0u32..blocks {
+            p.plans[i].reserved.set(k)
+            let offset = k * transfuse.core.BLOCK_LEN
+            let left = len - offset
+            let length = if left < transfuse.core.BLOCK_LEN { left } else { transfuse.core.BLOCK_LEN }
+            p.pending.push(Reservation { peer: peer, block: transfuse.core.BlockSpec { piece: piece, offset: offset, length: length } })
+        }
+    }
+    chosen
+}
+
+/// Reserves a specific untouched wanted piece for `peer` when batching contiguous
+/// BEP 19 HTTP Range reads. Returns false if the piece is already owned, skipped, or active.
+pub fn Picker.try_reserve_whole_piece(mut p: Picker, peer: u32, piece: u32, have: Bitfield) -> bool {
+    if piece >= p.piece_count() || have.has(piece) || p.priority(piece) is .Skip { return false }
+    let i = piece.to_u64()
+    if p.plans[i].received.count_have() != 0 || p.plans[i].reserved.count_have() != 0 { return false }
+    let len = p.plans[i].length
+    let blocks = block_count(len)
+    p.plans[i].received = Bitfield.new(blocks)
+    p.plans[i].reserved = Bitfield.new(blocks)
+    for k in 0u32..blocks {
+        p.plans[i].reserved.set(k)
+        let offset = k * transfuse.core.BLOCK_LEN
+        let left = len - offset
+        let length = if left < transfuse.core.BLOCK_LEN { left } else { transfuse.core.BLOCK_LEN }
+        p.pending.push(Reservation { peer: peer, block: transfuse.core.BlockSpec { piece: piece, offset: offset, length: length } })
+    }
+    true
+}
+
 pub fn Picker.release_peer(mut p: Picker, peer: u32) {
     let dropped = Vec.new<Reservation>()
     for r in p.pending {

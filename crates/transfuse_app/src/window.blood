@@ -77,6 +77,9 @@ priv fn run_window(move state: transfuse.ui.UiState, o: Options, meter: std.sync
     let quit_now = false
     let active_downloads: Vec<str> = []
     MacOpen.install()
+    if !o.mock && o.config.save_dir != "" {
+        MacOpen.ensure_access(std.bytes.of_str(o.config.save_dir))
+    }
     let r = ui.app.Runner.open<ui.app.Main, transfuse.ui.UiMsg>()
     defer r.close()
     while (!quit_now && r.next(

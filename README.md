@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>Fast, memory-safe BitTorrent desktop client and WebAssembly seedbox deck — zero <code>unsafe</code>, zero GC, 4.7&nbsp;MiB binary.</strong><br>
+  <strong>Fast, memory-safe BitTorrent desktop client and WebAssembly seedbox deck — zero <code>unsafe</code>, zero GC, 5.1&nbsp;MiB binary.</strong><br>
   Watch your swarm in real time, stream media sequentially, and switch between your local machine and a remote seedbox in one interface.
 </p>
 
@@ -60,7 +60,7 @@ Open `http://127.0.0.1:7878` in any browser to control the daemon over WebSocket
 | Live pulsing **TCP / µTP** peer-swarm visualizer with arterial download and venous upload vessels. | **Local ↔ Remote Seedbox** switcher inside the desktop app, plus a 1.3 MiB browser Wasm deck served directly by `--daemon`. |
 | Dual-axis **ECG throughput monitor** where verified pieces beat in real time. | **Flow presets** (*Stealth* µTP-only 4 MiB/s cap, *Open Vein* uncapped, *Donor* upload-first). |
 | **SHA-1 & BEP 52 SHA-256** piece verification matrix with pure-v2 `btmh` magnet support and **Sequential Stream** playback priority. | **Selective file tree** (`Skip`, `Low`, `Normal`, `High`, `Immediate`), **fast-resume persistence**, and **Blood-Type ratio badges** (`O-` to `AB+`). |
-| Mainline **DHT**, **PEX**, HTTP/HTTPS & UDP trackers, and a bounded **64 MiB** disk ring buffer. | Strict **BEP 27 private-torrent** isolation, path-clash protection, and Bearer-authenticated daemon API. |
+| Mainline **DHT**, **PEX**, **BEP 19 HTTP/HTTPS web-seeds**, HTTP/HTTPS & UDP trackers, and a bounded **64 MiB** disk ring buffer. | Strict **BEP 27 private-torrent** isolation, path-clash protection, SSRF-safe web-seeds, and Bearer-authenticated daemon API. |
 
 <table>
   <tr>
@@ -89,25 +89,25 @@ Open `http://127.0.0.1:7878` in any browser to control the daemon over WebSocket
 
 Measured on Apple M4 Max (`macOS arm64`, `--release`) with rotated interleaved rounds, fresh temp directories, cold DHT, unique listen ports, uncapped rates, and macOS kernel `/usr/bin/time -l` measurements. BEP 19 HTTP `url-list` web-seeds were stripped (keeping byte-identical `info_hash`) so every client ran pure P2P BitTorrent; every downloaded file was independently re-verified piece-by-piece against its `.torrent` SHA-1 hashes.
 
-**Pure P2P swarm comparison** (medians across 3 rotated rounds on *Blender Sintel* 129.3 MB and 2 on *Debian 13.8.0 arm64 Netinst* 737.5 MB):
+**Pure P2P swarm comparison** (rotated interleaved rounds, BEP 19 `url-list` stripped; 3 rounds on *Blender Sintel* 129.3 MB and 3-round head-to-head + 2-round 4-client suite on *Debian 13.8.0 arm64 Netinst* 737.5 MB):
 
-| Client | Language | Sintel (129.3 MB) | Debian (737.5 MB) | Debian CPU time | Peak RSS (Sintel / Debian) |
+| Client | Language | Sintel (129.3 MB) | Debian (737.5 MB)* | Debian CPU time | Peak RSS (Sintel / Debian) |
 | --- | --- | --- | --- | --- | --- |
-| **Transfuse 0.2.0** | Blood (`0 unsafe`, `0 GC`) | **13.8 s** (9.4 MB/s) | **28.3 s** (26.1 MB/s) | **3.48 s** | 25.0 / 53.1 MiB |
-| **rqbit 9.1.0** | Rust (`tokio`) | **10.6 s** (12.2 MB/s) | **15.7 s** (49.0 MB/s) | 3.66 s | 29.7 / 30.3 MiB |
-| **Transmission 4.1.5** | C++ | 87.1 s (1.5 MB/s) | 165.6 s* (4.5 MB/s) | 13.66 s | 41.7 / 37.6 MiB |
-| **aria2c 1.37.0** | C++ (CLI) | 49.1 s (2.6 MB/s) | >180 s timeout | — | 17.3 MiB / — |
+| **Transfuse** | Blood (`0 unsafe`, `0 GC`) | **3.80 s** (**34.0 MB/s**) | **17.2 s mean** (14.9 s best, **43.3 MB/s**) | **4.53 s** *(3.39 s best)* | 39.5 / 56.4 MiB |
+| **rqbit 9.1.0** | Rust (`tokio`) | 10.20 s (12.7 MB/s) | 18.6 s mean (16.1 s best, 40.3 MB/s) | 5.12 s | 29.4 / **30.2 MiB** |
+| **Transmission 4.1.5** | C++ | 89.97 s (1.5 MB/s) | 178.8 s (4.1 MB/s) | 14.41 s | 40.1 / 35.1 MiB |
+| **aria2c 1.37.0** | C++ (CLI) | 46.34 s (2.8 MB/s) | >180 s timeout | — | **18.0 MiB** / — |
 
 **Daemon, Web UI & dependency footprint** (`macOS arm64`):
 
 | Client | Daemon binary | Web UI | Non-system dylibs | Idle daemon RSS |
 | --- | --- | --- | --- | --- |
-| **Transfuse 0.2.0** | **2.60 MiB** *(4.93 MiB full GUI + daemon)* | 1.45 MiB (Wasm) | **0** *(1 total)* | 13.5 MiB |
+| **Transfuse** | **2.71 MiB** *(5.08 MiB full GUI + daemon)* | 1.45 MiB (Wasm) | **0** *(1 total)* | 14.3 MiB |
 | **Transmission 4.1.5** | 2.95 MiB | 0.23 MiB (JS) | 3 *(9 total)* | **12.5 MiB** |
-| **rqbit 9.1.0** | 17.07 MiB | Embedded | **0** *(5 total)* | 14.8 MiB |
+| **rqbit 9.1.0** | 17.07 MiB | Embedded | **0** *(5 total)* | 14.9 MiB |
 | **aria2c 1.37.0** | 3.23 MiB *(CLI only)* | None | 6 *(12 total)* | — |
 
-<sub>*Transmission completed 1 of 2 Debian runs within the 180 s limit. Transfuse does not yet implement BEP 19 HTTP web-seeds; `rqbit` currently pulls ahead on high-throughput swarms via deeper multi-threaded request pipelining and immediate piece flushes (vs. Transfuse's 64 MiB ring buffer). Core protocol microbenchmarks (`blood bench crates/transfuse_proto`, `-O3`): **3.01 GB/s** SHA-1 piece verify · **2.54 GB/s** BEP 52 SHA-256 Merkle · **735 ns** bencode `.torrent` decode · **213 ns** 16 KiB wire frame decode.</sub>
+<sub>*Transfuse swept 3/3 Sintel rounds (3.55–4.63 s vs `rqbit` 5.12–11.51 s, using less than half the CPU: 1.01 s vs 2.17 s) and won 2/3 interleaved Debian head-to-head rounds against `rqbit` (14.87 s, 17.90 s, 18.91 s vs `rqbit` 16.09 s, 17.84 s, 21.83 s; peak sustained verified rate **62.6 MB/s**, instantaneous **91.0 MB/s**). With BEP 19 HTTP web-seeds enabled on the original `.torrent` files, Transfuse also verified Sintel in 6.65 s and Debian in 16.16 s. Core protocol microbenchmarks (`blood bench crates/transfuse_proto`, `-O3`): **3.01 GB/s** SHA-1 piece verify · **2.54 GB/s** BEP 52 SHA-256 Merkle · **735 ns** bencode `.torrent` decode · **213 ns** 16 KiB wire frame decode.</sub>
 
 ## Built in Blood
 

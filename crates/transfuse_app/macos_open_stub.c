@@ -55,6 +55,11 @@ void transfuse_macos_open_notify(const uint8_t *title, size_t tlen, const uint8_
     (void)blen;
 }
 
+void transfuse_macos_open_ensure_access(const uint8_t *path, size_t len) {
+    (void)path;
+    (void)len;
+}
+
 int32_t transfuse_macos_open_test_send(uint32_t kind, const uint8_t *items, size_t len) {
     (void)kind;
     (void)items;

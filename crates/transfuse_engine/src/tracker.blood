@@ -32,6 +32,7 @@ pub fn Announce.url(a: Announce, base: str) -> str {
         .Started => "&event=started", .Completed => "&event=completed",
         .Stopped => "&event=stopped", .Regular => "",
     })
+    if !(a.event is .Stopped) { url.push("&numwant=200") }
     url
 }
 
@@ -77,6 +78,29 @@ pub fn parse_tracker(raw: [u8]) -> TrackerReply fails { EngineError } {
     result
 }
 
+// Prefer IPv4 addresses ahead of IPv6 so dual-stack trackers and web-seeds do not
+// stall for seconds on non-routable IPv6 routes before falling back to IPv4.
+priv layer V4FirstLookup: http.HostLookup needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } {
+        let bare = bare_host(host)
+        let literal = try { Option.Some(std.sys.IpAddr.parse(bare)?) } catch { std.Malformed { .. } => .None }
+        if literal is .Some(ip) { return [ip.text()] }
+        let addrs = std.sys.Dns.resolve(bare) ?? fail http.FetchError.NoAddress { host: host.clone() }
+        if addrs.is_empty() { fail http.FetchError.NoAddress { host: host.clone() } }
+        let v4 = Vec.new<str>()
+        let v6 = Vec.new<str>()
+        for text in addrs {
+            let parsed = try { Option.Some(std.sys.IpAddr.parse(text)?) } catch { std.Malformed { .. } => .None }
+            if parsed is .Some(ip) {
+                if std.sys.SocketAddr.from_ip(ip, 1).is_v4() { v4.push(ip.text()) } else { v6.push(ip.text()) }
+            }
+        }
+        v4.append_move(move v6)
+        if v4.is_empty() { fail http.FetchError.NoAddress { host: host.clone() } }
+        v4
+    }
+}
+
 pub fn http_announce(base: str, a: Announce, allow_private: bool = false) -> TrackerReply
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
     fails { EngineError }
@@ -84,8 +108,8 @@ pub fn http_announce(base: str, a: Announce, allow_private: bool = false) -> Tra
     let cfg = http.ClientFetchConfig.default().with_allow_http(true)
     cfg.allow_private_ips = allow_private
     let req = http.ClientRequest.get(a.url(base)).with_max_response_bytes(262144)
-        .with_timeout(http.ClientTimeout { connect_ms: 4000, total_ms: 8000 })
-    provide { http.DnsLookup, http.ClientFetch(cfg) } {
+        .with_timeout(http.ClientTimeout { connect_ms: 2500, total_ms: 6000 })
+    provide { V4FirstLookup, http.ClientFetch(cfg) } {
         let res = http.Client.execute(req) ?? fail EngineError.Io
         if res.status != 200 {
             return TrackerReply { failure: .Some("HTTP ${res.status}"), interval: 60 }

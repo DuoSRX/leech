@@ -1,0 +1,350 @@
+/// BEP 19 HTTP/HTTPS Web-Seed client (`url-list`).
+/// Fetches whole verified pieces via HTTP Range requests on bounded worker tasks,
+/// enforcing SSRF private-IP rejection, response-size caps, and SHA-1/SHA-256 verification.
+namespace transfuse.engine
+
+priv const WEB_SEED_WORKERS: u64 = 4
+priv const MAX_WEB_SEED_IN_FLIGHT_PER_TORRENT: u64 = 4
+priv const MAX_WEB_SEED_FAILS: u32 = 6
+priv const WEB_SEED_BATCH_BYTES: u64 = 2097152
+priv const WEB_SEED_MAX_BATCH_PIECES: u64 = 8
+
+priv struct WebSeedState {
+    url: str
+    due: u64 = 0
+    fails: u32 = 0
+    in_flight: u32 = 0
+}
+
+priv struct WebSeedFlight {
+    piece: u32
+    peer: u32
+    url: str
+}
+
+priv struct WebSeedSpan {
+    url: str
+    file_start: u64
+    file_end: u64
+    file_len: u64
+    buf_offset: u64
+    len: u64
+}
+
+priv struct WebSeedJob {
+    hash: [u8; 20]
+    generation: u64
+    pieces: Vec<u32>
+    piece_lens: Vec<u64>
+    peer: u32
+    url: str
+    total_len: u64
+    spans: Vec<WebSeedSpan>
+    allow_private: bool = false
+}
+
+priv struct WebSeedResult {
+    hash: [u8; 20]
+    generation: u64
+    pieces: Vec<u32>
+    piece_lens: Vec<u64>
+    peer: u32
+    url: str
+    data: Option<Vec<u8>>
+}
+
+priv fn is_http_url(url: str) -> bool {
+    std.text.starts_with(url, "http://") || std.text.starts_with(url, "https://")
+}
+
+/// Percent-encodes each path segment per RFC 3986 / BEP 19 while preserving `/`.
+pub fn encode_web_seed_path(path: str) -> str {
+    let out = ""
+    let first = true
+    for seg in std.text.split(path, "/") {
+        if !first { out.push("/") }
+        first = false
+        std.enc.push_percent_bytes(mut out, std.bytes.of_str(seg), .Component)
+    }
+    out
+}
+
+/// Builds the BEP 19 target URL for a file within a torrent.
+/// For single-file torrents, a base URL not ending in `/` points directly to the file.
+/// For multi-file torrents, `file_path` already includes `<torrent_name>/<relative_path>`.
+pub fn build_web_seed_url(base: str, file_path: str, multi_file: bool) -> str {
+    if !multi_file && !std.text.ends_with(base, "/") {
+        return base.clone()
+    }
+    let prefix = if std.text.ends_with(base, "/") { base.clone() } else { "${base}/" }
+    "${prefix}${encode_web_seed_path(file_path)}"
+}
+
+priv fn init_web_seeds(mut t: Torrent) {
+    t.web_seeds.clear()
+    for url in t.disk.meta.web_seeds {
+        if !is_http_url(url) || t.web_seeds.len() >= 16 { continue }
+        let dup = for existing in t.web_seeds {
+            if existing.url == url { break true }
+        } else { false }
+        if !dup { t.web_seeds.push(WebSeedState { url: url.clone() }) }
+    }
+}
+
+priv fn build_web_seed_range_spans(t: Torrent, base: str, first_piece: u32, total_len: u64) -> Vec<WebSeedSpan> {
+    let out = Vec.new<WebSeedSpan>()
+    if total_len == 0 { return out }
+    let start = first_piece.to_u64() * t.disk.meta.piece_length.to_u64()
+    let end = start + total_len
+    for i in t.disk.first_file(start)..t.disk.meta.files.len() {
+        let f = t.disk.meta.files[i]
+        if f.offset >= end { break }
+        if f.is_padding || f.length == 0 { continue }
+        let lo = larger(start, f.offset)
+        let hi = smaller(end, f.offset + f.length)
+        if hi <= lo { continue }
+        let file_start = lo - f.offset
+        let file_end = hi - f.offset - 1
+        out.push(WebSeedSpan {
+            url: build_web_seed_url(base, f.path, t.multi_file),
+            file_start: file_start,
+            file_end: file_end,
+            file_len: f.length,
+            buf_offset: lo - start,
+            len: hi - lo,
+        })
+    }
+    out
+}
+
+pub fn fetch_web_seed_piece(spans: [WebSeedSpan], piece_len: u64, allow_private: bool = false) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots }
+{
+    if piece_len == 0 || piece_len > DEFAULT_RING_BYTES { return .None }
+    let out = Vec.filled(piece_len, 0u8)
+    let cfg = http.ClientFetchConfig.default().with_allow_http(true)
+    cfg.allow_private_ips = allow_private
+    let redirects = http.RedirectConfig { max_redirects: 5u32, strip_sensitive_cross_origin: true, allow_https_downgrade: false }
+    provide { V4FirstLookup, http.ClientFetch(cfg) } {
+        for span in spans {
+            if span.len == 0 || span.buf_offset + span.len > piece_len { return .None }
+            let range = "bytes=${span.file_start}-${span.file_end}"
+            let req = http.ClientRequest.get(span.url)
+                .with_header("Range", range) ?? return .None
+            let req = req
+                .with_max_response_bytes(span.len + 1024)
+                .with_timeout(http.ClientTimeout { connect_ms: 2500, total_ms: 12000 })
+            let res = http.execute_with_redirects(req, redirects) ?? return .None
+            let ok_partial = res.status == 206 && res.body.len() == span.len
+            let ok_full = res.status == 200 && span.file_start == 0 && span.len == span.file_len && res.body.len() == span.len
+            if !ok_partial && !ok_full { return .None }
+            out.copy_from_slice(span.buf_offset, res.body.view_of(), 0, span.len)
+        }
+    }
+    .Some(move out)
+}
+
+priv fn web_seed_worker(jobs: std.sync.Channel<WebSeedJob>, results: std.sync.Channel<WebSeedResult>,
+    stop: std.tasks.CancelSource)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots }
+{
+    while !stop.is_cancelled() {
+        let job = jobs.recv() ?? break
+        if stop.is_cancelled() { break }
+        let data = fetch_web_seed_piece(job.spans.view_of(), job.total_len, job.allow_private)
+        let res = WebSeedResult {
+            hash: job.hash,
+            generation: job.generation,
+            pieces: move job.pieces,
+            piece_lens: move job.piece_lens,
+            peer: job.peer,
+            url: move job.url,
+            data: move data,
+        }
+        if results.send(move res) is .Err(_) { break }
+    }
+}
+
+priv fn web_seed_backoff(mut ws: WebSeedState, now: u64, corrupt: bool) {
+    ws.fails = ws.fails + if corrupt { 3u32 } else { 1u32 }
+    let shift = smaller(ws.fails.to_u64(), 4)
+    let wait = 30000u64 << shift.to_u32()
+    ws.due = now + smaller(wait, 300000)
+}
+
+priv fn clear_ws_flight(mut t: Torrent, peer: u32, url: str) {
+    t.picker.release_peer(peer)
+    t.ws_flights.retain { f => f.peer != peer }
+    for ws in mut t.web_seeds {
+        if ws.url == url && ws.in_flight > 0 { ws.in_flight -= 1 }
+    }
+}
+
+priv fn apply_web_seed_result(mut e: SwarmEngine, move res: WebSeedResult, now: u64)
+    needs { std.sys.Fs }
+{
+    let .Some(i) = e.find(res.hash) else { return }
+    let valid_gen = e.torrents[i].generation == res.generation
+    if valid_gen {
+        clear_ws_flight(mut e.torrents[i], res.peer, res.url)
+    }
+    if !valid_gen || e.torrents[i].paused || e.torrents[i].checking > 0 {
+        return
+    }
+    let .Some(data) = move res.data else {
+        for ws in mut e.torrents[i].web_seeds {
+            if ws.url == res.url { web_seed_backoff(mut ws, now, false) }
+        }
+        return
+    }
+    let pos = 0u64
+    let wrote_any = false
+    for idx in 0u64..res.pieces.len() {
+        let piece = res.pieces[idx]
+        let len = res.piece_lens[idx]
+        if pos + len > data.len() { break }
+        let slice = data.view_of()[pos..pos + len]
+        pos += len
+        if e.torrents[i].disk.have.has(piece) { continue }
+        try {
+            e.torrents[i].disk.write_piece(piece, slice)?
+            e.torrents[i].picker.reset_piece(piece)
+            e.torrents[i].verified(piece)
+            e.torrents[i].downloaded += len
+            wrote_any = true
+            e.dirty = true
+        } catch {
+            err => {
+                if err is .Corrupt {
+                    for ws in mut e.torrents[i].web_seeds {
+                        if ws.url == res.url { web_seed_backoff(mut ws, now, true) }
+                    }
+                    return
+                } else if err is .Io | .BadPath {
+                    let why = if e.torrents[i].disk.last_error != "" { e.torrents[i].disk.last_error.clone() } else { "Cannot write verified piece" }
+                    stop_with_error(mut e.torrents[i], why)
+                    return
+                } else if err is .Protocol {
+                    stop_with_error(mut e.torrents[i], "Torrent has data in its padding")
+                    return
+                }
+            },
+        }
+    }
+    if wrote_any {
+        for ws in mut e.torrents[i].web_seeds {
+            if ws.url == res.url { ws.fails = 0; ws.due = 0 }
+        }
+        if e.torrents[i].disk.have.is_complete() {
+            e.torrents[i].disk.create_empty_files() ?? stop_with_error(mut e.torrents[i], "Cannot create empty files")
+            announce_completion(mut e.torrents[i])
+        }
+    }
+}
+
+priv fn pick_ws_batch(mut t: Torrent, peer: u32, max_bytes: u64) -> (Vec<u32>, Vec<u64>, u64) {
+    let mode = if t.sequential {
+        transfuse.proto.PickMode.Sequential { playhead_piece: t.playhead, lookahead: 32 }
+    } else {
+        transfuse.proto.PickMode.RarestFirst
+    }
+    let pieces = Vec.new<u32>()
+    let lens = Vec.new<u64>()
+    let .Some(first) = t.picker.pick_whole_piece(peer, t.disk.have, t.availability, mode) else {
+        return (move pieces, move lens, 0u64)
+    }
+    let first_len = t.disk.length(first).to_u64()
+    pieces.push(first)
+    lens.push(first_len)
+    let total = first_len
+    let cap = smaller(max_bytes, WEB_SEED_BATCH_BYTES)
+    let next = first + 1
+    let n = t.disk.have.piece_count()
+    while next < n && pieces.len() < WEB_SEED_MAX_BATCH_PIECES {
+        let len = t.disk.length(next).to_u64()
+        if len == 0 || total + len > cap { break }
+        if !t.picker.try_reserve_whole_piece(peer, next, t.disk.have) { break }
+        pieces.push(next)
+        lens.push(len)
+        total += len
+        next += 1
+    }
+    (move pieces, move lens, total)
+}
+
+priv fn schedule_web_seeds(mut e: SwarmEngine, jobs: std.sync.Channel<WebSeedJob>,
+    results: std.sync.Channel<WebSeedResult>, now: u64)
+    needs { std.sys.Fs }
+{
+    while results.try_recv() is .Ok(res) {
+        apply_web_seed_result(mut e, move res, now)
+    }
+    let budget = DEFAULT_RING_BYTES
+    for t in e.torrents {
+        budget -= smaller(budget, t.disk.used_bytes())
+        for f in t.ws_flights {
+            budget -= smaller(budget, t.disk.length(f.piece).to_u64())
+        }
+    }
+    for i in 0u64..e.torrents.len() {
+        if e.torrents[i].paused || e.torrents[i].checking > 0 || e.torrents[i].info.is_empty() ||
+            !e.torrents[i].disk.fetch.files.is_empty() || e.torrents[i].disk.have.is_complete() ||
+            e.torrents[i].web_seeds.is_empty() { continue }
+        // Near completion, let connected P2P peers finish the last pieces so a slow
+        // HTTP mirror cannot stall endgame.
+        let remaining = e.torrents[i].disk.have.piece_count() - e.torrents[i].disk.have.count_have()
+        if remaining <= 16 && !e.torrents[i].peers.is_empty() { continue }
+        let active_jobs = 0u64
+        for ws in e.torrents[i].web_seeds { active_jobs += ws.in_flight.to_u64() }
+        while active_jobs < MAX_WEB_SEED_IN_FLIGHT_PER_TORRENT {
+            let piece_size = e.torrents[i].disk.meta.piece_length.to_u64()
+            if piece_size == 0 || piece_size > budget { break }
+            if e.rates.limits.down_limit_bps != 0 && e.rates.download.available_tokens(now * 1000000) < piece_size { break }
+            // Choose the least-loaded eligible web-seed URL.
+            let best_ws: Option<u64> = .None
+            for w in 0u64..e.torrents[i].web_seeds.len() {
+                let ws = e.torrents[i].web_seeds[w]
+                if ws.fails >= MAX_WEB_SEED_FAILS || ws.due > now { continue }
+                if best_ws is .Some(prev) && e.torrents[i].web_seeds[prev].in_flight <= ws.in_flight { continue }
+                best_ws = .Some(w)
+            }
+            let .Some(w) = best_ws else { break }
+            let peer = next_id(mut e)
+            let max_bytes = if e.rates.limits.down_limit_bps != 0 {
+                smaller(budget, e.rates.download.available_tokens(now * 1000000))
+            } else {
+                budget
+            }
+            let (pieces, piece_lens, total_len) = pick_ws_batch(mut e.torrents[i], peer, max_bytes)
+            if pieces.is_empty() { break }
+            let url = e.torrents[i].web_seeds[w].url.clone()
+            let spans = build_web_seed_range_spans(e.torrents[i], url, pieces[0], total_len)
+            if spans.is_empty() {
+                e.torrents[i].picker.release_peer(peer)
+                break
+            }
+            let job = WebSeedJob {
+                hash: e.torrents[i].hash.announce_hash(),
+                generation: e.torrents[i].generation,
+                pieces: pieces.clone(),
+                piece_lens: move piece_lens,
+                peer: peer,
+                url: url.clone(),
+                total_len: total_len,
+                spans: move spans,
+            }
+            if jobs.try_send(move job) is .Err(_) {
+                e.torrents[i].picker.release_peer(peer)
+                return
+            }
+            let _ = e.rates.download.allow_n(now * 1000000, total_len)
+            e.torrents[i].web_seeds[w].in_flight += 1
+            active_jobs += 1
+            for piece in pieces {
+                e.torrents[i].ws_flights.push(WebSeedFlight { piece: piece, peer: peer, url: url.clone() })
+                e.torrents[i].states[piece.to_u64()] = 2
+            }
+            budget -= smaller(budget, total_len)
+        }
+    }
+}

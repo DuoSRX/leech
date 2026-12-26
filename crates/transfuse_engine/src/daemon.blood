@@ -438,10 +438,25 @@ pub fn run_swarm(move engine: SwarmEngine, config: DaemonConfig, handle: EngineH
             }
         }
     } else if !is_loopback(std.sys.SocketAddr.from_ip(config.peer_ip, 1)) {
-        for host in DEFAULT_DHT_BOOTSTRAP {
-            let url = http.parse_url("http://${host}") ?? continue
-            for addr in resolve_addrs_v4(url.host, url.port) { engine.bootstrap(addr) }
+        let resolved = scope(max_concurrency = 4) {
+            let tasks = Vec.new<std.tasks.Task<Vec<std.sys.SocketAddr>, std.tasks.NoError>>()
+            for idx in 0u64..4u64 {
+                let i = idx
+                let task = fork {
+                    try {
+                        let url = http.parse_url("http://${DEFAULT_DHT_BOOTSTRAP[i]}")?
+                        resolve_addrs_v4(url.host, url.port)
+                    } catch { http.BadUrl { .. } => Vec.new<std.sys.SocketAddr>() }
+                }
+                tasks.push(move task)
+            }
+            let out = Vec.new<std.sys.SocketAddr>()
+            for task in move tasks {
+                for addr in task.join_ok() { out.push(addr) }
+            }
+            out
         }
+        for addr in resolved { engine.bootstrap(addr) }
     }
     engine.run(std.sys.SocketAddr.from_ip(config.peer_ip, config.peer_port), handle)?
 }

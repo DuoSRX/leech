@@ -6,7 +6,8 @@ priv const METADATA_TIMEOUT: u64 = 15000
 priv const STALL_TIMEOUT: u64 = 60000
 priv const IDLE_TIMEOUT: u64 = 600000
 priv const UPLOAD_TURN: u64 = 30000
-priv const MAX_WINDOW: u16 = 8
+priv const INIT_WINDOW: u16 = 8
+priv const MAX_WINDOW: u16 = 128
 
 // A v1 info dictionary has at most 4 MiB, including 20 bytes per piece.
 // A pure v2 bitfield is bounded by the frame limit until its file tree arrives.
@@ -47,7 +48,8 @@ pub struct TcpPeerConn {
     priv inbound: bool
     priv settled: bool = false
     priv asked: Vec<Asked> = []
-    priv window: u16 = MAX_WINDOW
+    priv window: u16 = INIT_WINDOW
+    priv last_block_at: u64 = 0
     // No new requests before this time.
     priv hold: u64 = 0
     priv unchoked_at: u64 = 0
@@ -389,9 +391,21 @@ priv fn TcpPeerConn.receive_block(mut p: TcpPeerConn, mut t: Torrent, piece: u32
     let .Some(others) = t.picker.receive(p.id, b) else { return }
     t.cancels.append_move(move others)
     p.down += data.len()
+    let prev_block = p.last_block_at
+    p.last_block_at = now
     p.pending_since = now
     p.hold = 0
-    if p.window < MAX_WINDOW { p.window += 1 }
+    // Ramp window aggressively for fast peers (BDP-scaled up to MAX_WINDOW),
+    // while keeping slow/trickling peers bounded at INIT_WINDOW so they cannot
+    // hoard blocks across many pieces.
+    let fast_delivery = prev_block != 0 && now >= prev_block && now - prev_block <= 250
+    let target = p.target_window(fast_delivery)
+    if p.window < target {
+        let step: u16 = if fast_delivery && p.window < 64 { 2u16 } else { 1u16 }
+        p.window = smaller((p.window + step).to_u64(), target.to_u64()).to_u16()
+    } else if p.down_bps > 0 && p.window > target + 16 {
+        p.window -= 1
+    }
     t.downloaded += data.len()
     credit_source(mut t, piece, p.id)
     let complete = try {
@@ -409,7 +423,10 @@ priv fn TcpPeerConn.receive_block(mut p: TcpPeerConn, mut t: Torrent, piece: u32
                 }
                 ban_peer(mut t, p.endpoint)
             }
-            if err is .Io | .BadPath { stop_with_error(mut t, "Cannot write verified piece") }
+            if err is .Io | .BadPath {
+                let why = if t.disk.last_error != "" { t.disk.last_error.clone() } else { "Cannot write verified piece" }
+                stop_with_error(mut t, why)
+            }
             if err is .Protocol { stop_with_error(mut t, "Torrent has data in its padding") }
             fail err
         },
@@ -513,9 +530,22 @@ priv fn TcpPeerConn.message(mut p: TcpPeerConn, mut t: Torrent, msg: transfuse.p
     }
 }
 
-priv fn in_flight(t: Torrent, id: u32) -> u16 {
+priv fn TcpPeerConn.target_window(p: TcpPeerConn, fast_delivery: bool) -> u16 {
+    if p.down_bps > 0 {
+        // BDP in 16 KiB blocks with 2x headroom so high-latency gigabit seeders stay saturated.
+        let rtt_ms = larger(40, smaller(500, p.rtt.to_u64()))
+        let bdp_blocks = (p.down_bps * rtt_ms * 2) / (1000 * 16384)
+        let want = larger(INIT_WINDOW.to_u64(), smaller(MAX_WINDOW.to_u64(), bdp_blocks + 16))
+        return want.to_u16()
+    }
+    if fast_delivery { 64u16 } else { INIT_WINDOW }
+}
+
+priv fn in_flight(p: TcpPeerConn, t: Torrent) -> u16 {
     let count = 0u16
-    for r in t.picker.in_flight() { if r.peer == id { count += 1 } }
+    for a in p.asked {
+        if !t.disk.have.has(a.block.piece) { count += 1 }
+    }
     count
 }
 
@@ -556,25 +586,75 @@ priv fn TcpPeerConn.offer(p: TcpPeerConn, t: Torrent, full: bool) -> transfuse.p
 // Every piece still wanted is under way. From here, ask several peers for
 // the same block, or the slowest one decides when the transfer finishes.
 priv fn is_endgame(t: Torrent) -> bool {
-    for i in 0u32..t.disk.have.piece_count() {
-        if !t.disk.have.has(i) && t.picker.priority(i) != .Skip && !has_slot(t.disk, i) { return false }
+    let n = t.disk.have.piece_count()
+    let staged = transfuse.proto.Bitfield.new(n)
+    for slot in t.disk.slots {
+        if !slot.data.is_empty() && slot.piece < n { staged.set(slot.piece) }
+    }
+    // Only count web-seed flights as staged when plenty of pieces remain; near the
+    // end of a download, let fast P2P peers race slow HTTP mirrors in endgame.
+    let remaining = n - t.disk.have.count_have()
+    if remaining > 16 {
+        for f in t.ws_flights {
+            if f.piece < n { staged.set(f.piece) }
+        }
+    }
+    for i in 0u32..n {
+        if !t.disk.have.has(i) && t.picker.priority(i) != .Skip && !staged.has(i) { return false }
     }
     true
+}
+
+priv fn peer_owns_piece(p: TcpPeerConn, t: Torrent, piece: u32) -> bool {
+    for a in p.asked { if a.block.piece == piece { return true } }
+    for s in t.sources { if s.piece == piece && s.peer == p.id { return true } }
+    false
 }
 
 priv fn TcpPeerConn.choose(p: TcpPeerConn, mut t: Torrent, budget: u64) -> Option<transfuse.core.BlockSpec> {
     let mode = if t.sequential { transfuse.proto.PickMode.Sequential { playhead_piece: t.playhead, lookahead: 32 } }
         else { transfuse.proto.PickMode.RarestFirst }
-    // Restrict the picker before it takes a reservation. When the ring
-    // fills, finish already staged pieces without losing requests.
-    let full = budget < t.disk.meta.piece_length.to_u64()
+    // 1. Per-peer piece affinity: finish pieces this peer already started first.
+    //    This prevents slow peers from contaminating fast peers' pieces, lets each
+    //    piece verify and free its DiskRing buffer in ~20 ms, and avoids O(pieces) scans.
+    if !t.disk.slots.is_empty() {
+        let mine = Vec.new<u32>()
+        for slot in t.disk.slots {
+            if slot.data.is_empty() { continue }
+            let piece = slot.piece
+            if !p.have.has(piece) || !peer_owns_piece(p, t, piece) { continue }
+            if p.choking && !p.allowed.contains(piece) { continue }
+            let blocked = for s in t.solo {
+                if s.piece == piece && s.owner != 0 && s.owner != p.id { break true }
+            } else { false }
+            if !blocked { mine.push(piece) }
+        }
+        if !mine.is_empty() {
+            if t.picker.pick_from(p.id, mine.view_of(), t.disk.have, p.have, t.availability, mode) is .Some(b) {
+                return .Some(b)
+            }
+        }
+    }
+    // 2. Claim a clean untouched piece when ring budget allows, so fast peers do not
+    //    stall behind slow peers holding blocks in other open pieces.
+    let piece_len = t.disk.meta.piece_length.to_u64()
+    let full = budget < piece_len
     if !full && !p.choking && t.solo.is_empty() {
+        if t.picker.pick_untouched(p.id, t.disk.have, p.have, t.availability, mode) is .Some(b) {
+            return .Some(b)
+        }
+        // 3. No untouched pieces left: cooperatively finish remaining partial pieces, then endgame.
         let b = t.picker.pick(p.id, t.disk.have, p.have, t.availability, mode)
         if b.is_some() || !is_endgame(t) { return b }
         return t.picker.pick(p.id, t.disk.have, p.have, t.availability, .Endgame)
     }
     let bits = p.offer(t, full)
     if bits.count_have() == 0 { return .None }
+    if !full {
+        if t.picker.pick_untouched(p.id, t.disk.have, bits, t.availability, mode) is .Some(b) {
+            return .Some(b)
+        }
+    }
     let b = t.picker.pick(p.id, t.disk.have, bits, t.availability, mode)
     if b.is_some() || !is_endgame(t) { return b }
     t.picker.pick(p.id, t.disk.have, bits, t.availability, .Endgame)
@@ -590,9 +670,13 @@ priv fn TcpPeerConn.requests(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traf
         p.interested = want
     }
     if !want { return }
+    // Drop entries for pieces already verified or reset by another peer.
+    if !p.asked.is_empty() {
+        p.asked.retain { a => !t.disk.have.has(a.block.piece) && has_slot(t.disk, a.block.piece) }
+    }
     p.expire(mut t, now)?
     if now < p.hold || (p.choking && p.allowed.is_empty()) { return }
-    let active = in_flight(t, p.id)
+    let active = in_flight(p, t)
     for _ in active..p.window {
         if rates.limits.down_limit_bps != 0 && rates.download.available_tokens(now * 1000000) < 16384 { break }
         let .Some(b) = p.choose(mut t, budget) else {
@@ -700,7 +784,7 @@ priv fn peer_view(mut p: TcpPeerConn, t: Torrent, now: u64) -> transfuse.core.Pe
         down_bps: p.down_bps, up_bps: p.up_bps, progress_milli: (p.have.count_have().to_u64() * 1000 /
             larger(1, p.have.piece_count().to_u64())).to_u16(), am_choking: !p.unchoked, peer_choking: p.choking,
         am_interested: p.interested, peer_interested: p.wants, is_seed: p.have.piece_count() > 0 && p.have.is_complete(),
-        rtt_ms: p.rtt, in_flight_blocks: in_flight(t, p.id) }
+        rtt_ms: p.rtt, in_flight_blocks: in_flight(p, t) }
 }
 
 priv fn process_peer(mut p: TcpPeerConn, mut e: SwarmEngine, data: [u8], port: u16, now: u64,

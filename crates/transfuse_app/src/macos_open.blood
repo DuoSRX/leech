@@ -14,6 +14,7 @@ extern service MacOpen {
     fn copy(text: [u8]) -> i32 = "transfuse_macos_open_copy";
     fn paste(mut out: [u8]) -> u64 = "transfuse_macos_open_paste";
     fn notify(title: [u8], body: [u8]) = "transfuse_macos_open_notify";
+    fn ensure_access(path: [u8]) = "transfuse_macos_open_ensure_access";
     /// Sends this process the event that LaunchServices would. Several paths are joined by newlines.
     fn test_send(kind: u32, items: [u8]) -> i32 = "transfuse_macos_open_test_send";
 }

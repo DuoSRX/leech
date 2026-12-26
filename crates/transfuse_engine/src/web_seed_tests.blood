@@ -1,0 +1,67 @@
+namespace transfuse.engine
+
+test "BEP 19 web-seed URLs follow single-file, multi-file, and percent-encoding rules" {
+    assert build_web_seed_url("https://cdn.example/debian.iso", "debian.iso", false) == "https://cdn.example/debian.iso"
+    assert build_web_seed_url("https://cdn.example/isos/", "debian.iso", false) == "https://cdn.example/isos/debian.iso"
+    assert build_web_seed_url("https://webtorrent.io/torrents/", "Big Buck Bunny/Big Buck Bunny.mp4", true) ==
+        "https://webtorrent.io/torrents/Big%20Buck%20Bunny/Big%20Buck%20Bunny.mp4"
+    assert build_web_seed_url("https://webtorrent.io/torrents", "Sintel/Sintel.mp4", true) ==
+        "https://webtorrent.io/torrents/Sintel/Sintel.mp4"
+}
+
+test "BEP 19 web-seed refuses private IP addresses by default (SSRF defense)" {
+    provide { std.sys.Host } {
+        let span = WebSeedSpan {
+            url: "http://127.0.0.1:1/secret.bin",
+            file_start: 0,
+            file_end: 15,
+            file_len: 16,
+            buf_offset: 0,
+            len: 16,
+        }
+        assert fetch_web_seed_piece([span], 16, false).is_none()
+    }
+}
+
+test "BEP 19 web-seed verifies pieces, rejects corrupt payloads, and backs off failing servers" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = pattern(40000)
+        let e = SwarmEngine.new(dir.path())?
+        let doc = sample_doc(data, 16384)
+        let hash = e.add_torrent(doc, dir.path(), false)?
+        e.torrents[0].disk.meta.web_seeds.push("https://mirror.example/test.bin")
+        init_web_seeds(mut e.torrents[0])
+        assert e.torrents[0].web_seeds.len() == 1
+        assert e.torrents[0].web_seeds[0].url == "https://mirror.example/test.bin"
+        // Simulate a verified piece delivered by the web-seed worker.
+        let piece0 = bytes(data[0..16384])
+        let res0 = WebSeedResult {
+            hash: hash.announce_hash(),
+            generation: e.torrents[0].generation,
+            pieces: [0u32],
+            piece_lens: [16384u64],
+            peer: 9001,
+            url: "https://mirror.example/test.bin",
+            data: .Some(move piece0),
+        }
+        e.torrents[0].checking = 0
+        apply_web_seed_result(mut e, move res0, 1000)
+        assert e.torrents[0].disk.have.has(0) && e.torrents[0].done == 16384
+        // Corrupt piece triggers steep backoff without writing to disk.
+        let bad = Vec.filled(16384, 255u8)
+        let res1 = WebSeedResult {
+            hash: hash.announce_hash(),
+            generation: e.torrents[0].generation,
+            pieces: [1u32],
+            piece_lens: [16384u64],
+            peer: 9002,
+            url: "https://mirror.example/test.bin",
+            data: .Some(move bad),
+        }
+        apply_web_seed_result(mut e, move res1, 2000)
+        assert !e.torrents[0].disk.have.has(1)
+        assert e.torrents[0].web_seeds[0].fails >= 3 && e.torrents[0].web_seeds[0].due > 2000
+    }
+}
