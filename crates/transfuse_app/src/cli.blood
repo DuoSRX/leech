@@ -7,7 +7,7 @@ priv fn start_engine(o: Options, mut loading: str, prefs: DesktopPrefs = Desktop
     needs { std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { transfuse.engine.EngineError }
 {
     let e = transfuse.engine.SwarmEngine.new(o.config.save_dir)?
-    if !o.daemon && !o.download {
+    if !o.daemon && !o.download && !o.stream {
         e.allow_root_changes(true)
         e.configure_settings(prefs.settings)
     }
@@ -205,4 +205,39 @@ test "an expired download replaces the statistics of an earlier run" {
         o.stats = dir.join("missing/stats.json")?
         assert benchmark(o, handle, stop) == 1
     }
+}
+
+priv fn stream_cli(o: Options, handle: transfuse.engine.EngineHandle, stop: std.tasks.CancelSource) -> u8
+    needs { std.sys.Signals, std.sys.Stdio, MacOpen }
+{
+    let signals = std.sys.Signals.open([.Int, .Term]) ?? return 1
+    defer { signals.close() ?? () }
+    let requested = false
+    while !stop.is_cancelled() {
+        if !requested {
+            let snap = handle.snapshot()
+            if !snap.torrents.is_empty() {
+                let t = snap.torrents[0]
+                if t.status is .Error | .Paused {
+                    std.sys.Stdio.eprintln(t.error_message.clone().unwrap_or("Transfer stopped"))
+                    return 1
+                }
+                if !handle.start_stream(t.info_hash, o.file_index, true) { return 1 }
+                requested = true
+            }
+        }
+        if handle.poll_stream() is .Some(event) {
+            let .Ready(url) = event else {
+                std.sys.Stdio.eprintln("Local stream unavailable. Check the file index and transfer status.")
+                return 1
+            }
+            say(url)
+            if o.player != "none" && MacOpen.open_stream(std.bytes.of_str(url), std.bytes.of_str(o.player)) != 0 {
+                std.sys.Stdio.eprintln("Could not launch player. Open the printed URL manually.")
+            }
+        }
+        let signal = std.sys.Signals.wait(signals, .Some(100000000)) ?? return 1
+        if signal.is_some() { return 0 }
+    }
+    1
 }

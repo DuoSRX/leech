@@ -464,3 +464,28 @@ int32_t transfuse_macos_open_test_send(uint32_t kind, const uint8_t *items, size
         return err;
     }
 }
+
+// Pass the capability as a single argument, never through a shell.
+int32_t transfuse_macos_open_stream(const uint8_t *url, size_t length,
+                                   const uint8_t *player, size_t playerLength) {
+    @autoreleasepool {
+        NSString *link = [[NSString alloc] initWithBytes:url length:length encoding:NSUTF8StringEncoding];
+        NSString *choice = [[NSString alloc] initWithBytes:player length:playerLength encoding:NSUTF8StringEncoding];
+        if (![link hasPrefix:@"http://127.0.0.1:"]) return -1;
+        if ([choice isEqualToString:@"auto"]) {
+            NSFileManager *files = NSFileManager.defaultManager;
+            if ([files fileExistsAtPath:@"/Applications/IINA.app"]) choice = @"iina";
+            else if ([files fileExistsAtPath:@"/Applications/VLC.app"]) choice = @"vlc";
+            else choice = @"open";
+        }
+        NSTask *task = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/open"];
+        if ([choice isEqualToString:@"iina"]) task.arguments = @[@"-a", @"IINA", link];
+        else if ([choice isEqualToString:@"vlc"]) task.arguments = @[@"-a", @"VLC", link];
+        else if ([choice isEqualToString:@"open"]) task.arguments = @[link];
+        else return -1;
+        if (![task launchAndReturnError:NULL]) return -1;
+        [task waitUntilExit];
+        return task.terminationStatus == 0 ? 0 : -1;
+    }
+}

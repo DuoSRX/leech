@@ -22,7 +22,7 @@ priv fn launch() -> u8
         say(USAGE)
         return 0u8
     }
-    let desktop_mode = !o.mock && !o.daemon && !o.download && o.out == ""
+    let desktop_mode = !o.mock && !o.daemon && !o.download && !o.stream && o.out == ""
     let prefs_file: Option<str> = if desktop_mode { prefs_path(home) } else { .None }
     let prefs = if prefs_file is .Some(p) { load_prefs(p) } else { DesktopPrefs {} }
     if desktop_mode {
@@ -87,7 +87,7 @@ priv fn launch() -> u8
         else if o.out == "" {
             let meter = std.sync.Mutex.new(transfuse.engine.Meter {})
             defer { let _ = meter.into_inner() }
-            run_window(move state, o, meter, .None)
+            run_window(move state, o, meter, .None, .None)
         }
         else { render_png(move state, o) }
     }
@@ -160,7 +160,7 @@ pub const TICK_MS: u32 = 250u32
 
 priv fn live(move engine: transfuse.engine.SwarmEngine, move state: transfuse.ui.UiState, o: Options, prefs_file: Option<str>) -> u8
     needs { std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll,
-        std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, MacOpen }
+        std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks, ui.WindowHost, MacOpen }
 {
     let client = if o.remote == "" { Option<RemoteWsClient>.None } else {
         Option.Some(RemoteWsClient.new(o.remote, o.config.auth_token) ?? {
@@ -188,7 +188,8 @@ priv fn live(move engine: transfuse.engine.SwarmEngine, move state: transfuse.ui
             let .Some(e) = move startup.with({ mut slot => std.mem.replace(mut slot, .None) }) else { fail transfuse.engine.EngineError.Closed }
             transfuse.engine.run_swarm(move e, o.config, handle)?
         }
-        let result = if o.download { benchmark(o, handle, stop) }
+        let result = if o.stream { stream_cli(o, handle, stop) }
+            else if o.download { benchmark(o, handle, stop) }
             else { desktop(client, handle, o, stop, meter, bridge, outgoing, move state, prefs_file) }
         handle.shutdown()
         if worker.join() is .Err(_) {
@@ -212,7 +213,7 @@ priv fn desktop(client: Option<RemoteWsClient>, handle: transfuse.engine.EngineH
             defer done.store(true, .Release)
             if client is .Some(c) { remote_worker(c, bridge, outgoing) }
         }
-        let code = provide { Desktop(handle, o.remote, stop, meter, bridge, outgoing) } { run_window(move state, o, meter, prefs_file) }
+        let code = provide { Desktop(handle, o.remote, stop, meter, bridge, outgoing) } { run_window(move state, o, meter, prefs_file, .Some(handle)) }
         outgoing.close()
         handle.shutdown()
         await_flush(done)

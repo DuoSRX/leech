@@ -797,3 +797,30 @@ test "keyboard shortcuts navigate, switch tabs, open modals, and show cheatsheet
     assert click(mut s, mut r, quit_id().child("actions").child("quit"))
     assert !r.ui.quit_open && r.ui.take_action() is .Some(.ConfirmQuit)
 }
+
+test "stream in player routes the card and a specific file only to the native host" {
+    let r = rig()
+    r.ui.supports_native_host = true
+    r.ui.tab = Tab.Files
+    let s = scene(r, W, H)
+    let key = shown(r)?.cards[0u64].key
+    let hash = shown(r)?.cards[0u64].info_hash.clone()
+    let more = queue_id().child("list").child("card").index(key).child("body").child("head").child("more")
+    assert click(mut s, mut r, more)
+    assert click(mut s, mut r, menu_id().child("stream"))
+    assert !r.ui.menu.open
+    let .Some(.Stream { info_hash, file_index }) = r.ui.take_action() else { assert false; return }
+    assert info_hash == hash && file_index.is_none()
+    let button = inspector_id().child("panel").child("files").child("rows").child("file").index(1u64).child("stream")
+    for width in [1180.0f32, W] {
+        let layout = scene(r, width, H)
+        for f in ui.lint_layout(layout, ui.LayoutLintConfig {}) {
+            std.r#test.fail_msg("stream files ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y} size ${f.rect.w}x${f.rect.h}")
+        }
+    }
+    assert click(mut s, mut r, button)
+    assert r.ui.take_action() is .Some(.Stream { file_index: .Some(1), .. })
+    r.ui.supports_native_host = false
+    let web = scene(r, W, H)
+    assert web.rect_of(button).is_none()
+}

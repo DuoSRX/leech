@@ -1,0 +1,320 @@
+namespace transfuse.engine
+
+priv struct StreamTarget {
+    key: str
+    file: Option<u32>
+    persistent: bool
+}
+
+priv enum StreamCommand { Start(StreamTarget), Stop }
+
+pub enum StreamEvent { Ready(str), Unavailable, Closed }
+
+/// One local player session. The latest request replaces any pending magnet.
+pub fn EngineHandle.start_stream(h: EngineHandle, key: str, file: Option<u32> = .None, persistent: bool = false) -> bool {
+    h.streams.try_send(.Start(StreamTarget { key: key.clone(), file, persistent })) is .Ok(_)
+}
+
+pub fn EngineHandle.stop_stream(h: EngineHandle) -> bool { h.streams.try_send(.Stop) is .Ok(_) }
+
+/// Poll without blocking the window. Magnets stay pending until metadata arrives.
+pub fn EngineHandle.poll_stream(h: EngineHandle) -> Option<StreamEvent> {
+    let .Ok(event) = h.stream_results.try_recv() else { return .None }
+    .Some(move event)
+}
+
+priv fn primary_file(t: Torrent) -> Option<u32> {
+    let best = Option<u32>.None
+    let media = false
+    let size = 0u64
+    for f in t.disk.meta.files {
+        if f.is_padding || f.length == 0 || t.priorities[f.index.to_u64()] is .Skip { continue }
+        let playable = transfuse.core.media_type(f.path) != "application/octet-stream"
+        if (playable && !media) || (playable == media && f.length > size) {
+            media = playable
+            size = f.length
+            best = .Some(f.index)
+        }
+    }
+    best
+}
+
+// Half-open file-relative byte intervals throughout, including the last piece.
+@derive(Copy, Eq)
+priv struct ByteRange { start: u64, end: u64 }
+
+priv fn range_integer(s: str) -> Option<u64> {
+    for b in std.bytes.of_str(s) { if !std.text.is_ascii_digit(b) { return .None } }
+    .Some(std.num.parse_u64(s) ?? return .None)
+}
+
+priv fn parse_range(value: str, size: u64) -> Option<ByteRange> {
+    if size == 0 { return .None }
+    let spec = std.text.strip_prefix(std.text.lower(std.text.trim(value)), "bytes=") ?? return .None
+    let pair = std.text.split_once(spec, "-") ?? return .None
+    if pair.before == "" {
+        let suffix = range_integer(pair.after) ?? return .None
+        if suffix == 0 { return .None }
+        return .Some(ByteRange { start: size - smaller(size, suffix), end: size })
+    }
+    let start = range_integer(pair.before) ?? return .None
+    if start >= size { return .None }
+    let end = size
+    if pair.after != "" {
+        let last = range_integer(pair.after) ?? return .None
+        if last < start { return .None }
+        end = smaller(size - 1, last) + 1
+    }
+    .Some(ByteRange { start, end })
+}
+
+priv linear struct Player {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    scan: u64 = 0
+    requested: bool = false
+    cursor: u64 = 0
+    end: u64 = 0
+    progress: u64
+}
+
+priv struct StreamFile {
+    key: str
+    generation: u64
+    index: u64
+    token: str
+    route: str
+    url: str
+    mime: str
+}
+
+priv linear struct StreamSession {
+    listener: std.os.Fd
+    clients: Vec<Player>
+    file: StreamFile
+    persistent: bool
+    idle_since: u64
+}
+
+priv linear struct StreamServer {
+    session: Option<StreamSession> = .None
+    pending: Option<StreamTarget> = .None
+}
+
+priv fn Player.close(move p: Player) needs { std.sys.Net } {
+    let Player { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn StreamSession.close(move s: StreamSession) needs { std.sys.Net } {
+    let StreamSession { listener, clients, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    for p in move clients { p.close() }
+}
+
+priv fn close_stream_server(move server: StreamServer) needs { std.sys.Net } {
+    let StreamServer { session, .. } = move server
+    match move session { .Some(s) => s.close(), .None => {} }
+}
+
+priv fn StreamServer.replace(mut server: StreamServer, move next: Option<StreamSession>) needs { std.sys.Net } {
+    let previous = std.mem.replace(mut server.session, move next)
+    match move previous { .Some(old) => old.close(), .None => {} }
+}
+
+priv fn stream_piece(t: Torrent, index: u64, offset: u64) -> u32 {
+    ((t.disk.meta.files[index].offset + offset) / t.disk.meta.piece_length.to_u64()).to_u32()
+}
+
+priv fn StreamServer.start(mut server: StreamServer, mut t: Torrent, target: StreamTarget, now: u64) -> Option<str>
+    needs { std.sys.Net, std.sys.Random }
+{
+    let index = if target.file is .Some(i) { i } else { primary_file(t) ?? return .None }
+    let ix = index.to_u64()
+    if ix >= t.disk.meta.files.len() || t.disk.meta.files[ix].is_padding { return .None }
+    if server.session is .Some(current) && current.file.generation == t.generation && current.file.index == ix {
+        let .Some(s) = move server.session.take() else { return .None }
+        s.idle_since = now
+        s.persistent = target.persistent
+        let url = s.file.url.clone()
+        server.replace(.Some(move s))
+        prioritize_stream(mut t, index)
+        return .Some(move url)
+    }
+    let path = t.disk.meta.files[ix].path.clone()
+    let filename = magnet_escape(std.path.file_name(path) ?? return .None)
+    let token = std.enc.hex_str(std.sys.Random.bytes(32) ?? return .None)
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) ?? return .None
+    let port = std.sys.Net.local_port(listener) ?? 0
+    if port == 0 || !(try { std.sys.Net.set_nonblocking(listener, true)?; true } catch { std.sys.IoError { .. } => false }) {
+        std.sys.Net.close_quiet(move listener)
+        return .None
+    }
+    let route = "${t.key}/${index}/${filename}"
+    let url = "http://127.0.0.1:${port}/stream/${token}/${route}"
+    let file = StreamFile { key: t.key.clone(), generation: t.generation, index: ix,
+        token, route, url: url.clone(), mime: transfuse.core.media_type(path) }
+    let next = StreamSession { listener: move listener, clients: Vec.new<Player>(),
+        file: move file, persistent: target.persistent, idle_since: now }
+    server.replace(.Some(move next))
+    prioritize_stream(mut t, index)
+    t.playhead = stream_piece(t, ix, 0)
+    .Some(move url)
+}
+
+priv fn prioritize_stream(mut t: Torrent, index: u32) {
+    t.sequential = true
+    if !(t.priorities[index.to_u64()] is .Immediate) {
+        t.priorities[index.to_u64()] = .Immediate
+        t.cancels.append_move(t.picker.set_file_priority(index, .Immediate))
+    }
+}
+
+priv fn stream_torrent(e: SwarmEngine, key: str) -> Option<u64> {
+    for i in 0u64..e.torrents.len() {
+        let t = e.torrents[i]
+        if t.key == key && !t.paused && t.error.is_none() && !t.disputed { return .Some(i) }
+    }
+    .None
+}
+
+priv fn service_streams(mut server: StreamServer, mut e: SwarmEngine, h: EngineHandle, now: u64)
+    needs { std.sys.Net, std.sys.Random, std.sys.Fs }
+{
+    while h.streams.try_recv() is .Ok(command) {
+        while h.stream_results.try_recv() is .Ok(_) {}
+        match command {
+            .Start(target) => server.pending = .Some(target.clone()),
+            .Stop => { server.pending = .None; server.replace(.None) },
+        }
+    }
+    if server.pending is .Some(target) {
+        let index = stream_torrent(e, target.key)
+        if index.is_none() || (index is .Some(i) && !e.torrents[i].info.is_empty()) {
+            let request = target.clone()
+            server.pending = .None
+            let result = if index is .Some(i) { server.start(mut e.torrents[i], request, now) } else { Option<str>.None }
+            if result is .Some(url) {
+                e.dirty = true
+                e.publish_now = true
+                let _ = h.stream_results.try_send(.Ready(url.clone()))
+            } else { let _ = h.stream_results.try_send(.Unavailable) }
+        }
+    }
+    let .Some(s) = move server.session.take() else { return }
+    if stream_torrent(e, s.file.key) is .Some(i) && s.tick(mut e.torrents[i], now) {
+        server.replace(.Some(move s))
+    } else {
+        s.close()
+        if server.pending.is_none() { let _ = h.stream_results.try_send(.Closed) }
+    }
+}
+
+// Each turn does bounded, nonblocking socket work. The reactor's normal poll
+// sleeps while pieces are missing and verification completions wake it up.
+priv fn StreamSession.tick(mut s: StreamSession, mut t: Torrent, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Fs }
+{
+    if t.generation != s.file.generation || !t.sequential || t.priorities[s.file.index] is .Skip { return false }
+    while s.clients.len() < 8 {
+        let fd = std.sys.Net.accept_nonblocking(s.listener) ?? break
+        std.sys.Net.set_nonblocking(fd, true) ?? { std.sys.Net.close_quiet(move fd); break }
+        s.clients.push(Player { fd: move fd, progress: now })
+    }
+    let i = 0u64
+    while i < s.clients.len() {
+        if s.clients[i].step(s.file, mut t, now) { i += 1 }
+        else {
+            let p = s.clients.swap_remove(i) ?? break
+            p.close()
+        }
+    }
+    // A tail probe can finish while the main connection is still waiting.
+    // Resume the latter's lookahead once the current playhead is verified.
+    if t.disk.have.has(t.playhead) {
+        for p in s.clients {
+            if p.cursor >= p.end { continue }
+            let next = stream_piece(t, s.file.index, p.cursor)
+            if !t.disk.have.has(next) { t.playhead = next; break }
+        }
+    }
+    if !s.clients.is_empty() { s.idle_since = now }
+    s.persistent || now - s.idle_since < 60000
+}
+
+priv fn Player.reject(mut p: Player, status: str, extra: str = "") {
+    p.tx.push_str("HTTP/1.1 ${status}\r\n${extra}Content-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+priv fn Player.request(mut p: Player, file: StreamFile, mut t: Torrent, head: http.RequestHead) {
+    let target = http.path(p.rx.view_of(), head)
+    let route = std.text.strip_prefix(target, "/stream/") ?? { p.reject("404 Not Found"); return }
+    let pair = std.text.split_once(route, "/") ?? { p.reject("403 Forbidden"); return }
+    if !std.crypto.ct_eq(pair.before, file.token) { p.reject("403 Forbidden"); return }
+    if pair.after != file.route { p.reject("404 Not Found"); return }
+    if !(head.method is .Get | .Head) { p.reject("405 Method Not Allowed", "Allow: GET, HEAD\r\n"); return }
+    let size = t.disk.meta.files[file.index].length
+    let span = ByteRange { start: 0, end: size }
+    let status = "200 OK"
+    let extra = ""
+    let range = try { Option.Some(http.header(p.rx.view_of(), head, "range")?) } catch { std.NotFound => .None }
+    if range is .Some(value) {
+        let raw = std.text.from_utf8_slice(p.rx.view_span(value)) ?? ""
+        span = parse_range(raw, size) ?? {
+            p.reject("416 Range Not Satisfiable", "Accept-Ranges: bytes\r\nContent-Range: bytes */${size}\r\n")
+            return
+        }
+        status = "206 Partial Content"
+        extra = "Content-Range: bytes ${span.start}-${span.end - 1}/${size}\r\n"
+    }
+    p.tx.push_str("HTTP/1.1 ${status}\r\n${extra}Accept-Ranges: bytes\r\nContent-Type: ${file.mime}\r\nContent-Length: ${span.end - span.start}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n")
+    if head.method is .Get || range.is_some() {
+        prioritize_stream(mut t, file.index.to_u32())
+        t.playhead = stream_piece(t, file.index, span.start)
+    }
+    if head.method is .Get { p.cursor = span.start; p.end = span.end }
+}
+
+priv fn Player.step(mut p: Player, file: StreamFile, mut t: Torrent, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Fs }
+{
+    // Also probe for EOF while stalled on an unverified piece.
+    let n = try { std.sys.Net.recv_upto(p.fd, mut p.rx, if p.requested { 1 } else { 16384 })? }
+        catch { std.sys.IoError { kind: .WouldBlock, .. } => 1u64, std.sys.IoError { .. } => return false }
+    if n == 0 { return false }
+    if !p.requested {
+        if now - p.progress > 10000 { return false }
+        match http.next_head(p.rx.view_of(), mut p.scan, http.ConnLimits { max_head: 16384 }) {
+            .More => return true,
+            .Refused { .. } => p.reject("400 Bad Request"),
+            .Whole { head, .. } => p.request(file, mut t, head),
+        }
+        p.rx.clear()
+        p.requested = true
+    } else if !p.rx.is_empty() { return false }
+    if p.tx.is_empty() && p.cursor < p.end {
+        let piece = stream_piece(t, file.index, p.cursor)
+        if !t.disk.have.has(piece) {
+            p.progress = now
+            return true
+        }
+        let f = t.disk.meta.files[file.index]
+        let len = t.disk.meta.piece_length.to_u64()
+        let left = len - (f.offset + p.cursor) % len
+        let take = smaller(65536, smaller(left, p.end - p.cursor))
+        let path = checked_path(t.disk.root, f.path) ?? return false
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return false
+        defer std.sys.Fs.close_quiet(move fd)
+        let data = std.sys.Fs.read_exact_at(fd, p.cursor, take) ?? return false
+        p.tx = std.bytes.Bytes.from_vec(move data)
+        p.cursor += take
+        if take == left && p.cursor < p.end && t.playhead == piece { t.playhead += 1 }
+    }
+    if !p.tx.is_empty() {
+        let sent = try { std.sys.Net.send_from(p.fd, p.tx, 0)? }
+            catch { std.sys.IoError { kind: .WouldBlock, .. } => 0u64, std.sys.IoError { .. } => return false }
+        if sent > 0 { p.progress = now; p.tx.consume(sent) }
+    }
+    now - p.progress < 30000 && (!p.tx.is_empty() || p.cursor < p.end)
+}

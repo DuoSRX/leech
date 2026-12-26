@@ -95,6 +95,7 @@ pub fn SortBy.next(s: SortBy) -> SortBy {
 pub enum HostAction {
     OpenTorrentPicker
     PickSaveDir
+    Stream { info_hash: str, file_index: Option<u32> }
     RevealPath { path: str }
     CopyText { text: str, label: str }
     PasteMagnetFromClipboard
@@ -174,6 +175,8 @@ pub enum UiMsg {
     MenuTogglePause
     MenuReannounce
     MenuRecheck
+    MenuStream
+    StreamFile { file_index: u32 }
     MenuReveal
     MenuCopyMagnet
     MenuCopyHash
@@ -719,6 +722,23 @@ pub fn update(mut state: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> 
             let info_hash = state.menu.info_hash.clone()
             state.menu = ContextMenu {}
             .Some(transfuse.core.UiCommand.Recheck { info_hash })
+        },
+        .MenuStream => {
+            if !state.menu.open { return .None }
+            let info_hash = state.menu.info_hash.clone()
+            state.menu = ContextMenu {}
+            if state.supports_native_host && state.model is .Some(m) && !m.remote_host {
+                state.pending_action = .Some(HostAction.Stream { info_hash, file_index: .None })
+            }
+            .None
+        },
+        .StreamFile { file_index } => {
+            if !state.supports_native_host { return .None }
+            let .Some(m) = state.model else { return .None }
+            if m.remote_host { return .None }
+            let info_hash = selected_hash(state) ?? return .None
+            state.pending_action = .Some(HostAction.Stream { info_hash, file_index: .Some(file_index) })
+            .None
         },
         .MenuReveal => {
             state.menu = ContextMenu {}

@@ -6,6 +6,7 @@ pub const USAGE: str = """
           [MAGNET | FILE.torrent]...
     transfuse --daemon [--bind 127.0.0.1:7878] [--web-dir ./web] [--save-dir DIR]
           [--auth-token TOKEN] [--add FILE_OR_MAGNET]
+    transfuse --stream FILE_OR_MAGNET [--file INDEX] [--out DIR] [--player iina|vlc|open|none]
     transfuse --download FILE_OR_MAGNET --out DIR [--timeout 120] [--sequential]
           [--stats-json FILE] [--bootstrap HOST:PORT]
     transfuse --headless-render OUT.png [--mock | --torrent FILE] [--width 1440]
@@ -15,7 +16,7 @@ pub const USAGE: str = """
 
     Desktop and daemon sessions default to SAVE_DIR/.transfuse-session.json.
     Use --state-file PATH to change the file or --no-resume to disable loading and saving.
-    Shared options include --preset stealth|open-vein|donor and --peer-port PORT.
+    Shared options include --preset stealth|open-vein|donor, --peer-bind IP and --peer-port PORT.
     Use wss:// or https:// for remote connections over untrusted networks.
     """
 
@@ -25,6 +26,9 @@ pub enum Modal { None, Magnet, MagnetEmpty }
 pub struct Options {
     pub daemon: bool = false
     pub mock: bool = false
+    pub stream: bool = false
+    pub file_index: Option<u32> = .None
+    pub player: str = "auto"
     pub download: bool = false
     pub sequential: bool = false
     pub remote: str = ""
@@ -161,10 +165,22 @@ pub fn parse_options(args: Vec<str>, downloads: str = "Downloads") -> Options fa
         // No value starts with two dashes, so this is the next flag. Taking it
         // would turn `--auth-token --bind ...` into a token named "--bind".
         if value == "" || std.text.starts_with(value, "--") || finder_psn(value) { fail BadOption.Missing { flag } }
-        if flag == "--download" || flag == "--add" || flag == "--torrent" {
+        if flag == "--stream" || flag == "--download" || flag == "--add" || flag == "--torrent" {
             if o.source != "" { fail BadOption.Invalid { flag, value } }
             o.source = move value
             o.download = flag == "--download"
+            o.stream = flag == "--stream"
+            if o.stream { o.sequential = true }
+        }
+        else if flag == "--file" {
+            if o.file_index.is_some() { fail BadOption.Invalid { flag, value } }
+            o.file_index = .Some(number(flag, value, 0, 4294967295)?.to_u32())
+        }
+        else if flag == "--player" {
+            if o.player != "auto" || !(value == "iina" || value == "vlc" || value == "open" || value == "none") {
+                fail BadOption.Invalid { flag, value }
+            }
+            o.player = move value
         }
         else if flag == "--seedbox" || flag == "--remote-url" { o.remote = move value; o.cli_remote = true }
         else if flag == "--out" || flag == "--save-dir" { save_dir = .Some(move value); o.cli_save_dir = true }
@@ -185,6 +201,9 @@ pub fn parse_options(args: Vec<str>, downloads: str = "Downloads") -> Options fa
             o.peers.push(std.sys.SocketAddr.from_ip(ip, port))
         }
         else if flag == "--timeout" { o.timeout = number(flag, value, 1, 604800)? }
+        else if flag == "--peer-bind" {
+            o.config.peer_ip = std.sys.IpAddr.parse(value) ?? fail BadOption.Invalid { flag, value }
+        }
         else if flag == "--peer-port" { o.config.peer_port = number(flag, value, 0, 65535)?.to_u16(); o.cli_peer_port = true }
         else if flag == "--bind" {
             let pair = std.text.rsplit_once(value, ":") ?? fail BadOption.Invalid { flag, value }
@@ -210,7 +229,9 @@ pub fn parse_options(args: Vec<str>, downloads: str = "Downloads") -> Options fa
     }
     o.config.save_dir = save_dir ?? if o.daemon { "Downloads" } else { downloads.clone() }
     let remote = o.remote != ""
-    if (remote && (o.download || o.daemon || o.out != "" || o.mock))
+    if (!o.stream && (o.file_index.is_some() || o.player != "auto"))
+        || (o.stream && (remote || o.daemon || o.out != "" || o.mock || !o.opens.is_empty() || o.host == "remote"))
+        || (remote && (o.download || o.daemon || o.out != "" || o.mock))
         || (o.download && (o.daemon || o.out != "" || o.record_demo != "" || o.mock))
         || (o.daemon && (o.out != "" || o.record_demo != "" || o.mock))
         || (o.out != "" && o.record_demo != "")
@@ -219,7 +240,7 @@ pub fn parse_options(args: Vec<str>, downloads: str = "Downloads") -> Options fa
         fail BadOption.Invalid { flag: "mode", value: "conflicting options" }
     }
     if o.download && !args.contains("--out") { fail BadOption.Missing { flag: "--out" } }
-    if !resume || o.mock || o.download || o.out != "" { o.config.state_file = .None }
+    if !resume || o.stream || o.mock || o.download || o.out != "" { o.config.state_file = .None }
     else if o.config.state_file.is_none() {
         o.config.state_file = .Some(std.path.join(o.config.save_dir, ".transfuse-session.json"))
     }
@@ -327,4 +348,18 @@ test "a desktop app saves to the Downloads folder of its owner" {
     assert o.config.state_file == .Some("/Users/me/Downloads/.transfuse-session.json")
     assert parse_options(["--save-dir", "d"], "/Users/me/Downloads")?.config.save_dir == "d"
     assert parse_options(["--daemon"], "/Users/me/Downloads")?.config.save_dir == "Downloads"
+}
+
+test "stream mode accepts a zero-based file and only known players" {
+    for player in ["iina", "vlc", "open", "none"] {
+        let o = parse_options(["--file", "0", "--stream", "movie.torrent", "--out", "d", "--player", player.clone()])?
+        assert o.stream && o.sequential && !o.download && o.config.state_file.is_none()
+        assert o.source == "movie.torrent" && o.file_index == .Some(0) && o.player == player && o.config.save_dir == "d"
+    }
+    let o = parse_options(["--stream", "magnet:?xt=urn:btih:abc"])?
+    assert o.player == "auto" && o.file_index.is_none()
+    for bad in ["-1", "4294967296", "x"] { assert complaint(["--stream", "a", "--file", bad.clone()]) != "" }
+    assert complaint(["--stream", "a", "--player", "shell"]) != ""
+    assert complaint(["--player", "none"]) != "" && complaint(["--file", "2"]) != ""
+    assert complaint(["--stream", "a", "--daemon"]) != "" && complaint(["--stream", "a", "b.torrent"]) != ""
 }

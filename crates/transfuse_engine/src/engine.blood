@@ -750,6 +750,8 @@ priv fn SwarmEngine.reactor(mut e: SwarmEngine, mut net: Network, handle: Engine
 {
     errdefer { collect_verified(mut e, pool, true) ?? () }
     e.busy = true
+    let player = StreamServer {}
+    defer close_stream_server(move player)
     let publish = 0u64
     let save_at = std.sys.Clock.now() / 1000000 + SAVE_INTERVAL_MS
     while !handle.stop.is_cancelled() {
@@ -760,6 +762,7 @@ priv fn SwarmEngine.reactor(mut e: SwarmEngine, mut net: Network, handle: Engine
         }
         poll_step(mut e, mut net, 5, .Some(pool))?
         let now = std.sys.Clock.now() / 1000000
+        service_streams(mut player, mut e, handle, now)
         schedule_announces(mut e, jobs, results, net.port(), now)
         schedule_web_seeds(mut e, ws_jobs, ws_results, pool, now)?
         if e.publish_now {
@@ -803,7 +806,9 @@ pub fn SwarmEngine.run(mut e: SwarmEngine, addr: std.sys.SocketAddr, handle: Eng
     defer ws_results.release()
     let cancel = handle.stop.share()
     defer cancel.close()
+    let peer_port = net.port()
     scope {
+        let mapper = fork { if !is_loopback(addr) { nat_worker(addr, peer_port, cancel) } }
         let verifiers = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0u64..VERIFY_WORKERS {
             let worker = fork { verify_worker(pool) }
@@ -826,6 +831,7 @@ pub fn SwarmEngine.run(mut e: SwarmEngine, addr: std.sys.SocketAddr, handle: Eng
             results.close()
             ws_jobs.close()
             ws_results.close()
+            mapper.join_ok()
             for worker in move verifiers { worker.join_ok() }
             for worker in move workers { worker.join_ok() }
             for worker in move ws_workers { worker.join_ok() }

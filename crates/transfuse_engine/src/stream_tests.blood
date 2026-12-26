@@ -1,0 +1,198 @@
+namespace transfuse.engine
+
+test "stream ranges clamp inclusive ends, suffixes and integer limits" {
+    assert parse_range("bytes=0-0", 10) == .Some(ByteRange { start: 0, end: 1 })
+    assert parse_range("bytes=9-", 10) == .Some(ByteRange { start: 9, end: 10 })
+    assert parse_range("BYTES=-30", 10) == .Some(ByteRange { start: 0, end: 10 })
+    assert parse_range("bytes=2-18446744073709551615", 10) == .Some(ByteRange { start: 2, end: 10 })
+    for bad in ["bytes=-0", "bytes=-", "bytes=10-", "bytes=9-2", "bytes=1-2,4-5",
+        "bytes=18446744073709551616-", "bytes=+1-2", "pieces=1-2"] {
+        assert parse_range(bad, 10).is_none()
+    }
+    assert parse_range("bytes=0-", 0).is_none()
+    assert transfuse.core.media_type("Folder/x.MKV") == "video/x-matroska"
+    assert transfuse.core.media_type("file.bin") == "application/octet-stream"
+}
+
+priv fn stream_worker(h: EngineHandle, root: str, doc: Vec<u8>, port: u16) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Dns,
+        std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
+{
+    let e = SwarmEngine.new(root) ?? return false
+    let hash = e.add_torrent(doc, root, false) ?? return false
+    e.add_peer(hash, transfuse.core.PeerEndpoint { addr: std.sys.SocketAddr.localhost(port) })
+    e.run(std.sys.SocketAddr.localhost(0), h) ?? return false
+    true
+}
+
+priv fn await_url(h: EngineHandle) -> str needs { std.sys.Clock } fails { EngineError } {
+    for _ in 0u64..2000u64 {
+        if h.poll_stream() is .Some(event) {
+            if event is .Ready(url) { return url.clone() }
+            return ""
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    fail .Timeout
+}
+
+test "stream verified MP4 via loopback peer with concurrent HEAD, tail probe and playback" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let src = std.r#test.TempDir.new()?
+        defer src.close_quiet()
+        let dst = std.r#test.TempDir.new()?
+        defer dst.close_quiet()
+        let data = Vec.filled(131133, 0u8)
+        for i in 0u64..data.len() { data[i] = (i % 251).to_u8() }
+        data.copy_from_slice(4, b"ftyp", 0, 4)
+        data.copy_from_slice(131072, b"moov", 0, 4)
+        let doc = sample_doc(data, 16384)
+        let at = std.bytes.rfind(doc, b"test.bin") ?? fail EngineError.Protocol
+        doc.copy_from_slice(at, b"a bc.mp4", 0, 8)
+        std.sys.Fs.write(src.join("a bc.mp4")?, data)?
+        let seed = SwarmEngine.new(src.path())?
+        let hash = seed.add_torrent(doc, src.path(), false)?
+        let net = Network.bind(std.sys.SocketAddr.localhost(0))?
+        defer net.close()
+        let port = net.port()
+        let root = dst.path()
+        let h = EngineHandle.new()
+        defer h.close()
+        scope {
+            let worker = fork { stream_worker(h, root, doc, port) }
+            defer { h.shutdown(); let _ = worker.join_ok() }
+            assert h.start_stream(hash.to_hex())
+            let url = await_url(h)?
+            let dest = http.parse_url(url)?
+            assert dest.host == "127.0.0.1" && std.text.ends_with(url, "/0/a%20bc.mp4")
+            assert h.start_stream(hash.to_hex(), .Some(0))
+            assert await_url(h)? == url
+            let head = http.Client.execute(http.ClientRequest.head(url))?
+            assert head.status == 200 && head.body.is_empty()
+            assert head.headers.get("content-length") == .Some("131133")
+            assert head.headers.get("accept-ranges") == .Some("bytes")
+            assert head.headers.get("content-type") == .Some("video/mp4")
+            let tail = std.sys.Net.connect(std.sys.SocketAddr.localhost(dest.port), .None)?
+            defer std.sys.Net.close_quiet(move tail)
+            std.sys.Net.send(tail, std.bytes.of_str("GET ${dest.target} HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=-61\r\n\r\n"))?
+            std.sys.Net.set_nonblocking(tail, true)?
+            let rx = std.bytes.Bytes.new()
+            for _ in 0u64..500u64 {
+                let _ = std.sys.Net.recv_upto(tail, mut rx, 4096) ?? 0
+                if std.bytes.rfind(rx.view_of(), b"\r\n\r\n").is_some() { break }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            let reply = http.parse_reply_head(rx.view_of(), false)?
+            assert reply.status == 206 && rx.len() == reply.body_start
+            assert std.text.contains(reply.headers, "bytes 131072-131132/131133")
+            for _ in 0u64..12u64 {
+                if h.snapshot().torrents[0].sequential_playhead_pct == 888 { break }
+                h.wait_snapshot(100000000)
+            }
+            let snap = h.snapshot()
+            assert snap.torrents[0].sequential_enabled && snap.torrents[0].sequential_playhead_pct == 888
+            assert snap.selected is .Some(detail) && detail.files[0].priority is .Immediate
+            // While the tail waits for verification, other connections must make progress.
+            let bad = "http://127.0.0.1:${dest.port}/stream/wrong/${hash.to_hex()}/0/a%20bc.mp4"
+            assert http.Client.get(bad)?.status == 403
+            assert http.Client.get("${url}x")?.status == 404
+            let invalid = http.Client.execute(http.ClientRequest.get(url).with_header("Range", "bytes=131133-")?)?
+            assert invalid.status == 416 && invalid.headers.get("content-range") == .Some("bytes */131133")
+            for _ in 0u64..3000u64 {
+                seed.step(mut net, 1)?
+                let _ = std.sys.Net.recv_upto(tail, mut rx, 4096) ?? 0
+                if rx.len() == reply.body_start + 61 && h.snapshot().torrents[0].done_bytes == data.len() { break }
+            }
+            let probe = http.parse_reply(rx.view_of(), false)?
+            assert probe.body == bytes(data.view_of()[131072..data.len()])
+            let first = http.Client.execute(http.ClientRequest.get(url).with_header("Range", "bytes=0-131071")?)?
+            assert first.status == 206 && first.headers.get("content-range") == .Some("bytes 0-131071/131133")
+            let all_bytes = move first.body
+            all_bytes.append_move(move probe.body)
+            assert std.crypto.sha256(all_bytes) == std.crypto.sha256(data)
+            assert h.stop_stream()
+            assert h.start_stream(hash.to_hex(), .Some(99))
+            assert await_url(h)? == ""
+            let closed = try {
+                let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(dest.port), .None)?
+                std.sys.Net.close_quiet(move fd)
+                false
+            } catch { std.sys.IoError { .. } => true }
+            assert closed
+        }
+    }
+}
+
+test "stream listener is lazy, expires, and revokes the previous token on pause or removal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let h = EngineHandle.new()
+        defer h.close()
+        let server = StreamServer {}
+        defer close_stream_server(move server)
+        let e = SwarmEngine.new(dir.path())?
+        let key = e.add_torrent(sample_doc(b"file", 4), dir.path(), false)?.to_hex()
+        service_streams(mut server, mut e, h, 0)
+        assert server.session.is_none()
+        e.apply(.SetFilePriority { info_hash: key.clone(), file_index: 0, priority: .Skip })?
+        assert h.start_stream(key)
+        service_streams(mut server, mut e, h, 1)
+        assert server.session.is_none() && h.poll_stream() is .Some(.Unavailable)
+        assert h.start_stream(key, .Some(0))
+        service_streams(mut server, mut e, h, 2)
+        assert server.session.is_some() && e.torrents[0].priorities[0] is .Immediate
+        let original = await_url(h)?
+        service_streams(mut server, mut e, h, 60003)
+        assert server.session.is_none() && h.poll_stream() is .Some(.Closed)
+        assert h.start_stream(key, .Some(0), true)
+        service_streams(mut server, mut e, h, 60004)
+        let replacement = await_url(h)?
+        assert std.text.split_once(original, "/stream/")?.after != std.text.split_once(replacement, "/stream/")?.after
+        service_streams(mut server, mut e, h, 160004)
+        assert server.session.is_some()
+        e.apply(.Pause { info_hash: key.clone() })?
+        service_streams(mut server, mut e, h, 160005)
+        assert server.session.is_none() && h.poll_stream() is .Some(.Closed)
+        e.apply(.Resume { info_hash: key.clone() })?
+        assert h.start_stream(key)
+        service_streams(mut server, mut e, h, 160006)
+        assert h.poll_stream() is .Some(.Ready(_))
+        e.apply(.Remove { info_hash: key, delete_files: false })?
+        service_streams(mut server, mut e, h, 160007)
+        assert server.session.is_none() && h.poll_stream() is .Some(.Closed)
+    }
+}
+
+test "stream primary media, shared-piece offsets, padding and pending magnet cancellation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let server = StreamServer {}
+        defer close_stream_server(move server)
+        let e = SwarmEngine.new(dir.path())?
+        let h = EngineHandle.new()
+        defer h.close()
+        let doc = bytes(b"d4:infod5:filesld6:lengthi6e4:pathl5:a.txteed6:lengthi3e4:pathl5:b.mp4eee4:name1:x12:piece lengthi4e6:pieces60:")
+        for chunk in ["abcd", "efgh", "i"] { doc.push_bytes(std.crypto.sha1(std.bytes.of_str(chunk))) }
+        doc.push_bytes(b"ee")
+        let hash = e.add_torrent(doc, dir.path(), false)?
+        let key = hash.to_hex()
+        assert primary_file(e.torrents[0]) == .Some(1)
+        assert stream_piece(e.torrents[0], 1, 0) == 1 && stream_piece(e.torrents[0], 1, 2) == 2
+        e.torrents[0].disk.meta.files[1].is_padding = true
+        assert primary_file(e.torrents[0]) == .Some(0)
+        assert h.start_stream(key, .Some(1))
+        service_streams(mut server, mut e, h, 0)
+        assert h.poll_stream() is .Some(.Unavailable) && server.session.is_none()
+        e.apply(.Remove { info_hash: key.clone(), delete_files: false })?
+        let _ = e.add_magnet("magnet:?xt=urn:btih:${key}", dir.path(), false)?
+        assert h.start_stream(key)
+        service_streams(mut server, mut e, h, 1)
+        assert server.session.is_none() && h.poll_stream().is_none()
+        assert h.stop_stream()
+        service_streams(mut server, mut e, h, 2)
+        assert server.pending.is_none() && server.session.is_none()
+    }
+}

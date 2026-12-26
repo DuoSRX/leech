@@ -10,6 +10,7 @@ extern service MacOpen {
     fn poll(mut out: [u8]) -> u64 = "transfuse_macos_open_poll";
     fn pick_torrent(mut out: [u8]) -> u64 = "transfuse_macos_open_pick_torrent";
     fn pick_dir(initial: [u8], mut out: [u8]) -> u64 = "transfuse_macos_open_pick_dir";
+    fn open_stream(url: [u8], player: [u8]) -> i32 = "transfuse_macos_open_stream";
     fn reveal(path: [u8]) -> i32 = "transfuse_macos_open_reveal";
     fn copy(text: [u8]) -> i32 = "transfuse_macos_open_copy";
     fn paste(mut out: [u8]) -> u64 = "transfuse_macos_open_paste";

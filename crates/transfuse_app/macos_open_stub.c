@@ -66,3 +66,12 @@ int32_t transfuse_macos_open_test_send(uint32_t kind, const uint8_t *items, size
     (void)len;
     return -1;
 }
+
+int32_t transfuse_macos_open_stream(const uint8_t *url, size_t length,
+                                   const uint8_t *player, size_t player_length) {
+    (void)url;
+    (void)length;
+    (void)player;
+    (void)player_length;
+    return -1;
+}

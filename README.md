@@ -47,6 +47,21 @@ CLI download mode:
 .build/Transfuse --download file.torrent --out ~/Downloads --sequential
 ```
 
+**Stream to a local player**
+
+Choose **Stream in Player** from a local torrent’s menu or a media row in **Files**. Transfuse copies the URL and opens IINA, VLC, or the default URL handler, in that order. Seeking prioritizes the requested pieces. Playback waits for verified bytes.
+
+```sh
+.build/Transfuse --stream movie.torrent --out ~/Downloads --player vlc
+.build/Transfuse --stream "$MAGNET" --file 2 --player none
+```
+
+The CLI prints a private loopback URL once metadata arrives and serves until Ctrl-C. Use `--player iina`, `vlc`, `open`, or `none` to override automatic launch. File indices start at zero. Without `--file`, Transfuse chooses the largest wanted media file, falling back to the largest wanted file.
+
+Keep the URL private. It grants access to that file while the session is active. Opening another file replaces the session. Pausing or removing the transfer closes it. Desktop sessions also close after one minute without a player connection.
+
+The engine tries NAT-PMP and then UPnP IGD for its TCP and UDP peer port. NAT-PMP tries the local network’s `.1` address. No player or dashboard ports are forwarded. Use `--peer-bind 127.0.0.1` for a loopback-only swarm without router discovery.
+
 **Remote seedbox & Docker:** run the 2.4 MiB headless daemon (`crates/transfuse_daemon`, includes the 1.3 MiB WebAssembly UI) on Linux or macOS, or boot it in Docker:
 
 ```sh

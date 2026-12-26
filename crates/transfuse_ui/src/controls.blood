@@ -366,7 +366,7 @@ priv fn menu_row(mut v: ui.View<UiMsg>, key: str, label: str, hint: str, hue: u3
 
 pub fn context_menu(mut v: ui.View<UiMsg>, menu: ContextMenu, w: f32, h: f32, can_reveal: bool) {
     let menu_w: f32 = 232.0
-    let menu_h: f32 = if can_reveal { 324.0 } else { 290.0 }
+    let menu_h: f32 = if can_reveal { 358.0 } else { 290.0 }
     let left = std.num.max<f32>(12.0, std.num.min<f32>(menu.x, w - menu_w - 12.0))
     let top = std.num.max<f32>(12.0, std.num.min<f32>(menu.y, h - menu_h - 12.0))
     let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
@@ -401,6 +401,7 @@ pub fn context_menu(mut v: ui.View<UiMsg>, menu: ContextMenu, w: f32, h: f32, ca
                     hairline_h(mut v, "rule_top")
                     menu_row(mut v, "pause", if menu.paused { "Resume" } else { "Pause" }, "Space", BONE, UiMsg.MenuTogglePause)
                     if can_reveal {
+                        menu_row(mut v, "stream", "Stream in Player", "", BONE, UiMsg.MenuStream)
                         menu_row(mut v, "reveal", "Reveal in Finder", "⌘⇧R", BONE, UiMsg.MenuReveal)
                     }
                     menu_row(mut v, "copy_magnet", "Copy Magnet Link", "⌘⇧C", BONE, UiMsg.MenuCopyMagnet)

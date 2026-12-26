@@ -17,7 +17,7 @@ pub fn inspector(mut v: ui.View<UiMsg>, m: Model, tab: Tab, w: f32, h: f32, filt
                 match tab {
                     .Swarm => swarm_panel(mut v, i, w, body_h),
                     .Pieces => pieces_panel(mut v, i, w, body_h),
-                    .Files => files_panel(mut v, i, can_reveal),
+                    .Files => files_panel(mut v, i, can_reveal, can_reveal && w < ROOMY_W),
                     .Peers => peers_panel(mut v, i, w),
                     .Trackers => trackers_panel(mut v, i),
                 }
@@ -180,20 +180,20 @@ priv fn priority_button(mut v: ui.View<UiMsg>, f: FileRow) {
     }
 }
 
-priv fn files_panel(mut v: ui.View<UiMsg>, i: Inspector, can_reveal: bool) {
+priv fn files_panel(mut v: ui.View<UiMsg>, i: Inspector, can_reveal: bool, compact: bool) {
     let pad = table_pad(mut v)
     v.col("files", ui.Box { style: pad, w: .Fill, h: .Fill }) { v =>
         v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 24.0 }) { v =>
             th(mut v, "name", "File", .Fill, false)
             th(mut v, "size", "Size", .Fixed { pt: 80.0 }, true)
-            th(mut v, "progress", "Progress", .Fixed { pt: 176.0 }, false)
+            th(mut v, "progress", "Progress", .Fixed { pt: if compact { 66.0 } else { 176.0 } }, false)
             th(mut v, "priority", "Priority", .Fixed { pt: 132.0 }, false)
         }
         hairline_h(mut v, "rule")
         v.scroll("rows", ui.Box { w: .Fill, h: .Fill }) { v =>
             for f in i.files {
                 if f.folder is .Some(name) { folder_row(mut v, f.index, name) }
-                file_row(mut v, f, can_reveal)
+                file_row(mut v, f, can_reveal, compact)
             }
         }
         hairline_h(mut v, "rule_foot")
@@ -237,7 +237,7 @@ priv fn folder_glyph(mut v: ui.View<UiMsg>) {
     }
 }
 
-priv fn file_row(mut v: ui.View<UiMsg>, f: FileRow, can_reveal: bool) {
+priv fn file_row(mut v: ui.View<UiMsg>, f: FileRow, can_reveal: bool, compact: bool) {
     let skipped = f.priority is .Skip
     let st = v.style(ui.Style { hover_bg: .Some(ink(SURFACE_RAISED)), radius: RADIUS_S, pad: ui.Insets { left: if f.nested { 26.0 } else { 0.0 }, top: 0.0, right: 0.0, bottom: 0.0 } })
     v.row_at("file", f.index.to_u64(), ui.Box { style: st, w: .Fill, h: .Fixed { pt: 46.0 }, align: .Center, gap: 24.0 }) { v =>
@@ -249,14 +249,26 @@ priv fn file_row(mut v: ui.View<UiMsg>, f: FileRow, can_reveal: bool) {
                     color: .Some(ink(if skipped { BONE_DIM } else { BONE }))
                     hover_color: .Some(ink(ARTERY_SOFT))
                 })
-                v.text("text", f.name, nst)
+                one_line(mut v, "text", f.name, 18.0, nst)
+            }
+            if f.streamable {
+                let play = v.style(ui.Style {
+                    radius: RADIUS_S
+                    font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center)
+                    text_trim: .Cap
+                    bg: .Some(ink(SURFACE_RAISED))
+                    hover_bg: .Some(ink(SURFACE_HOVER))
+                    color: .Some(ink(BONE))
+                })
+                v.button_box("stream", "Stream in Player", .Fixed { pt: 136.0 }, .Fixed { pt: 24.0 }, play,
+                    UiMsg.StreamFile { file_index: f.index })
             }
         } else {
             td(mut v, "name", f.name, .Fill, false, if skipped { BONE_DIM } else { BONE })
         }
         td(mut v, "size", f.size, .Fixed { pt: 80.0 }, true, if skipped { BONE_DIM } else { BONE_MUTED })
-        v.row("progress", ui.Box { w: .Fixed { pt: 176.0 }, h: .Hug, align: .Center, gap: 12.0 }) { v =>
-            bar(mut v, "bar", 116.0, f.milli, if skipped { 0x7d3a48u32 } else { ARTERY })
+        v.row("progress", ui.Box { w: .Fixed { pt: if compact { 66.0 } else { 176.0 } }, h: .Hug, align: .Center, gap: 12.0 }) { v =>
+            if !compact { bar(mut v, "bar", 116.0, f.milli, if skipped { 0x7d3a48u32 } else { ARTERY }) }
             td(mut v, "percent", f.percent, .Fill, true, if skipped { BONE_DIM } else { BONE_MUTED })
         }
         priority_button(mut v, f)

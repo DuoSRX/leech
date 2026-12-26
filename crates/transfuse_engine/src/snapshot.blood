@@ -154,6 +154,9 @@ pub fn SwarmEngine.snapshot(mut e: SwarmEngine, now_ms: u64) -> transfuse.core.U
 }
 
 pub struct EngineHandle {
+    // Stream capabilities never enter snapshots or the remote command protocol.
+    priv streams: std.sync.Channel<StreamCommand>
+    priv stream_results: std.sync.Channel<StreamEvent>
     priv commands: std.sync.Channel<transfuse.core.UiCommand>
     priv updates: std.sync.Channel<bool>
     priv latest: std.sync.Shared<std.sync.Mutex<transfuse.core.UiSnapshot>>
@@ -162,19 +165,25 @@ pub struct EngineHandle {
 
 pub fn EngineHandle.new() -> EngineHandle {
     EngineHandle { commands: std.sync.Channel.new<transfuse.core.UiCommand>(128),
+        streams: std.sync.Channel.new<StreamCommand>(4),
+        stream_results: std.sync.Channel.new<StreamEvent>(2),
         updates: std.sync.Channel.new<bool>(1),
         latest: std.sync.Shared.new_mutex(empty_snapshot()), stop: std.tasks.CancelSource.new() }
 }
 
 pub fn EngineHandle.shutdown(h: EngineHandle) {
     h.stop.cancel()
+    h.streams.close()
+    h.stream_results.close()
     h.commands.close()
     h.updates.close()
 }
 
 pub fn EngineHandle.close(move h: EngineHandle) {
     h.shutdown()
-    let EngineHandle { commands, updates, latest, stop } = move h
+    let EngineHandle { commands, streams, stream_results, updates, latest, stop } = move h
+    streams.release()
+    stream_results.release()
     updates.release()
     commands.release()
     latest.release_mutex()

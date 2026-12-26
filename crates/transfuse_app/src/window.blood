@@ -1,7 +1,7 @@
 /// Interactive window over the selected session.
 namespace transfuse.app
 
-priv fn run_host_action(mut state: transfuse.ui.UiState, o: Options, prefs_file: Option<str>, mut quit_now: bool)
+priv fn run_host_action(mut state: transfuse.ui.UiState, o: Options, prefs_file: Option<str>, mut quit_now: bool, handle: Option<view transfuse.engine.EngineHandle>)
     needs { MacOpen, std.sys.Fs, transfuse.core.TransfuseSession }
 {
     let .Some(action) = state.take_action() else { return }
@@ -10,6 +10,11 @@ priv fn run_host_action(mut state: transfuse.ui.UiState, o: Options, prefs_file:
         .PickSaveDir => {
             let dir = pick_save_dir(state.settings.save_dir)
             if dir != "" { state.set_settings_save_dir(dir) }
+        },
+        .Stream { info_hash, file_index } => {
+            if handle.is_none() { state.report("Streaming requires a local transfer") }
+            else if handle is .Some(engine) && engine.start_stream(info_hash, file_index) { state.report("Preparing local stream…") }
+            else { state.report("Could not start local stream") }
         },
         .RevealPath { path } => {
             if MacOpen.reveal(std.bytes.of_str(path)) != 0 {
@@ -64,7 +69,7 @@ priv fn notify_completions(state: transfuse.ui.UiState, mut active_downloads: Ve
     active_downloads = move next_active
 }
 
-priv fn run_window(move state: transfuse.ui.UiState, o: Options, meter: std.sync.Mutex<transfuse.engine.Meter>, prefs_file: Option<str>) -> u8
+priv fn run_window(move state: transfuse.ui.UiState, o: Options, meter: std.sync.Mutex<transfuse.engine.Meter>, prefs_file: Option<str>, handle: Option<view transfuse.engine.EngineHandle>) -> u8
     needs { ui.WindowHost, MacOpen, transfuse.core.TransfuseSession, std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio, std.sys.Fs }
 {
     let spec = ui.app.WindowSpec {
@@ -94,7 +99,19 @@ priv fn run_window(move state: transfuse.ui.UiState, o: Options, meter: std.sync
             if transfuse.ui.update(mut s, move msg, mut cmds) is .Some(cmd) {
                 dispatch(mut s, cmd.clone())
             }
-            run_host_action(mut s, o, prefs_file, mut quit_now)
+            run_host_action(mut s, o, prefs_file, mut quit_now, handle)
+            if handle is .Some(engine) && engine.poll_stream() is .Some(event) {
+                if event is .Unavailable { s.report("No playable file available — check transfer status") }
+                if event is .Closed { s.report("Local stream closed") }
+                if event is .Ready(url) {
+                    let opened = MacOpen.open_stream(std.bytes.of_str(url), b"auto") == 0
+                    let copied = MacOpen.copy(std.bytes.of_str(url)) == 0
+                    if opened && copied { s.report("Stream opened · Local URL copied") }
+                    else if copied { s.report("Could not open player · Local URL copied") }
+                    else if opened { s.report("Stream opened · Could not copy URL") }
+                    else { s.report("Could not open player or copy URL") }
+                }
+            }
             notify_completions(s, mut active_downloads)
             // A refresh can activate the seedbox. Deliver its launch items before the next host switch.
             if waiting { take_opens_and_events(mut s, o, mut waiting, mut quit_now) }

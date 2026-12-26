@@ -1,0 +1,296 @@
+namespace transfuse.engine
+
+// Only the peer port is eligible. The RPC, web and player listeners are never
+// passed to this worker. Discovery, HTTP timeouts and renewals run off-reactor.
+priv const NAT_LEASE: u32 = 3600
+priv const IGD_LIMIT: u64 = 65536
+priv const WAN_IP: str = "urn:schemas-upnp-org:service:WANIPConnection:1"
+priv const IGD: str = "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
+
+priv fn lan_address(ip: std.sys.Ipv4Addr) -> bool {
+    let b = ip.octets()
+    b[0] == 10 || (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
+        (b[0] == 192 && b[1] == 168) || (b[0] == 169 && b[1] == 254)
+}
+
+// Blood 0.0.19 exposes interface addresses but no routing table. Try the
+// usual .1 router on the bound interface, then fall back to SSDP discovery.
+priv fn gateway_for(local_ip: std.sys.Ipv4Addr) -> Option<std.sys.SocketAddr> {
+    if !lan_address(local_ip) { return .None }
+    let b = local_ip.octets()
+    if b[3] == 1 { return .None }
+    b[3] = 1
+    .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets(b), 5351))
+}
+
+// RFC 6886 sections 3.2–3.4. Deletion uses the real internal port, zero
+// suggested external port and zero lifetime. Never request a wildcard delete.
+priv fn pmp_request(op: u8, port: u16, lifetime: u32) -> Vec<u8> {
+    let data: Vec<u8> = [0u8, op]
+    if op == 0 { return data }
+    if op > 2 || port == 0 { return [] }
+    data.push_u16_be(0)
+    data.push_u16_be(port)
+    data.push_u16_be(if lifetime == 0 { 0 } else { port })
+    data.push_u32_be(lifetime)
+    data
+}
+
+@derive(Copy, Eq)
+priv enum PmpReply {
+    Address(std.sys.Ipv4Addr)
+    Mapping { external: u16, lifetime: u32 }
+}
+
+priv fn pmp_reply(raw: [u8], op: u8, port: u16) -> Option<PmpReply> {
+    if op > 2 || raw.len() != (if op == 0 { 12u64 } else { 16u64 }) ||
+        raw[0] != 0 || raw[1] != 128u8 + op || std.bytes.load_u16_be(raw, 2) != 0 { return .None }
+    if op == 0 { return .Some(.Address(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(raw, 8)))) }
+    if port == 0 || std.bytes.load_u16_be(raw, 8) != port { return .None }
+    let external = std.bytes.load_u16_be(raw, 10)
+    let lifetime = std.bytes.load_u32_be(raw, 12)
+    if (external == 0) != (lifetime == 0) { return .None }
+    .Some(.Mapping { external, lifetime })
+}
+
+priv fn nat_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn nat_wait(stop: std.tasks.CancelSource, until: u64) needs { std.sys.Clock } {
+    while !stop.is_cancelled() {
+        let now = nat_ms()
+        if now >= until { return }
+        std.sys.Clock.sleep(std.time.millis(smaller(200, until - now).to_i64()))
+    }
+}
+
+priv fn pmp_exchange(fd: std.os.Fd, router: std.sys.SocketAddr, op: u8, port: u16, stop: std.tasks.CancelSource)
+    -> Option<PmpReply> needs { std.sys.Net, std.sys.Clock }
+{
+    let packet = pmp_request(op, port, NAT_LEASE)
+    let rx = std.bytes.Bytes.new()
+    for delay in [250u64, 500u64, 1000u64] {
+        if stop.is_cancelled() { return .None }
+        let _ = std.sys.Net.send_to(fd, router, packet) ?? return .None
+        let until = nat_ms() + delay
+        while !stop.is_cancelled() && nat_ms() < until {
+            rx.clear()
+            let from = std.sys.Net.recv_from(fd, mut rx, 64) ?? {
+                std.sys.Clock.sleep(std.time.millis(20))
+                continue
+            }
+            if from.addr != router { continue }
+            if pmp_reply(rx.view_of(), op, port) is .Some(reply) { return .Some(reply) }
+        }
+    }
+    .None
+}
+
+priv fn maintain_pmp(fd: std.os.Fd, router: std.sys.SocketAddr, port: u16, stop: std.tasks.CancelSource)
+    needs { std.sys.Net, std.sys.Clock }
+{
+    if pmp_exchange(fd, router, 0, port, stop).is_none() { return }
+    let mapped = 0u8
+    defer {
+        if mapped >= 1 { let _ = std.sys.Net.send_to(fd, router, pmp_request(1, port, 0)) ?? 0 }
+        if mapped >= 2 { let _ = std.sys.Net.send_to(fd, router, pmp_request(2, port, 0)) ?? 0 }
+    }
+    while !stop.is_cancelled() {
+        let start = nat_ms()
+        let lifetime = NAT_LEASE.to_u64()
+        for op in [1u8, 2u8] {
+            let .Some(.Mapping { external, lifetime: granted }) = pmp_exchange(fd, router, op, port, stop) else { return }
+            if granted == 0 { return }
+            if op > mapped { mapped = op }
+            // Both transports must be reachable on the port announced to peers.
+            if external != port { return }
+            lifetime = smaller(lifetime, granted.to_u64())
+        }
+        nat_wait(stop, start + lifetime * 500)
+    }
+}
+
+priv fn ssdp_search(service_type: str) -> str {
+    "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ${service_type}\r\n\r\n"
+}
+
+// Only canonical, numeric IPv4 HTTP origins. No DNS, userinfo, IPv6,
+// alternative number forms, fragments or ambiguous path separators.
+priv fn lan_url(url: str) -> Option<http.Url> {
+    if !std.text.starts_with(url, "http://") || std.text.len(url) > 4096 { return .None }
+    for b in std.bytes.of_str(url) {
+        if b <= 32 || b >= 127 || b == '#' || b == 92 || b == '@' { return .None }
+    }
+    let parsed = http.parse_url(url) ?? return .None
+    if !(parsed.scheme is .Http) || parsed.port == 0 { return .None }
+    let ip = std.sys.Ipv4Addr.parse(parsed.host) ?? return .None
+    if !lan_address(ip) || ip.text() != parsed.host { return .None }
+    .Some(move parsed)
+}
+
+priv fn ssdp_location(raw: [u8], sender: std.sys.Ipv4Addr) -> Option<str> {
+    if raw.len() > IGD_LIMIT || !lan_address(sender) { return .None }
+    let text = std.text.from_utf8_slice(raw) ?? return .None
+    let first = std.text.split_once(text, "\r\n") ?? return .None
+    if !std.text.starts_with(first.before, "HTTP/1.1 200 ") && !std.text.starts_with(first.before, "HTTP/1.0 200 ") { return .None }
+    for line in std.text.split(first.after, "\r\n") {
+        if line == "" { break }
+        let pair = std.text.split_once(line, ":") ?? continue
+        if std.text.lower(std.text.trim(pair.before)) != "location" { continue }
+        let url = std.text.trim(pair.after)
+        let parsed = lan_url(url) ?? return .None
+        if parsed.host != sender.text() { return .None }
+        return .Some(move url)
+    }
+    .None
+}
+
+priv fn ssdp_discover(fd: std.os.Fd, stop: std.tasks.CancelSource) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let group = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([239, 255, 255, 250]), 1900)
+    for st in [IGD, WAN_IP] {
+        let _ = std.sys.Net.send_to(fd, group, std.bytes.of_str(ssdp_search(st))) ?? continue
+    }
+    let until = nat_ms() + 2300
+    let rx = std.bytes.Bytes.new()
+    while !stop.is_cancelled() && nat_ms() < until {
+        rx.clear()
+        let from = std.sys.Net.recv_from(fd, mut rx, IGD_LIMIT) ?? {
+            std.sys.Clock.sleep(std.time.millis(25))
+            continue
+        }
+        let .V4 { ip, .. } = from.addr else { continue }
+        if ssdp_location(rx.view_of(), ip) is .Some(location) { return .Some(location.clone()) }
+    }
+    .None
+}
+
+priv struct IgdControl { url: str, service_type: str }
+
+priv fn xml_value(xml: str, name: str) -> Option<str> {
+    let start = std.text.split_once(xml, "<${name}>") ?? return .None
+    let end = std.text.split_once(start.after, "</${name}>") ?? return .None
+    if std.text.contains(end.before, "<") { return .None }
+    .Some(std.text.replace(std.text.trim(end.before), "&amp;", "&"))
+}
+
+priv fn control_url(base: http.Url, path: str) -> Option<str> {
+    if path == "" || std.text.starts_with(path, "//") { return .None }
+    let origin = "http://${base.host}:${base.port}"
+    let url = if std.text.starts_with(path, "/") { "${origin}${path}" }
+        else if std.text.contains(path, ":") { path.clone() }
+        else {
+            let parent = std.text.rsplit_once(base.target, "/") ?? return .None
+            "${origin}${parent.before}/${path}"
+        }
+    let parsed = lan_url(url) ?? return .None
+    if parsed.host != base.host { return .None }
+    .Some(move url)
+}
+
+// Keep serviceType and controlURL within the same service element. Only
+// known constant service names can become part of the SOAPAction header.
+priv fn igd_control(location: str, xml: str) -> Option<IgdControl> {
+    if std.text.len(xml) > IGD_LIMIT || std.text.contains(xml, "<!DOCTYPE") { return .None }
+    let base = lan_url(location) ?? return .None
+    if xml_value(xml, "URLBase") is .Some(value) {
+        let declared = lan_url(value) ?? return .None
+        if declared.host != base.host { return .None }
+        base = declared.clone()
+    }
+    for section in std.text.split(xml, "<service>") {
+        let block = std.text.split_once(section, "</service>") ?? continue
+        let name = xml_value(block.before, "serviceType") ?? continue
+        if name != WAN_IP && name != "urn:schemas-upnp-org:service:WANIPConnection:2" &&
+            name != "urn:schemas-upnp-org:service:WANPPPConnection:1" { continue }
+        let path = xml_value(block.before, "controlURL") ?? continue
+        let url = control_url(base, path) ?? continue
+        return .Some(IgdControl { url, service_type: name })
+    }
+    .None
+}
+
+priv fn soap_body(service_type: str, local_ip: std.sys.Ipv4Addr, port: u16, protocol: str, add: bool) -> str {
+    let action = if add { "AddPortMapping" } else { "DeletePortMapping" }
+    let fields = "<NewRemoteHost></NewRemoteHost><NewExternalPort>${port}</NewExternalPort><NewProtocol>${protocol}</NewProtocol>"
+    if add {
+        fields = "${fields}<NewInternalPort>${port}</NewInternalPort><NewInternalClient>${local_ip.text()}</NewInternalClient><NewEnabled>1</NewEnabled><NewPortMappingDescription>Transfuse</NewPortMappingDescription><NewLeaseDuration>${NAT_LEASE}</NewLeaseDuration>"
+    }
+    "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:${action} xmlns:u=\"${service_type}\">${fields}</u:${action}></s:Body></s:Envelope>"
+}
+
+// LiteralLookup and a direct ClientFetch layer deliberately omit redirects.
+priv fn igd_http(move req: http.ClientRequest) -> Option<str>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let bounded = req.with_timeout(http.ClientTimeout { connect_ms: 500, total_ms: 1500 }).with_max_response_bytes(IGD_LIMIT)
+    provide { http.LiteralLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let reply = http.Client.execute(bounded) ?? return .None
+        if reply.status != 200 || reply.body.len() > IGD_LIMIT { return .None }
+        .Some(std.text.from_utf8_slice(reply.body) ?? return .None)
+    }
+}
+
+priv fn soap_mapping(control: IgdControl, local_ip: std.sys.Ipv4Addr, port: u16, protocol: str, add: bool) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let action = if add { "AddPortMapping" } else { "DeletePortMapping" }
+    let body = soap_body(control.service_type, local_ip, port, protocol, add)
+    let req = http.ClientRequest.post(control.url).with_bytes_body(bytes(std.bytes.of_str(body)))
+        .with_header("Content-Type", "text/xml; charset=\"utf-8\"") ?? return false
+    let post = req.with_header("SOAPAction", "\"${control.service_type}#${action}\"") ?? return false
+    let reply = igd_http(move post) ?? return false
+    std.text.contains(reply, "${action}Response")
+}
+
+priv fn maintain_igd(control: IgdControl, local_ip: std.sys.Ipv4Addr, port: u16, stop: std.tasks.CancelSource)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let udp = false
+    let tcp = false
+    defer {
+        if udp { let _ = soap_mapping(control, local_ip, port, "UDP", false) }
+        if tcp { let _ = soap_mapping(control, local_ip, port, "TCP", false) }
+    }
+    while !stop.is_cancelled() {
+        let start = nat_ms()
+        for protocol in ["UDP", "TCP"] {
+            if stop.is_cancelled() || !soap_mapping(control, local_ip, port, protocol, true) { return }
+            if protocol == "UDP" { udp = true } else { tcp = true }
+        }
+        nat_wait(stop, start + NAT_LEASE.to_u64() * 500)
+    }
+}
+
+priv fn try_router(local_ip: std.sys.Ipv4Addr, port: u16, stop: std.tasks.CancelSource)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let fd = std.sys.bind_udp(std.sys.SocketAddr.v4(local_ip, 0)) ?? return
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true) ?? return
+    if gateway_for(local_ip) is .Some(router) { maintain_pmp(fd, router, port, stop) }
+    if stop.is_cancelled() { return }
+    let location = ssdp_discover(fd, stop) ?? return
+    if stop.is_cancelled() { return }
+    let xml = igd_http(http.ClientRequest.get(location)) ?? return
+    let control = igd_control(location, xml) ?? return
+    maintain_igd(control, local_ip, port, stop)
+}
+
+priv fn nat_worker(addr: std.sys.SocketAddr, port: u16, stop: std.tasks.CancelSource)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots }
+{
+    let .V4 { ip, .. } = addr else { return }
+    if is_loopback(addr) || port == 0 { return }
+    let backoff = 60000u64
+    while !stop.is_cancelled() {
+        let interfaces = std.sys.Net.local_addrs() ?? []
+        for local_ip in interfaces {
+            if stop.is_cancelled() { return }
+            if !lan_address(local_ip) || (ip != std.sys.Ipv4Addr.UNSPECIFIED && ip != local_ip) { continue }
+            try_router(local_ip, port, stop)
+        }
+        nat_wait(stop, nat_ms() + backoff)
+        backoff = smaller(1800000, backoff * 2)
+    }
+}

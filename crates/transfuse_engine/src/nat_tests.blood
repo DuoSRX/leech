@@ -1,0 +1,110 @@
+namespace transfuse.engine
+
+test "NAT-PMP packet formats validate opcode, result, length and internal port" {
+    assert pmp_request(0, 0, 0) == bytes(b"\x00\x00")
+    assert pmp_request(1, 6881, 3600) == bytes(b"\x00\x01\x00\x00\x1a\xe1\x1a\xe1\x00\x00\x0e\x10")
+    assert pmp_request(2, 6881, 0) == bytes(b"\x00\x02\x00\x00\x1a\xe1\x00\x00\x00\x00\x00\x00")
+    assert pmp_request(2, 0, 0).is_empty()
+    let ip = std.sys.Ipv4Addr.parse("203.0.113.17")?
+    assert pmp_reply(b"\x00\x80\x00\x00\x00\x00\x00\x01\xcb\x00\x71\x11", 0, 0) == .Some(.Address(ip))
+    let response = bytes(b"\x00\x82\x00\x00\x00\x00\x00\x01\x1a\xe1\x1a\xe2\x00\x00\x0e\x10")
+    assert pmp_reply(response, 2, 6881) == .Some(.Mapping { external: 6882, lifetime: 3600 })
+    for i in 0u64..16u64 { assert pmp_reply(response.view_of()[0..i], 2, 6881).is_none() }
+    assert pmp_reply(response, 1, 6881).is_none() && pmp_reply(response, 2, 1).is_none()
+    for pos in [0u64, 1u64, 2u64, 3u64, 8u64, 9u64] {
+        let bad = response.clone()
+        bad[pos] = 1
+        assert pmp_reply(bad, 2, 6881).is_none()
+    }
+    assert pmp_reply(b"\x00\x81\x00\x00\x00\x00\x00\x02\x1a\xe1\x00\x00\x00\x00\x00\x00", 1, 6881)
+        == .Some(.Mapping { external: 0, lifetime: 0 })
+}
+
+test "NAT-PMP loopback gateway renews both short leases and receives both deletes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let gateway = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move gateway)
+        let router = local(gateway)?
+        let client = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        scope {
+            let mapper = fork { maintain_pmp(client, router, 6881, stop) }
+            defer { stop.cancel(); mapper.join_ok() }
+            let (addr, query) = datagram(gateway)?
+            assert query == pmp_request(0, 0, 0)
+            let _ = std.sys.Net.send_to(gateway, addr, b"\x00\x80\x00\x00\x00\x00\x00\x01\xcb\x00\x71\x11")?
+            let first = nat_ms()
+            for op in [1u8, 2u8, 1u8, 2u8] {
+                let (sender, req) = datagram(gateway)?
+                assert sender == addr && req == pmp_request(op, 6881, 3600)
+                let reply: Vec<u8> = [0u8, 128u8 + op, 0u8, 0u8]
+                reply.push_u32_be(100)
+                reply.push_u16_be(6881)
+                reply.push_u16_be(6881)
+                reply.push_u32_be(1)
+                let _ = std.sys.Net.send_to(gateway, addr, reply)?
+            }
+            assert nat_ms() - first >= 450
+            stop.cancel()
+            for op in [1u8, 2u8] {
+                let (sender, req) = datagram(gateway)?
+                assert sender == addr && req == pmp_request(op, 6881, 0)
+            }
+        }
+    }
+}
+
+test "UPnP discovery accepts only private or link-local literal router URLs" {
+    let ip = std.sys.Ipv4Addr.parse("192.168.4.1")?
+    assert gateway_for(std.sys.Ipv4Addr.parse("192.168.4.7")?) == .Some(std.sys.SocketAddr.v4(ip, 5351))
+    assert gateway_for(ip).is_none() && gateway_for(std.sys.Ipv4Addr.LOCALHOST).is_none()
+    let search = ssdp_search(IGD)
+    assert std.text.starts_with(search, "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n")
+    assert std.text.contains(search, "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n")
+    let url = "http://192.168.4.1:1234/root.xml"
+    let response = "HTTP/1.1 200 OK\r\nServer: router\r\nLoCatIon:  ${url}\r\n\r\n"
+    assert ssdp_location(std.bytes.of_str(response), ip) == .Some(url.clone())
+    assert ssdp_location(std.bytes.of_str(response), std.sys.Ipv4Addr.parse("192.168.4.2")?).is_none()
+    for valid in ["http://10.0.0.1/", "http://172.16.1.1:80", "http://172.31.255.254/a", "http://169.254.1.2/desc"] {
+        assert lan_url(valid).is_some()
+    }
+    for bad in ["https://10.0.0.1/", "file:///tmp/router", "http://localhost:80", "http://10.0.0.1@example.com/",
+        "http://127.0.0.1/", "http://127.1.2.3/", "http://[::1]/", "http://[::ffff:127.0.0.1]/",
+        "http://8.8.8.8/", "http://172.15.255.1/", "http://172.32.0.1/", "http://192.169.1.1/",
+        "http://0.0.0.0/", "http://10.0.0.1:0/", "http://192.168.0.1/\r\nHost: bad", "http://2130706433/"] {
+        assert lan_url(bad).is_none()
+    }
+    assert ssdp_location(Vec.filled(65537, 32u8), ip).is_none()
+}
+
+test "UPnP IGD matches service and controlURL, pins the router and encodes SOAP" {
+    let location = "http://10.0.0.1:456/root/desc.xml"
+    let before = "<root><serviceList><service><serviceType>other</serviceType><controlURL>/wrong</controlURL></service><service><serviceType>${WAN_IP}</serviceType><controlURL>"
+    let after = "</controlURL></service></serviceList></root>"
+    let parsed = igd_control(location, "${before}mapping?a=1&amp;b=2${after}") ?? fail EngineError.Protocol
+    assert parsed.url == "http://10.0.0.1:456/root/mapping?a=1&b=2" && parsed.service_type == WAN_IP
+    let absolute = igd_control(location, "${before}/igd${after}") ?? fail EngineError.Protocol
+    assert absolute.url == "http://10.0.0.1:456/igd"
+    let base = igd_control(location, "<URLBase>http://10.0.0.1:81/</URLBase>${before}map${after}") ?? fail EngineError.Protocol
+    assert base.url == "http://10.0.0.1:81/map"
+    for bad in ["http://8.8.8.8/", "http://127.0.0.1/", "http://10.0.0.2/", "//attacker/", "file:///etc/passwd"] {
+        assert igd_control(location, "${before}${bad}${after}").is_none()
+        assert igd_control(location, "<URLBase>${bad}</URLBase>${before}/igd${after}").is_none()
+    }
+    let client = std.sys.Ipv4Addr.parse("10.0.0.23")?
+    for protocol in ["UDP", "TCP"] {
+        let add = soap_body(WAN_IP, client, 6881, protocol, true)
+        let del = soap_body(WAN_IP, client, 6881, protocol, false)
+        assert std.text.contains(add, "<u:AddPortMapping") && std.text.contains(del, "<u:DeletePortMapping")
+        assert std.text.contains(add, "<NewInternalClient>10.0.0.23</NewInternalClient>")
+        assert std.text.contains(add, "<NewLeaseDuration>3600</NewLeaseDuration>")
+        assert !std.text.contains(del, "NewInternal") && !std.text.contains(del, "NewLeaseDuration")
+        for body in [add, del] {
+            assert std.text.contains(body, "<NewProtocol>${protocol}</NewProtocol>")
+            assert std.text.contains(body, "<NewExternalPort>6881</NewExternalPort>")
+        }
+    }
+}

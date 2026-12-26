@@ -48,6 +48,7 @@ pub struct FileRow {
     pub nested: bool
     pub name: str
     pub raw_path: str
+    pub streamable: bool
     pub size: str
     pub percent: str
     pub milli: u64
@@ -297,7 +298,15 @@ priv fn build_tracker(t: transfuse.core.TrackerView) -> TrackerRow {
 priv fn build_files(files: Vec<transfuse.core.FileView>) -> Vec<FileRow> {
     let out: Vec<FileRow> = []
     let last_folder = ""
+    let largest = 0u64
+    let fallback = 0u64
+    let has_media = false
     for f in files {
+        let media = transfuse.core.media_type(f.path) != "application/octet-stream"
+        if !(f.priority is .Skip) {
+            if media { has_media = true }
+            if f.size_bytes > largest { largest = f.size_bytes; fallback = out.len() }
+        }
         let slash: Option<u64> = .None
         for i in 0u64..std.text.len(f.path) {
             if std.text.byte(f.path, i) == '/' { slash = .Some(i) }
@@ -313,6 +322,7 @@ priv fn build_files(files: Vec<transfuse.core.FileView>) -> Vec<FileRow> {
             nested,
             name: fit_text(name, 13.0, 400.0),
             raw_path: f.path.clone(),
+            streamable: media,
             size: size_text(f.size_bytes),
             percent: permille_text(milli),
             milli,
@@ -320,6 +330,7 @@ priv fn build_files(files: Vec<transfuse.core.FileView>) -> Vec<FileRow> {
         })
         last_folder = move folder
     }
+    if !has_media && largest > 0 { out[fallback].streamable = true }
     out
 }
 
