@@ -88,8 +88,8 @@ pub struct Metainfo {
     pub pieces: Vec<[u8; 20]>
     // Indexed by file, including None for empty and padding files.
     pub file_roots: Vec<Option<[u8; 32]>>
-    /// Empty for a hybrid without a `piece layers` key, such as an info
-    /// dictionary fetched through a magnet. Verify with `pieces` instead.
+    /// Sorted by root. BEP 9 omits these layers. Hybrids can fall back
+    /// to v1, pure v2 magnets must fetch missing multi-piece layers.
     pub piece_layers: Vec<PieceLayer>
     pub trackers: Vec<leech.core.TrackerTier>
     pub web_seeds: Vec<str>
@@ -100,6 +100,8 @@ pub struct Metainfo {
 pub struct PieceLayer {
     pub root: [u8; 32]
     pub hashes: Vec<[u8; 32]>
+    // Merkle nodes spanning 512 or more pieces, stored in heap order.
+    priv upper: Vec<[u8; 32]> = []
 }
 
 priv fn field(d: BVal, key: [u8]) -> view BVal from { d } fails { ProtoError } {
@@ -263,23 +265,23 @@ priv fn merge_layout(mut v1: Layout, v2: Layout, size: u64) fails { ProtoError }
     if idx != v2.files.len() { fail .Metadata }
 }
 
-priv fn read_layers(doc: BVal, layout: Layout, size: u64, v1: bool) -> Vec<PieceLayer> fails { ProtoError } {
+pub fn find_piece_layer(layers: [PieceLayer], root: [u8; 32]) -> Option<u64> {
+    let lo = 0u64
+    let hi = layers.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if std.bytes.cmp(layers[mid].root, root) == .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < layers.len() && layers[lo].root == root { .Some(lo) } else { .None }
+}
+
+priv fn read_layers(doc: BVal, layout: Layout, size: u64, v1: bool, partial: bool) -> Vec<PieceLayer> fails { ProtoError } {
     let layers = Vec.new<PieceLayer>()
     if !has_key(doc, b"piece layers") {
-        // The key sits outside the info dictionary. It is only essential
-        // where nothing else can verify one piece of a larger file.
-        for file in layout.files {
-            if !v1 && file.length > size { fail .Metadata }
-        }
+        if !v1 && !partial && layout.files.any({ f => f.length > size }) { fail .Metadata }
         return layers
     }
     let .Dict(entries) = field(doc, b"piece layers")? else { fail .Metadata }
-    let pad = [0u8; 32]
-    let block = leech.core.BLOCK_LEN.to_u64()
-    while block < size {
-        pad = parent_hash(pad, pad)
-        block *= 2
-    }
     for entry in entries {
         let root = digest32(entry.0)?
         let data = as_bytes(entry.1)?
@@ -288,22 +290,19 @@ priv fn read_layers(doc: BVal, layout: Layout, size: u64, v1: bool) -> Vec<Piece
         for i in 0u64..(data.len() / 32) {
             hashes.push(digest32(data[32 * i..32 * i + 32])?)
         }
-        if fold_layer(hashes.clone(), 1, pad) != root { fail .Metadata }
-        layers.push(PieceLayer { root: root, hashes: move hashes })
+        let .Some(layer) = PieceLayer.checked(root, move hashes, size.to_u32()) else { fail .Metadata }
+        layers.push(move layer)
     }
     // The bencoded keys are already sorted. Identical files may share a layer.
     let used = Vec.filled(layers.len(), false)
     for file in layout.files {
         if file.length <= size { continue }
         let .Some(root) = layout.roots[file.index.to_u64()] else { fail .Metadata }
-        let lo = 0u64
-        let hi = layers.len()
-        while lo < hi {
-            let mid = (lo + hi) / 2
-            if std.bytes.cmp(layers[mid].root, root) == .Less { lo = mid + 1 } else { hi = mid }
+        let .Some(lo) = find_piece_layer(layers, root) else {
+            if partial && !v1 { continue }
+            fail .Metadata
         }
-        if lo == layers.len() || layers[lo].root != root ||
-            layers[lo].hashes.len() != (file.length + size - 1) / size { fail .Metadata }
+        if layers[lo].hashes.len() != (file.length + size - 1) / size { fail .Metadata }
         used[lo] = true
     }
     if used.contains(false) { fail .Metadata }
@@ -320,9 +319,33 @@ priv fn urls(v: BVal) -> Vec<str> fails { ProtoError } {
 }
 
 pub fn parse_torrent(raw: [u8]) -> Metainfo fails { ProtoError } {
+    parse_metadata(raw, false)?
+}
+
+/// Parse only the authenticated BEP 9 info bytes. There is no outer
+/// dictionary on the wire, so multi-piece roots may still need BEP 52.
+pub fn parse_info_dict(info: [u8]) -> Metainfo fails { ProtoError } {
+    // Reserve the outer dictionary depth used when saving this magnet.
+    let cursor = Cursor {}
+    let value = read_value(info, mut cursor, 1)?
+    if cursor.pos != info.len() { fail .Metadata }
+    parse_fields(.Dict([]), value, info, true)?
+}
+
+/// A saved magnet may have some completed layers. Validate each supplied
+/// layer just as strictly as a .torrent while allowing absent roots.
+pub fn parse_magnet_metadata(raw: [u8]) -> Metainfo fails { ProtoError } {
+    parse_metadata(raw, true)?
+}
+
+priv fn parse_metadata(raw: [u8], partial: bool) -> Metainfo fails { ProtoError } {
     let (doc, span) = decode_document(raw)?
     let .Some((start, end)) = span else { fail .Metadata }
     let info = field(doc, b"info")?
+    parse_fields(doc, info, raw[start..end], partial)?
+}
+
+priv fn parse_fields(doc: BVal, info: BVal, bytes: [u8], partial: bool) -> Metainfo fails { ProtoError } {
     let name = component(as_bytes(field(info, b"name")?)?)?
     let size = natural(info, b"piece length")?
     if size == 0 || size > 4294967295u64 { fail .Metadata }
@@ -337,10 +360,9 @@ pub fn parse_torrent(raw: [u8]) -> Metainfo fails { ProtoError } {
         let tree = Layout { files: [], roots: [] }
         walk_tree(mut tree, field(info, b"file tree")?, "", size)?
         if v1 { merge_layout(mut layout, tree, size)? } else { layout = move tree }
-        layers = read_layers(doc, layout, size, v1)?
+        layers = read_layers(doc, layout, size, v1, partial)?
     } else if !v1 || has_key(info, b"file tree") { fail .Metadata }
 
-    let bytes = raw[start..end]
     let hash = if v1 && v2 {
         leech.core.InfoHash.Hybrid { v1: std.crypto.sha1(bytes), v2: std.crypto.sha256(bytes) }
     } else if v1 {

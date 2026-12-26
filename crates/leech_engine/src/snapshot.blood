@@ -14,7 +14,7 @@ priv fn empty_snapshot() -> leech.core.UiSnapshot {
 priv fn status(t: Torrent) -> leech.core.TransferStatus {
     if t.error.is_some() { return .Error }
     if t.paused { return .Paused }
-    if t.info.is_empty() { return .Metadata }
+    if t.info.is_empty() || !t.disk.fetch.files.is_empty() { return .Metadata }
     if t.checking > 0 { return .Checking }
     if t.disk.have.is_complete() { return .Seeding }
     if t.sequential { .Streaming } else { .Downloading }

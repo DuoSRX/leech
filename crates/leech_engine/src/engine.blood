@@ -142,7 +142,7 @@ pub fn Torrent.install(mut t: Torrent, move meta: leech.proto.Metainfo, info: [u
     if t.magnet_uri.is_some() { d.meta.web_seeds = t.disk.meta.web_seeds.clone() }
     t.disk = move d
     t.picker = move picker
-    t.checking = n
+    t.checking = if t.disk.fetch.files.is_empty() { n } else { 0 }
 }
 
 priv fn is_banned(t: Torrent, addr: std.sys.SocketAddr) -> bool { t.banned.contains(addr.ip()) }
@@ -238,6 +238,7 @@ priv fn forget_peer(mut t: Torrent, peer: u32) {
     release_solo(mut t, peer)
     t.cancels.retain { r => r.peer != peer }
     t.fetchers.retain { id => id != peer }
+    release_hash_request(mut t.disk.fetch, peer)
 }
 
 pub fn Torrent.verified(mut t: Torrent, piece: u32) {
@@ -427,6 +428,8 @@ priv fn Torrent.reset_connections(mut t: Torrent) {
     t.peers.clear()
     t.cancels.clear()
     t.fetchers.clear()
+    t.disk.fetch.flights.clear()
+    t.disk.fetch.next = 0
     for s in mut t.solo { s.owner = 0 }
     // The peers that would finish the partial pieces are gone, and nothing
     // else would ever return their share of the ring.
@@ -521,6 +524,7 @@ priv fn Torrent.command(mut t: Torrent, cmd: leech.core.UiCommand) fails { Engin
             t.done = 0
             t.checking = t.disk.have.piece_count()
             t.disk.have = leech.proto.Bitfield.new(t.checking)
+            if !t.disk.fetch.files.is_empty() { t.checking = 0 }
             t.solo.clear()
             for i in 0u32..t.checking {
                 t.picker.reset_piece(i)

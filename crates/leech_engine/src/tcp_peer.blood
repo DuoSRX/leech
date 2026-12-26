@@ -8,8 +8,8 @@ priv const IDLE_TIMEOUT: u64 = 600000
 priv const UPLOAD_TURN: u64 = 30000
 priv const MAX_WINDOW: u16 = 8
 
-// An info dictionary has at most 4 MiB, and each piece takes 20 bytes of it.
-// A longer bitfield can never turn out to be valid.
+// A v1 info dictionary has at most 4 MiB, including 20 bytes per piece.
+// A pure v2 bitfield is bounded by the frame limit until its file tree arrives.
 priv const MAX_EARLY_BITS: u64 = 26216
 
 @derive(Copy)
@@ -64,6 +64,8 @@ pub struct TcpPeerConn {
     priv meta_active: bool = false
     priv meta_since: u64 = 0
     priv meta_wanted: Vec<u32> = []
+    priv hash_wanted: Vec<HashRange> = []
+    priv hash_hold: u64 = 0
     priv pex: PexWindow = PexWindow {}
     priv pex_due: u64 = 0
     priv up: u64 = 0
@@ -247,12 +249,68 @@ priv fn TcpPeerConn.metadata(mut p: TcpPeerConn, mut t: Torrent, raw: [u8], now:
 }
 
 priv fn unpack_info(mut t: Torrent, info: [u8]) fails { EngineError } {
-    let doc = bytes(b"d4:info")
-    doc.push_bytes(info)
-    // Leave out `piece layers`. An empty dictionary would claim that a
-    // hybrid torrent has them, and then no hybrid magnet could start.
-    doc.push('e')
-    t.install(leech.proto.parse_torrent(doc) ?? fail EngineError.Protocol, info)?
+    t.install(leech.proto.parse_info_dict(info) ?? fail EngineError.Protocol, info)?
+}
+
+// At most one request per peer and eight per torrent. A refused or expired
+// range is immediately available to another peer, including while choked.
+priv fn TcpPeerConn.fetch_hashes(mut p: TcpPeerConn, mut f: LayerFetch, size: u32, now: u64) fails { EngineError } {
+    if f.files.is_empty() || now < p.hash_hold { return }
+    for a in f.flights {
+        if a.peer != p.id { continue }
+        if now - a.at <= METADATA_TIMEOUT { return }
+        release_hash_request(mut f, p.id)
+        p.hash_hold = now + METADATA_TIMEOUT
+        return
+    }
+    if f.flights.len() >= 8 { return }
+    while f.next < f.chunks.len() {
+        let slot = f.next
+        f.next += 1
+        if !f.chunks[slot].is_empty() || f.flights.any({ a => a.range.index.to_u64() / 512 == slot }) { continue }
+        let .Some(r) = hash_range(f, size, slot) else { fail .Protocol }
+        f.flights.push(HashFlight { range: r, peer: p.id, at: now })
+        p.queue(.HashRequest { pieces_root: r.root, base_layer: r.base, index: r.index,
+            length: r.length, proof_layers: r.proof })?
+        break
+    }
+}
+
+priv fn TcpPeerConn.receive_hashes(mut p: TcpPeerConn, mut t: Torrent, r: HashRange,
+    hashes: Vec<[u8; 32]>, now: u64) fails { EngineError }
+{
+    if !t.disk.fetch.flights.any({ a => a.peer == p.id && a.range == r }) {
+        // A late answer after a timeout is harmless.
+        if now < p.hash_hold { return }
+        fail .Protocol
+    }
+    release_hash_request(mut t.disk.fetch, p.id)
+    if hashes.is_empty() {
+        p.hash_hold = now + METADATA_TIMEOUT
+        return
+    }
+    accept_hashes(mut t.disk, r, hashes) ?? {
+        ban_peer(mut t, p.endpoint)
+        fail EngineError.Corrupt
+    }
+    if t.disk.fetch.files.is_empty() { t.checking = t.disk.have.piece_count() }
+}
+
+priv fn TcpPeerConn.serve_hashes(mut p: TcpPeerConn, d: DiskRing, mut rates: Traffic, now: u64) fails { EngineError } {
+    while !p.hash_wanted.is_empty() && p.tx.len() < 131072 {
+        let r = p.hash_wanted[0]
+        let layer = leech.proto.find_piece_layer(d.meta.piece_layers, r.root)
+        if layer is .Some(i) && leech.proto.piece_layer_index(d.meta.piece_length) == .Some(r.base) {
+            if d.meta.piece_layers[i].response(d.meta.piece_length, r.index, r.length, r.proof) is .Some(hashes) {
+                if !rates.upload.allow_n(now * 1000000, hashes.len() * 32) { break }
+                p.queue(hash_reply(r, move hashes))?
+                p.hash_wanted.drop_front(1)
+                continue
+            }
+        }
+        p.queue(hash_reject(r))?
+        p.hash_wanted.drop_front(1)
+    }
 }
 
 priv fn full_bits(n: u32) -> leech.proto.Bitfield {
@@ -272,7 +330,7 @@ priv fn TcpPeerConn.set_bits(mut p: TcpPeerConn, mut t: Torrent, raw: [u8]) fail
     if p.announced { fail .Protocol }
     p.announced = true
     if t.info.is_empty() {
-        if raw.len() > MAX_EARLY_BITS { fail .Protocol }
+        if t.hash.v1_bytes().is_some() && raw.len() > MAX_EARLY_BITS { fail .Protocol }
         p.waiting_bits = bytes(raw)
         return
     }
@@ -409,6 +467,16 @@ priv fn TcpPeerConn.message(mut p: TcpPeerConn, mut t: Torrent, msg: leech.proto
         .Interested => p.wants = true,
         .NotInterested => p.wants = false,
         .Request(b) => p.serve(t, b)?,
+        .HashRequest { pieces_root, base_layer, index, length, proof_layers } => {
+            let r = HashRange { root: pieces_root, base: base_layer, index: index, length: length, proof: proof_layers }
+            if p.hash_wanted.len() < 32 { p.hash_wanted.push(r) } else { p.queue(hash_reject(r))? }
+        },
+        .HashReject { pieces_root, base_layer, index, length, proof_layers } |
+        .Hashes { pieces_root, base_layer, index, length, proof_layers, .. } => {
+            let r = HashRange { root: pieces_root, base: base_layer, index: index, length: length, proof: proof_layers }
+            if msg is .Hashes { hashes, .. } { p.receive_hashes(mut t, r, hashes, now)? }
+            else { p.receive_hashes(mut t, r, [], now)? }
+        },
         .Cancel(b) => p.cancel_upload(b)?,
         .Reject(b) => {
             if !p.fast { fail .Protocol }
@@ -510,7 +578,7 @@ priv fn TcpPeerConn.choose(p: TcpPeerConn, mut t: Torrent, budget: u64) -> Optio
 priv fn TcpPeerConn.requests(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traffic, now: u64,
     mut budget: u64) fails { EngineError }
 {
-    if t.checking > 0 || t.info.is_empty() { return }
+    if t.checking > 0 || t.info.is_empty() || !t.disk.fetch.files.is_empty() { return }
     let want = !t.disk.have.is_complete() && p.have.count_have() > 0
     if want != p.interested {
         p.queue(if want { .Interested } else { .NotInterested })?
@@ -547,6 +615,7 @@ priv fn TcpPeerConn.drive(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traffic
     if t.private_swarm && t.gossip.contains(p.endpoint.addr) { fail .Closed }
     p.sync(mut t)?
     p.fetch_metadata(mut t, now)?
+    p.fetch_hashes(mut t.disk.fetch, t.disk.meta.piece_length, now)?
     let moot = Vec.new<leech.core.BlockSpec>()
     for r in t.cancels { if r.peer == p.id { moot.push(r.block) } }
     if !moot.is_empty() {
@@ -580,6 +649,7 @@ priv fn TcpPeerConn.drive(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traffic
         p.unchoked_at = now
     }
     p.serve_metadata(t, mut rates, now)?
+    p.serve_hashes(t.disk, mut rates, now)?
     while !p.uploads.is_empty() && p.tx.len() < 131072 {
         let b = p.uploads[0]
         if !rates.upload.allow_n(now * 1000000, b.length.to_u64()) { break }
@@ -591,7 +661,7 @@ priv fn TcpPeerConn.drive(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traffic
     }
     p.requests(mut t, mut rates, now, mut budget)?
     // A keepalive every two minutes is not a reason to hold a place.
-    if p.interested || p.wants || t.info.is_empty() { p.useful = now }
+    if p.interested || p.wants || t.info.is_empty() || !t.disk.fetch.files.is_empty() { p.useful = now }
     if now - p.useful > IDLE_TIMEOUT { fail .Closed }
     if p.tx.len() == 0 && now - p.last_tx >= 90000 { p.queue(.KeepAlive)? }
 }
@@ -654,9 +724,12 @@ priv fn process_peer(mut p: TcpPeerConn, mut e: SwarmEngine, data: [u8], port: u
     let bare = e.torrents[i].info.is_empty()
     let have = e.torrents[i].disk.have.count_have()
     let uploaded = e.torrents[i].uploaded
+    let layers = e.torrents[i].disk.meta.piece_layers.len()
+    let chunks = e.torrents[i].disk.fetch.received
     // A later frame can fail after a piece or metadata was already accepted.
     defer {
-        if e.torrents[i].paused ||
+        if e.torrents[i].paused || e.torrents[i].disk.meta.piece_layers.len() != layers ||
+            e.torrents[i].disk.fetch.received != chunks ||
             e.torrents[i].disk.have.count_have() != have || e.torrents[i].uploaded != uploaded {
             e.dirty = true
         }

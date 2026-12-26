@@ -50,3 +50,145 @@ pub fn verify_piece_v2(piece_data: [u8], piece_length: u32, expected_root: [u8; 
     piece_data.len() > 0 && piece_data.len() <= piece_length.to_u64() &&
         compute_merkle_root_v2(piece_data, piece_length) == expected_root
 }
+
+pub fn piece_layer_index(piece_length: u32) -> Option<u32> {
+    if piece_length < leech.core.BLOCK_LEN || (piece_length & (piece_length - 1)) != 0 { return .None }
+    .Some((piece_length / leech.core.BLOCK_LEN).trailing_zeros())
+}
+
+/// Zero for an empty file or a count that cannot be addressed on the wire.
+pub fn piece_layer_count(file_length: u64, piece_length: u32) -> u32 {
+    if file_length == 0 || piece_length == 0 { return 0 }
+    let n = 1 + (file_length - 1) / piece_length.to_u64()
+    if n > 4294967295 { 0 } else { n.to_u32() }
+}
+
+// The last uncle is one level below the root. This includes the layers
+// implicit in a request spanning more than two pieces.
+pub fn piece_proof_layers(count: u32) -> u32 {
+    if count < 2 { return 0 }
+    31 - (count - 1).leading_zeros()
+}
+
+priv fn zero_hash(layer: u32) -> [u8; 32] {
+    let pad = [0u8; 32]
+    for _ in 0u32..layer { pad = parent_hash(pad, pad) }
+    pad
+}
+
+// Compute a sibling subtree without allocating its padded width. Even an
+// entirely absent subtree has a well-defined hash at its own height.
+priv fn subtree(hashes: [[u8; 32]], start: u64, width: u64, pad: [u8; 32]) -> [u8; 32] {
+    if start >= hashes.len() {
+        let h = pad
+        for _ in 0u64..width.trailing_zeros() { h = parent_hash(h, h) }
+        return h
+    }
+    if width == 1 { return hashes[start] }
+    let half = width / 2
+    parent_hash(subtree(hashes, start, half, pad), subtree(hashes, start + half, half, pad))
+}
+
+pub fn merkle_root_from_piece_hashes(piece_hashes: [[u8; 32]], piece_length: u32) -> [u8; 32] {
+    let .Some(base) = piece_layer_index(piece_length) else { return [0u8; 32] }
+    let width = 1u64
+    while width < piece_hashes.len() { width *= 2 }
+    subtree(piece_hashes, 0, width, zero_hash(base))
+}
+
+priv fn response_size(count: u32, index: u32, length: u32, proof: u32) -> Option<u64> {
+    if index >= count || proof > piece_proof_layers(count) { return .None }
+    // The minimum request is two hashes. A one-piece file already has
+    // its root in the info dictionary and needs no proof.
+    let width = 2u64 << piece_proof_layers(count).to_u8()
+    if index.to_u64() + length.to_u64() > width { return .None }
+    hash_count(0, index, length, proof)
+}
+
+// Keep the upper part of large trees when verifying a layer. A request
+// for two hashes should never make a seeder re-hash an entire large file.
+pub fn PieceLayer.checked(root: [u8; 32], move hashes: Vec<[u8; 32]>, piece_length: u32) -> Option<PieceLayer> {
+    let .Some(base) = piece_layer_index(piece_length) else { return .None }
+    if hashes.len() < 2 { return .None }
+    let upper = Vec.new<[u8; 32]>()
+    if hashes.len() <= 512 {
+        if merkle_root_from_piece_hashes(hashes, piece_length) != root { return .None }
+    } else {
+        let pad = zero_hash(base)
+        let groups = 2u64
+        while groups * 512 < hashes.len() { groups *= 2 }
+        upper = Vec.filled(groups * 2, [0u8; 32])
+        for i in 0u64..groups { upper[groups + i] = subtree(hashes, i * 512, 512, pad) }
+        let i = groups
+        while i > 1 {
+            i -= 1
+            upper[i] = parent_hash(upper[2 * i], upper[2 * i + 1])
+        }
+        if upper[1] != root { return .None }
+    }
+    .Some(PieceLayer { root: root, hashes: move hashes, upper: move upper })
+}
+
+pub fn PieceLayer.response(layer: PieceLayer, piece_length: u32, index: u32,
+    length: u32, proof_layers: u32) -> Option<Vec<[u8; 32]>>
+{
+    build_response(layer.hashes, piece_length, index, length, proof_layers, layer.upper)
+}
+
+pub fn build_piece_layer_response(piece_hashes: [[u8; 32]], piece_length: u32, index: u32,
+    length: u32, proof_layers: u32) -> Option<Vec<[u8; 32]>>
+{
+    build_response(piece_hashes, piece_length, index, length, proof_layers, [])
+}
+
+priv fn build_response(piece_hashes: [[u8; 32]], piece_length: u32, index: u32,
+    length: u32, proof_layers: u32, upper: [[u8; 32]]) -> Option<Vec<[u8; 32]>>
+{
+    let .Some(base) = piece_layer_index(piece_length) else { return .None }
+    if piece_hashes.len() > 4294967295 { return .None }
+    let .Some(n) = response_size(piece_hashes.len().to_u32(), index, length, proof_layers) else { return .None }
+    let pad = zero_hash(base)
+    let out = Vec.with_capacity<[u8; 32]>(n)
+    let start = index.to_u64()
+    let width = length.to_u64()
+    for i in start..(start + width) { out.push(if i < piece_hashes.len() { piece_hashes[i] } else { pad }) }
+    while out.len() < n {
+        let sibling = start ^ width
+        if width >= 512 && !upper.is_empty() {
+            let row = (upper.len() / 2) / (width / 512)
+            out.push(upper[row + sibling / width])
+        } else { out.push(subtree(piece_hashes, sibling, width, pad)) }
+        start -= start & width
+        width *= 2
+    }
+    .Some(move out)
+}
+
+pub fn verify_piece_layer_response(pieces_root: [u8; 32], file_length: u64, piece_length: u32,
+    base_layer: u32, index: u32, length: u32, proof_layers: u32, hashes: [[u8; 32]]) -> Option<Vec<[u8; 32]>>
+{
+    if piece_layer_index(piece_length) != .Some(base_layer) { return .None }
+    let count = piece_layer_count(file_length, piece_length)
+    let .Some(n) = response_size(count, index, length, proof_layers) else { return .None }
+    if hashes.len() != n { return .None }
+    let pad = zero_hash(base_layer)
+    let width = length.to_u64()
+    let real = Vec.with_capacity<[u8; 32]>(width)
+    for i in 0u64..width {
+        if i < (count - index).to_u64() { real.push(hashes[i]) }
+        else if hashes[i] != pad { return .None }
+    }
+    let h = if count == 1 { hashes[0] } else { subtree(hashes, 0, width, pad) }
+    let pos = index.to_u64() / width
+    for i in width..n {
+        // Do not accept a nonzero subtree beyond EOF, even if the sender
+        // authored a matching root in the info dictionary.
+        if (pos ^ 1) * width >= count.to_u64() &&
+            hashes[i] != zero_hash(base_layer + width.trailing_zeros().to_u32()) { return .None }
+        h = if pos % 2 == 0 { parent_hash(h, hashes[i]) } else { parent_hash(hashes[i], h) }
+        pos /= 2
+        width *= 2
+    }
+    if width < count.to_u64() || h != pieces_root { return .None }
+    .Some(move real)
+}
