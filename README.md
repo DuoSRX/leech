@@ -104,3 +104,5 @@ Measured on macOS `arm64` (`--release`) against real public swarms; every downlo
 Leech is written in [Blood](https://blood-lang.org/) with zero `unsafe` and zero garbage collection — from the bencode and BEP 52 Merkle verifiers to the µTP congestion controller, bounded disk ring buffer, and GPU-rendered UI. The UI layer compiles untouched to both native macOS and `wasm32-unknown-unknown`.
 
 See [Inside Leech](docs/architecture.md) for the workspace architecture, protocol verification notes, and roadmap, or [CONVENTIONS.md](CONVENTIONS.md) for build and test commands.
+
+[MIT License](LICENSE)
