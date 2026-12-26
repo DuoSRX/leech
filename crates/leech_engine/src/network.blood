@@ -450,7 +450,8 @@ pub fn SwarmEngine.step(mut e: SwarmEngine, mut net: Network, wait_ms: u64 = 5)
         if !e.torrents[i].private_swarm && now >= e.torrents[i].dht_due &&
             e.dht.search.is_none() && e.dht.routing_table_node_count() > 0 {
             e.dht.lookup(net.socket, hash, net.port, now) ?? ()
-            e.torrents[i].dht_due = now + 600000
+            let starved = e.torrents[i].peers.len() < 5 && !e.torrents[i].disk.have.is_complete()
+            e.torrents[i].dht_due = now + if starved { 20000 } else { 600000 }
         }
         if e.torrents[i].checking > 0 || e.torrents[i].candidates.is_empty() ||
             net.links.len() >= net.capacity(e) { continue }

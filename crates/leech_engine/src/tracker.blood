@@ -87,7 +87,9 @@ pub fn http_announce(base: str, a: Announce, allow_private: bool = false) -> Tra
         .with_timeout(http.ClientTimeout { connect_ms: 4000, total_ms: 8000 })
     provide { http.DnsLookup, http.ClientFetch(cfg) } {
         let res = http.Client.execute(req) ?? fail EngineError.Io
-        if res.status != 200 { fail .Protocol }
+        if res.status != 200 {
+            return TrackerReply { failure: .Some("HTTP ${res.status}"), interval: 60 }
+        }
         parse_tracker(res.body)?
     }
 }
@@ -188,11 +190,25 @@ priv fn bare_host(host: str) -> str {
 
 priv fn resolve_addr(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { EngineError } {
     let ips = std.sys.Dns.resolve(bare_host(host)) ?? fail EngineError.Io
+    let fallback: Option<std.sys.SocketAddr> = .None
     for ip in ips {
         let value = std.sys.IpAddr.parse(ip) ?? continue
-        return std.sys.SocketAddr.from_ip(value, port)
+        let addr = std.sys.SocketAddr.from_ip(value, port)
+        if addr.is_v4() { return addr }
+        if fallback.is_none() { fallback = .Some(addr) }
     }
-    fail .Io
+    fallback ?? fail EngineError.Io
+}
+
+priv fn resolve_addrs_v4(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    let out = Vec.new<std.sys.SocketAddr>()
+    let ips = std.sys.Dns.resolve(bare_host(host)) ?? return out
+    for ip in ips {
+        let value = std.sys.IpAddr.parse(ip) ?? continue
+        let addr = std.sys.SocketAddr.from_ip(value, port)
+        if addr.is_v4() { out.push(addr) }
+    }
+    out
 }
 
 priv fn announce(url: str, a: Announce, stop: std.tasks.CancelSource) -> TrackerReply

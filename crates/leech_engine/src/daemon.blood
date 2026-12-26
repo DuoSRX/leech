@@ -415,14 +415,33 @@ pub fn serve_daemon(listener: std.os.Fd, handle: EngineHandle, config: DaemonCon
     serve_metered(listener, handle, config, meter)?
 }
 
+pub const DEFAULT_DHT_BOOTSTRAP: [str; 4] = [
+    "router.bittorrent.com:6881",
+    "dht.transmissionbt.com:6881",
+    "router.utorrent.com:6881",
+    "dht.libtorrent.org:25401",
+]
+
 pub fn run_swarm(move engine: SwarmEngine, config: DaemonConfig, handle: EngineHandle)
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random,
         std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { EngineError }
 {
     defer handle.shutdown()
-    for host in config.bootstrap {
-        let url = http.parse_url("http://${host}") ?? fail EngineError.Protocol
-        engine.bootstrap(resolve_addr(url.host, url.port) ?? continue)
+    if !config.bootstrap.is_empty() {
+        for host in config.bootstrap {
+            let url = http.parse_url("http://${host}") ?? fail EngineError.Protocol
+            let v4s = resolve_addrs_v4(url.host, url.port)
+            if !v4s.is_empty() {
+                for addr in v4s { engine.bootstrap(addr) }
+            } else {
+                engine.bootstrap(resolve_addr(url.host, url.port) ?? continue)
+            }
+        }
+    } else if !is_loopback(std.sys.SocketAddr.from_ip(config.peer_ip, 1)) {
+        for host in DEFAULT_DHT_BOOTSTRAP {
+            let url = http.parse_url("http://${host}") ?? continue
+            for addr in resolve_addrs_v4(url.host, url.port) { engine.bootstrap(addr) }
+        }
     }
     engine.run(std.sys.SocketAddr.from_ip(config.peer_ip, config.peer_port), handle)?
 }

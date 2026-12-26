@@ -240,12 +240,12 @@ pub fn Dht.advance(mut d: Dht, fd: std.os.Fd, now: u64)
     let .Some(hash) = d.search else { return }
     let busy = 0u64
     for p in d.pending { if p.query == "get_peers" && p.target == hash { busy += 1 } }
-    if busy == 0 && (d.candidates.is_empty() || d.visited.len() >= 32) {
+    if busy == 0 && (d.candidates.is_empty() || d.visited.len() >= 96) {
         d.search = .None
         return
     }
     nearest(mut d.candidates, hash)
-    while busy < 3 && d.visited.len() < 32 && !d.candidates.is_empty() {
+    while busy < 6 && d.visited.len() < 96 && !d.candidates.is_empty() {
         let node = d.candidates[0]
         d.candidates.drop_front(1)
         if d.visited.contains(node.addr) || node.id == d.id { continue }
@@ -354,7 +354,7 @@ pub fn Dht.ingest(mut d: Dht, fd: std.os.Fd, addr: std.sys.SocketAddr, raw: [u8]
                         for c in row { if c.id == node.id || c.addr == node.addr { known = true } }
                     }
                     for q in d.pending { if q.addr == node.addr { known = true } }
-                    if !known && d.pending.len() < 16 { d.query(fd, node.addr, "ping", d.id, b"", now) ?? () }
+                    if !known && d.pending.len() < 32 { d.query(fd, node.addr, "ping", d.id, b"", now) ?? () }
                 } else if d.search == .Some(p.target) { d.consider(node, p.target) }
             }
         }
