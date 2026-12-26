@@ -3,6 +3,7 @@ namespace leech.engine
 pub struct DaemonConfig {
     pub auth_token: Option<str> = .None
     pub web_dir: Option<str> = .None
+    pub state_file: Option<str> = .None
     pub save_dir: str = "Downloads"
     pub listen_ip: std.sys.IpAddr = loopback_ip()
     pub port: u16 = 8080
@@ -20,6 +21,7 @@ pub fn DaemonConfig.parse(args: [str]) -> DaemonConfig fails { EngineError } {
         match args[i] {
             "--web-dir" => config.web_dir = .Some(value.clone()),
             "--auth-token" => config.auth_token = .Some(value.clone()),
+            "--state-file" => config.state_file = .Some(value.clone()),
             "--save-dir" => config.save_dir = value.clone(),
             "--bind" => config.listen_ip = std.sys.IpAddr.parse(value) ?? fail EngineError.Range,
             "--peer-bind" => config.peer_ip = std.sys.IpAddr.parse(value) ?? fail EngineError.Range,
@@ -281,9 +283,10 @@ priv fn loopback_ip() -> std.sys.IpAddr { std.sys.SocketAddr.localhost(0).ip() }
 
 priv fn daemon_swarm(config: DaemonConfig, handle: EngineHandle)
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random,
-        std.sys.TlsRoots, std.tasks.Tasks } fails { EngineError }
+        std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { EngineError }
 {
     let engine = SwarmEngine.new(config.save_dir)?
+    engine.start_session(config.state_file)
     let found = false
     for host in config.bootstrap {
         let url = http.parse_url("http://${host}") ?? fail EngineError.Protocol
@@ -297,7 +300,7 @@ priv fn daemon_swarm(config: DaemonConfig, handle: EngineHandle)
 
 pub fn run_daemon(config: DaemonConfig)
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random,
-        std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } fails { EngineError }
+        std.sys.TlsRoots, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks } fails { EngineError }
 {
     let signals = std.sys.Signals.open([.Int, .Term]) ?? fail EngineError.Io
     defer { signals.close() ?? () }

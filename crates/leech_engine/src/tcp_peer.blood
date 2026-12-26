@@ -585,7 +585,7 @@ priv fn TcpPeerConn.drive(mut p: TcpPeerConn, mut t: Torrent, mut rates: Traffic
         if !rates.upload.allow_n(now * 1000000, b.length.to_u64()) { break }
         let data = t.disk.read_block(b)?
         p.queue(.Piece { piece: b.piece, offset: b.offset, data: move data })?
-        t.uploaded += b.length.to_u64()
+        t.uploaded = t.uploaded.saturating_add(b.length.to_u64())
         p.up += b.length.to_u64()
         p.uploads.drop_front(1)
     }
@@ -652,10 +652,26 @@ priv fn process_peer(mut p: TcpPeerConn, mut e: SwarmEngine, data: [u8], port: u
     if e.torrents[i].generation != p.generation || e.torrents[i].paused { fail .Closed }
     let msgs = p.frames.feed(data[pos..data.len()]) ?? fail EngineError.Protocol
     let bare = e.torrents[i].info.is_empty()
-    for msg in msgs { p.message(mut e.torrents[i], msg, now)? }
-    if bare && !e.torrents[i].info.is_empty() && files_clash(e, e.torrents[i]) {
-        e.torrents[i].disputed = true
-        stop_with_error(mut e.torrents[i], "Another transfer already uses these files")
+    let have = e.torrents[i].disk.have.count_have()
+    let uploaded = e.torrents[i].uploaded
+    // A later frame can fail after a piece or metadata was already accepted.
+    defer {
+        if e.torrents[i].paused ||
+            e.torrents[i].disk.have.count_have() != have || e.torrents[i].uploaded != uploaded {
+            e.dirty = true
+        }
+    }
+    for msg in msgs {
+        p.message(mut e.torrents[i], msg, now)?
+        if bare && !e.torrents[i].info.is_empty() {
+            e.dirty = true
+            bare = false
+            if files_clash(e, e.torrents[i]) {
+                e.torrents[i].disputed = true
+                stop_with_error(mut e.torrents[i], "Another transfer already uses these files")
+                fail .Closed
+            }
+        }
     }
     p.drive(mut e.torrents[i], mut e.rates, now, mut budget)?
     let row = peer_view(mut p, e.torrents[i], now)

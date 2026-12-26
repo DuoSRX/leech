@@ -38,6 +38,10 @@ pub struct Torrent {
     hash: leech.core.InfoHash
     key: str
     info: Vec<u8> = []
+    magnet_uri: Option<str> = .None
+    // Retain outer .torrent fields without keeping a second copy of info.
+    torrent_prefix: Vec<u8> = []
+    torrent_suffix: Vec<u8> = []
     disk: DiskRing
     picker: leech.proto.Picker
     priorities: Vec<leech.core.FilePriority> = []
@@ -79,7 +83,7 @@ pub struct Torrent {
     dht_due: u64 = 0
 }
 
-priv fn Torrent.add_tracker(mut t: Torrent, url: str) {
+priv fn add_tracker(mut t: Torrent, url: str) {
     if t.trackers.len() >= 32 { return }
     for entry in t.trackers { if entry.view_data.url == url { return } }
     t.trackers.push(TrackerState { view_data: leech.core.TrackerView { url: url.clone(),
@@ -134,7 +138,8 @@ pub fn Torrent.install(mut t: Torrent, move meta: leech.proto.Metainfo, info: [u
         if skip { let _ = picker.set_file_priority(file.index, .Skip) }
         t.priorities.push(if skip { .Skip } else { .Normal })
     }
-    for tier in d.meta.trackers { for url in tier.urls { t.add_tracker(url) } }
+    for tier in d.meta.trackers { for url in tier.urls { add_tracker(mut t, url) } }
+    if t.magnet_uri.is_some() { d.meta.web_seeds = t.disk.meta.web_seeds.clone() }
     t.disk = move d
     t.picker = move picker
     t.checking = n
@@ -291,6 +296,9 @@ pub struct SwarmEngine {
     priv port: u16 = 0
     priv farewells: Vec<TrackerJob> = []
     priv hashing: bool = false
+    priv dirty: bool = false
+    priv state_file: Option<str> = .None
+    priv autosave: bool = false
 }
 
 pub fn SwarmEngine.new(root: str) -> SwarmEngine needs { std.sys.Random } fails { EngineError } {
@@ -328,6 +336,7 @@ priv fn claimed_paths(t: Torrent) -> Vec<str> {
 // data, and a hostile torrent could do so on purpose.
 priv fn files_clash(e: SwarmEngine, t: Torrent) -> bool {
     let mine = claimed_paths(t)
+    if e.state_file is .Some(path) && mine.contains(file_key(std.path.normalize(path))) { return true }
     mine.sort_unstable()
     for other in e.torrents {
         if other.key == t.key || other.disputed { continue }
@@ -343,10 +352,9 @@ priv fn files_clash(e: SwarmEngine, t: Torrent) -> bool {
 }
 
 priv fn SwarmEngine.insert(mut e: SwarmEngine, move t: Torrent) fails { EngineError } {
-    if e.find(t.hash.announce_hash()).is_some() { fail .Protocol }
     // A v2 magnet and the hybrid torrent it names have different announce
     // hashes, but one key.
-    for other in e.torrents { if other.key == t.key { fail .Protocol } }
+    if e.contains_hash(t.hash) { fail .Protocol }
     if files_clash(e, t) { fail .BadPath }
     // Never reuse a generation. A connection that outlives a removed torrent
     // must not pass for a member of one that is added again under its hash.
@@ -354,28 +362,46 @@ priv fn SwarmEngine.insert(mut e: SwarmEngine, move t: Torrent) fails { EngineEr
     t.generation = e.epoch * 4294967296
     e.selected = t.key.clone()
     e.torrents.push(move t)
+    e.dirty = true
 }
 
-pub fn SwarmEngine.add_torrent(mut e: SwarmEngine, raw: [u8], root: str, sequential: bool)
+@derive(Copy)
+pub enum DuplicatePolicy { Reject, KeepExisting }
+
+priv fn SwarmEngine.contains_hash(e: SwarmEngine, hash: leech.core.InfoHash) -> bool {
+    let key = hash.to_hex()
+    for t in e.torrents {
+        if t.key == key || t.hash.announce_hash() == hash.announce_hash() { return true }
+    }
+    false
+}
+
+pub fn SwarmEngine.add_torrent(mut e: SwarmEngine, raw: [u8], root: str, sequential: bool, duplicates: DuplicatePolicy = .Reject)
     -> leech.core.InfoHash fails { EngineError }
 {
     let meta = leech.proto.parse_torrent(raw) ?? fail EngineError.Protocol
     let (start, end) = leech.proto.extract_info_span(raw) ?? fail EngineError.Protocol
     let hash = meta.info_hash
+    if duplicates is .KeepExisting && e.contains_hash(hash) { return hash }
     let t = Torrent.empty(hash, meta.name, root, sequential)?
     t.install(move meta, raw[start..end])?
+    t.torrent_prefix = bytes(raw[0..start])
+    t.torrent_suffix = bytes(raw[end..raw.len()])
     e.insert(move t)?
     hash
 }
 
-pub fn SwarmEngine.add_magnet(mut e: SwarmEngine, uri: str, root: str, sequential: bool)
+pub fn SwarmEngine.add_magnet(mut e: SwarmEngine, uri: str, root: str, sequential: bool, duplicates: DuplicatePolicy = .Reject)
     -> leech.core.InfoHash fails { EngineError }
 {
     let m = leech.proto.parse_magnet(uri) ?? fail EngineError.Protocol
     let hash = m.info_hash
+    if duplicates is .KeepExisting && e.contains_hash(hash) { return hash }
     let t = Torrent.empty(hash, m.display_name.unwrap_or(hash.to_hex()), root, sequential)?
+    t.magnet_uri = .Some(uri.clone())
+    t.disk.meta.web_seeds = move m.web_seeds
     t.selection = move m.selected_files
-    for url in m.trackers { t.add_tracker(url) }
+    for url in m.trackers { add_tracker(mut t, url) }
     e.insert(move t)?
     // Explicit numeric peer hints allow private or trackerless magnets.
     for part in std.text.split(uri, "&") {
@@ -437,6 +463,7 @@ pub fn SwarmEngine.apply(mut e: SwarmEngine, cmd: leech.core.UiCommand)
             return
         },
         .SetFlowPreset { preset } => {
+            e.dirty = true
             e.preset = preset
             e.rates = traffic(preset)
             for t in mut e.torrents { t.reset_connections() }
@@ -472,6 +499,7 @@ pub fn SwarmEngine.apply(mut e: SwarmEngine, cmd: leech.core.UiCommand)
             }
             e.torrents[i].command(cmd)?
         }
+        e.dirty = true
         return
     }
     fail .Range
@@ -621,6 +649,7 @@ priv fn SwarmEngine.reactor(mut e: SwarmEngine, mut net: Network, handle: Engine
     fails { EngineError }
 {
     let publish = 0u64
+    let save_at = std.sys.Clock.now() / 1000000 + SAVE_INTERVAL_MS
     while !handle.stop.is_cancelled() {
         for _ in 0u64..32u64 {
             let .Ok(cmd) = handle.commands.try_recv() else { break }
@@ -630,12 +659,16 @@ priv fn SwarmEngine.reactor(mut e: SwarmEngine, mut net: Network, handle: Engine
         e.step(mut net)?
         let now = std.sys.Clock.now() / 1000000
         schedule_announces(mut e, jobs, results, net.port(), now)
+        save_if_due(mut e, now, mut save_at)
         if now >= publish {
             let snapshot = e.snapshot(now)
             std.sync.Shared.with_mutex(handle.latest) { mut frame => frame = move snapshot }
             publish = now + 250
         }
     }
+    // Include commands accepted just before the window closed.
+    while handle.commands.try_recv() is .Ok(cmd) { e.apply(cmd) ?? continue }
+    flush_session(mut e)?
 }
 
 pub fn SwarmEngine.run(mut e: SwarmEngine, addr: std.sys.SocketAddr, handle: EngineHandle)

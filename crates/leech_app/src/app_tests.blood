@@ -306,3 +306,52 @@ test "CPU use is in tenths of a percent of one core" {
     assert cpu_tenths(8000000000, 1000000000) == 8000
     assert cpu_tenths(18446744073709551615, 1) == 65535
 }
+
+test "session flags apply only to live desktop and daemon modes" {
+    assert parse_options([])?.config.state_file == .Some(std.path.join("Downloads", ".leech-session.json"))
+    assert parse_options(["--daemon", "--save-dir", "here"])?.config.state_file == .Some(std.path.join("here", ".leech-session.json"))
+    assert parse_options(["--state-file", "custom", "--daemon"])?.config.state_file == .Some("custom")
+    assert parse_options(["--no-resume", "--state-file", "custom"])?.config.state_file.is_none()
+    assert parse_options(["--daemon", "--no-resume"])?.config.state_file.is_none()
+    assert parse_options(["--mock"])?.config.state_file.is_none()
+    assert parse_options(["--record-demo", "frames"])?.config.state_file.is_none()
+    assert parse_options(["--headless-render", "frame.png"])?.config.state_file.is_none()
+    assert parse_options(["--download", "a.torrent", "--out", "dir", "--state-file", "custom"])?.config.state_file.is_none()
+    assert complaint(["--state-file", "--daemon"]) == "--state-file needs a value"
+}
+
+test "session shutdown drains commands and startup keeps restored duplicates" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let o = parse_options(["--daemon", "--save-dir", dir.path(), "--add", leech.ui.SAMPLE_MAGNET, "--sequential"])?
+        let handle = leech.engine.EngineHandle.new()
+        defer handle.close()
+        handle.dispatch(.SetFlowPreset { preset: .Stealth })?
+        handle.shutdown()
+        swarm(configured(o)?, o.config, handle)?
+        let again = parse_options(["--save-dir", dir.path(), "--torrent", leech.ui.SAMPLE_MAGNET])?
+        let engine = configured(again)?
+        let snap = engine.snapshot(1)
+        assert snap.torrents.len() == 1 && snap.torrents[0].sequential_enabled && snap.flow_preset is .Stealth
+        let clean = configured(parse_options(["--save-dir", dir.path(), "--no-resume"])?)?
+        assert clean.snapshot(1).torrents.is_empty()
+    }
+}
+
+test "session startup warns and preserves a truncated file through shutdown" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("broken.json")?
+        std.sys.Fs.write(path, b"{\"version\":")?
+        let o = parse_options(["--save-dir", dir.path(), "--state-file", path.clone(), "--add", leech.ui.SAMPLE_MAGNET])?
+        let engine = configured(o)?
+        assert engine.snapshot(1).torrents.len() == 1
+        let handle = leech.engine.EngineHandle.new()
+        defer handle.close()
+        handle.shutdown()
+        swarm(move engine, o.config, handle)?
+        assert std.sys.Fs.read_text(path)? == "{\"version\":"
+    }
+}

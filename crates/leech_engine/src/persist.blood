@@ -1,0 +1,246 @@
+namespace leech.engine
+
+priv const SESSION_LIMIT: u64 = 67108864
+priv const SAVE_INTERVAL_MS: u64 = 5000
+
+@derive(std.Json)
+pub struct SessionState {
+    pub version: u32 = 1
+    pub flow_preset: leech.core.FlowPreset
+    pub selected: Option<str>
+    pub torrents: Vec<PersistedTorrent>
+}
+
+@derive(std.Json)
+pub struct PersistedTorrent {
+    pub info_hash: str
+    pub name: str
+    pub save_dir: str
+    pub magnet_uri: Option<str>
+    pub raw_torrent_b64: Option<str>
+    pub paused: bool
+    pub sequential: bool
+    pub playhead: u32
+    pub priorities: Vec<leech.core.FilePriority>
+    pub verified_bitfield_b64: str
+    pub uploaded_bytes: u64
+    pub done_bytes: u64
+    pub trackers: Vec<str>
+    // A shutdown during the initial scan must not turn unchecked data into holes.
+    pub checking: bool = false
+    pub disputed: bool = false
+}
+
+// BEP 9 supplies the exact info dictionary. Keep its original encoding and
+// include any out-of-band BEP 52 layers without changing the info hash.
+priv fn Torrent.saved_metadata(t: Torrent) -> Option<str> {
+    if t.info.is_empty() { return .None }
+    if !t.torrent_prefix.is_empty() {
+        let raw = t.torrent_prefix.clone()
+        raw.push_bytes(t.info)
+        raw.push_bytes(t.torrent_suffix)
+        return .Some(std.enc.base64_str(raw, .Standard))
+    }
+    let doc = bytes(b"d4:info")
+    doc.push_bytes(t.info)
+    if !t.disk.meta.piece_layers.is_empty() {
+        doc.push_bytes(b"12:piece layersd")
+        for layer in t.disk.meta.piece_layers {
+            doc.push_bytes(b"32:")
+            doc.push_bytes(layer.root)
+            doc.push_u64(layer.hashes.len() * 32)
+            doc.push(':')
+            for hash in layer.hashes { doc.push_bytes(hash) }
+        }
+        doc.push('e')
+    }
+    doc.push('e')
+    .Some(std.enc.base64_str(doc, .Standard))
+}
+
+pub fn SwarmEngine.export_session(e: SwarmEngine) -> SessionState {
+    let state = SessionState { flow_preset: e.preset, selected: .None, torrents: [] }
+    if e.selected != "" { state.selected = .Some(e.selected.clone()) }
+    for t in e.torrents {
+        let urls = Vec.new<str>()
+        for tr in t.trackers { urls.push(tr.view_data.url.clone()) }
+        state.torrents.push(PersistedTorrent {
+            info_hash: t.key.clone(), name: t.disk.meta.name.clone(), save_dir: t.disk.root.clone(),
+            magnet_uri: t.magnet_uri.clone(), raw_torrent_b64: t.saved_metadata(),
+            paused: t.paused, sequential: t.sequential, playhead: t.playhead, priorities: t.priorities.clone(),
+            verified_bitfield_b64: std.enc.base64_str(t.disk.have.to_wire(), .Standard),
+            uploaded_bytes: t.uploaded, done_bytes: t.done, trackers: move urls,
+            checking: t.checking > 0, disputed: t.disputed })
+    }
+    state
+}
+
+pub fn SwarmEngine.save_session(e: SwarmEngine, path: str) needs { std.sys.Fs } fails { EngineError } {
+    let json = std.json.encode(e.export_session())
+    if json.len() > SESSION_LIMIT { fail .Range }
+    if std.path.parent_view(path) is .Some(dir) && dir != "" {
+        std.sys.Fs.make_dir_all(dir) ?? fail EngineError.Io
+    }
+    // Blood 0.0.19's Fs.write_atomic uses 0644. Use its mode-aware staging
+    // primitive so private tracker credentials are never visible in a temp file.
+    let file = std.sys.AtomicFile.create(path, 384) ?? fail EngineError.Io
+    file.write_all(std.bytes.of_str(json)) ?? {
+        file.abort()
+        fail EngineError.Io
+    }
+    file.commit() ?? fail EngineError.Io
+}
+
+priv fn read_session(path: str) -> Option<SessionState> needs { std.sys.Fs } fails { EngineError } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => fail EngineError.Io,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail EngineError.Io
+    if !(st.kind is .File) || st.len > SESSION_LIMIT { fail .Range }
+    let raw = std.sys.Fs.read_exact_at(fd, 0, st.len) ?? fail EngineError.Io
+    let json = std.text.from_utf8_slice(raw) ?? fail EngineError.Corrupt
+    let state = std.json.decode<SessionState>(json) ?? fail EngineError.Corrupt
+    if state.version != 1 { fail .Protocol }
+    .Some(move state)
+}
+
+// A session in Downloads cannot grant itself access to arbitrary host paths.
+priv fn validate_save_dir(root: str, path: str) needs { std.sys.Fs } fails { EngineError } {
+    if path == "" || std.path.is_abs(root) != std.path.is_abs(path) { fail .BadPath }
+    for part in std.text.split(path, "/") { if part == ".." { fail .BadPath } }
+    let base = std.path.normalize(root)
+    let dir = std.path.normalize(path)
+    if base != dir {
+        let relative = std.path.relative(base, dir)
+        if std.path.normalize(checked_path(base, relative)?) != dir { fail .BadPath }
+    }
+    try {
+        let st = std.sys.Fs.lstat(base)?
+        if !(st.kind is .Dir) { fail EngineError.BadPath }
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        std.sys.IoError { .. } => fail EngineError.Io,
+        _ => ?,
+    }
+}
+
+priv fn DiskRing.intact(d: DiskRing, have: leech.proto.Bitfield) -> bool needs { std.sys.Fs } {
+    let size = d.meta.piece_length.to_u64()
+    for f in d.meta.files {
+        if f.is_padding || f.length == 0 { continue }
+        for i in (f.offset / size)..((f.offset + f.length + size - 1) / size) {
+            if !have.has(i.to_u32()) { continue }
+            let path = checked_path(d.root, f.path) ?? return false
+            let st = std.sys.Fs.lstat(path) ?? return false
+            if !(st.kind is .File) || st.len < f.length { return false }
+            break
+        }
+    }
+    true
+}
+
+priv fn Torrent.resume_state(mut t: Torrent, saved: PersistedTorrent) needs { std.sys.Fs } fails { EngineError } {
+    if saved.info_hash != t.key || saved.name != t.disk.meta.name ||
+        saved.priorities.len() != t.priorities.len() || saved.trackers.len() > 32 { fail .Corrupt }
+    t.paused = saved.paused
+    t.playhead = saved.playhead
+    t.uploaded = saved.uploaded_bytes
+    t.prev_up = t.uploaded
+    t.trackers.clear()
+    for url in saved.trackers { add_tracker(mut t, url) }
+    for i in 0u64..saved.priorities.len() {
+        let priority = saved.priorities[i]
+        if priority == t.priorities[i] { continue }
+        if t.disk.meta.files[i].is_padding { fail .Corrupt }
+        t.priorities[i] = priority
+        let _ = t.picker.set_file_priority(i.to_u32(), priority)
+    }
+    let wire = std.enc.base64_decode_vec(saved.verified_bitfield_b64, .Standard) ?? fail EngineError.Corrupt
+    let have = leech.proto.Bitfield.from_wire(wire, t.disk.have.piece_count()) ?? fail EngineError.Corrupt
+    // install() already scheduled a full scan. Publish no bits until every
+    // backing file has passed validation, including files shared by pieces.
+    // A conflicted magnet must remain unable to read or remove another
+    // torrent's files, even when it appeared earlier in the original queue.
+    if saved.disputed {
+        if t.magnet_uri.is_none() || !saved.paused { fail .Corrupt }
+        t.disputed = true
+        stop_with_error(mut t, "Another transfer already uses these files")
+        return
+    }
+    if saved.checking || !t.disk.intact(have) { return }
+    t.disk.have = move have
+    for i in 0u32..t.disk.have.piece_count() {
+        if t.disk.have.has(i) { t.verified(i) }
+    }
+    if t.done != saved.done_bytes { fail .Corrupt }
+    t.checking = 0
+}
+
+priv fn SwarmEngine.restore_one(mut e: SwarmEngine, saved: PersistedTorrent)
+    needs { std.sys.Fs } fails { EngineError }
+{
+    validate_save_dir(e.root, saved.save_dir)?
+    let i = e.torrents.len()
+    if saved.magnet_uri is .Some(uri) {
+        let _ = e.add_magnet(uri, saved.save_dir, saved.sequential)?
+        if saved.raw_torrent_b64 is .Some(encoded) {
+            let raw = std.enc.base64_decode_vec(encoded, .Standard) ?? fail EngineError.Corrupt
+            let meta = leech.proto.parse_torrent(raw) ?? fail EngineError.Corrupt
+            let (start, end) = leech.proto.extract_info_span(raw) ?? fail EngineError.Corrupt
+            e.torrents[i].install(move meta, raw.view_of()[start..end])?
+            if !saved.disputed && files_clash(e, e.torrents[i]) { fail .BadPath }
+        }
+    } else {
+        let .Some(encoded) = saved.raw_torrent_b64 else { fail .Corrupt }
+        let raw = std.enc.base64_decode_vec(encoded, .Standard) ?? fail EngineError.Corrupt
+        let _ = e.add_torrent(raw, saved.save_dir, saved.sequential)?
+    }
+    e.torrents[i].resume_state(saved)?
+}
+
+/// Restore into an idle engine. Commit the queue only after validating the
+/// entire session, so a bad entry cannot leave a partially installed queue.
+pub fn SwarmEngine.restore_session(mut e: SwarmEngine, path: str) -> u64
+    needs { std.sys.Fs } fails { EngineError }
+{
+    let .Some(state) = read_session(path)? else { return 0 }
+    if !e.torrents.is_empty() { fail .Protocol }
+    let next = SwarmEngine { root: e.root.clone(), peer_id: e.peer_id, dht: e.dht.clone(),
+        rates: traffic(state.flow_preset), epoch: e.epoch, state_file: .Some(path.clone()) }
+    for saved in state.torrents { next.restore_one(saved)? }
+    let selected = state.selected.unwrap_or("")
+    if selected != "" && !next.torrents.any({ t => t.key == selected }) { fail .Corrupt }
+    e.torrents = move next.torrents
+    e.epoch = next.epoch
+    e.selected = move selected
+    e.preset = state.flow_preset
+    e.rates = move next.rates
+    e.torrents.len()
+}
+
+/// Leave unreadable and newer sessions untouched, including on shutdown.
+pub fn SwarmEngine.start_session(mut e: SwarmEngine, path: Option<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    e.autosave = false
+    e.state_file = path.clone()
+    let .Some(file) = path else { return }
+    let _ = e.restore_session(file) ?? {
+        std.sys.Stdio.eprintln("leech: warning: cannot restore $file, session saving disabled")
+        return
+    }
+    e.autosave = true
+}
+
+priv fn flush_session(mut e: SwarmEngine) needs { std.sys.Fs } fails { EngineError } {
+    if !e.autosave { return }
+    if e.state_file is .Some(file) { e.save_session(file)? }
+    e.dirty = false
+}
+
+priv fn save_if_due(mut e: SwarmEngine, now: u64, mut deadline: u64) needs { std.sys.Fs } {
+    if now < deadline { return }
+    deadline = now + SAVE_INTERVAL_MS
+    // A transient write error leaves the session dirty for the next attempt.
+    if e.dirty { flush_session(mut e) ?? return }
+}

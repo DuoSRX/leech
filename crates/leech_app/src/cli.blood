@@ -3,16 +3,17 @@ namespace leech.app
 /// Install startup transfers synchronously, so malformed inputs fail before any
 /// listener opens and the very first UI frame includes the selected torrent.
 priv fn configured(o: Options) -> leech.engine.SwarmEngine
-    needs { std.sys.Random, std.sys.Fs } fails { leech.engine.EngineError }
+    needs { std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { leech.engine.EngineError }
 {
     let e = leech.engine.SwarmEngine.new(o.config.save_dir)?
+    e.start_session(o.config.state_file)
     if o.preset is .Some(preset) { e.apply(.SetFlowPreset { preset })? }
     if o.source != "" {
         if std.text.starts_with(o.source, "magnet:?") {
-            let _ = e.add_magnet(o.source, o.config.save_dir, o.sequential)?
+            let _ = e.add_magnet(o.source, o.config.save_dir, o.sequential, .KeepExisting)?
         } else {
             let raw = std.sys.Fs.read(o.source) ?? fail leech.engine.EngineError.Io
-            let _ = e.add_torrent(raw, o.config.save_dir, o.sequential)?
+            let _ = e.add_torrent(raw, o.config.save_dir, o.sequential, .KeepExisting)?
         }
     }
     e

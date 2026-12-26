@@ -12,6 +12,8 @@ pub const USAGE: str = """
           [--modal magnet|magnet-empty] [--select INDEX]
     leech --record-demo FRAMES_DIR [--width 1440] [--height 900] [--scale 1|2]
 
+    Desktop and daemon sessions default to SAVE_DIR/.leech-session.json.
+    Use --state-file PATH to change the file or --no-resume to disable loading and saving.
     Shared options include --preset stealth|open-vein|donor and --peer-port PORT.
     Use wss:// or https:// for remote connections over untrusted networks.
     """
@@ -101,6 +103,7 @@ pub fn Options.check_live(o: Options) fails { BadOption } {
 
 pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
     let o = Options {}
+    let resume = true
     let i: u64 = 0
     while i < args.len() {
         let flag = args[i].clone()
@@ -109,6 +112,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
             o.help = true
             continue
         }
+        if flag == "--no-resume" { resume = false; continue }
         if flag == "--daemon" { o.daemon = true; continue }
         if flag == "--mock" { o.mock = true; continue }
         if flag == "--sequential" { o.sequential = true; continue }
@@ -126,6 +130,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
         }
         else if flag == "--seedbox" || flag == "--remote-url" { o.remote = move value }
         else if flag == "--out" || flag == "--save-dir" { o.config.save_dir = move value }
+        else if flag == "--state-file" { o.config.state_file = .Some(move value) }
         else if flag == "--web-dir" { o.config.web_dir = .Some(move value) }
         else if flag == "--auth-token" { o.config.auth_token = .Some(move value) }
         else if flag == "--stats-json" { o.stats = move value }
@@ -166,6 +171,10 @@ pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
         fail BadOption.Invalid { flag: "mode", value: "conflicting options" }
     }
     if o.download && !args.contains("--out") { fail BadOption.Missing { flag: "--out" } }
+    if !resume || o.mock || o.download || o.out != "" { o.config.state_file = .None }
+    else if o.config.state_file.is_none() {
+        o.config.state_file = .Some(std.path.join(o.config.save_dir, ".leech-session.json"))
+    }
     o
 }
 

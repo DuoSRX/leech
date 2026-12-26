@@ -394,6 +394,7 @@ priv fn check_torrents(mut e: SwarmEngine, budget: u64) -> bool needs { std.sys.
         let i = work[j]
         let piece = e.torrents[i].checking - 1
         e.torrents[i].checking = piece
+        if piece == 0 || valid[j] { e.dirty = true }
         if valid[j] {
             e.torrents[i].disk.have.set(piece)
             e.torrents[i].verified(piece)
