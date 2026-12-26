@@ -9,4 +9,10 @@ services:
       - "6881:6881/tcp"
       - "6881:6881/udp"
     volumes:
-      - ./downloads:/data
+      # Docker would create a missing directory as root, and the daemon runs
+      # as UID 1000. Fail at startup instead of losing every write.
+      - type: bind
+        source: ./downloads
+        target: /data
+        bind:
+          create_host_path: false

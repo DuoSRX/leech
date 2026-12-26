@@ -10,9 +10,9 @@ make daemon wasm
 .build/leech-daemon --save-dir ./downloads
 ```
 
-Linux release archives include the web deck. Run `./leech-daemon --save-dir ./downloads` from the extracted directory.
+Linux release archives include the web deck. Run `./leech-daemon --save-dir ./downloads` from the extracted directory. Blood 0.0.19 compiles for x86-64-v3 (Haswell or newer) and ARMv8.2 with LSE, so older processors such as the Raspberry Pi 4 cannot run them.
 
-For Docker Compose, create `./downloads` writable by UID 1000, set `LEECH_AUTH_TOKEN` in the environment and run `docker compose up --build -d`. Compose publishes the deck on the host loopback address and the peer ports on all interfaces.
+For Docker Compose, create `./downloads` writable by UID 1000 (Compose refuses to start without it), set `LEECH_AUTH_TOKEN` in the environment and run `docker compose up --build -d`. Compose publishes the deck on the host loopback address and the peer ports on all interfaces.
 
 The HTTP listener defaults to `127.0.0.1:7878`. Use `--bind IP:PORT` (including `[::]:7878` for IPv6). The peer listener uses TCP and UDP on `0.0.0.0:6881`. Change it with `--peer-port`. SIGINT and SIGTERM flush the session before shutdown. Pass `--bootstrap HOST:PORT` for each initial DHT contact. The engine asks them again every 15 seconds until one answers. The engine does not ship a public bootstrap list. Trackers and numeric `x.pe` magnet hints also supply peers.
 
@@ -33,4 +33,4 @@ The daemon answers 403 to requests that a page on another site could have sent:
 
 For in-process use, create an `EngineHandle`, fork a worker that owns a `SwarmEngine` and calls `run`, and provide `leech.engine.LeechSession.Local(handle)` to the UI. Call `handle.shutdown()` before joining the worker and consume the handle with `close()` after joining. The lower-level `Network.bind` and `SwarmEngine.step` APIs support caller-driven peer I/O. The long-running `run` loop also schedules tracker jobs and publishes snapshots.
 
-The shared staging budget defaults to 64 MiB of piece payload. Each active piece reserves its full length. Network buffers, hashes and metadata are separate. Use a torrent file for multi-piece v2 files that require BEP 52 piece layers. BEP 9 transfers the info dictionary alone. The daemon restores the queue from `SAVE_DIR/.leech-session.json` and saves changes every five seconds. Choose a different file with `--state-file PATH` or disable loading and saving with `--no-resume`. The engine does not contact trackers on private or loopback addresses.
+The shared staging budget defaults to 64 MiB of piece payload. Each active piece reserves its full length. Network buffers, hashes and metadata are separate. A pure v2 magnet fetches its BEP 52 piece layers from peers after the BEP 9 info dictionary. The daemon restores the queue from `SAVE_DIR/.leech-session.json` and saves changes every five seconds. It checks a transfer again if one of its verified files changed size or modification time since. Choose a different file with `--state-file PATH` or disable loading and saving with `--no-resume`. The engine does not contact trackers on private or loopback addresses.

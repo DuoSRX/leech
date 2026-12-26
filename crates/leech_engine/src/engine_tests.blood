@@ -346,7 +346,7 @@ priv fn daemon_test_server(fd: std.os.Fd, h: EngineHandle, cfg: DaemonConfig) ->
 
 priv fn test_worker(h: EngineHandle, dir: str) -> bool
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Dns,
-        std.sys.TlsRoots, std.tasks.Tasks }
+        std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks }
 {
     let e = SwarmEngine.new(dir) ?? return false
     e.run(std.sys.SocketAddr.localhost(0), h) ?? return false

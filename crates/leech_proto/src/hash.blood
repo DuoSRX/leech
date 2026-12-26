@@ -129,6 +129,12 @@ pub fn PieceLayer.checked(root: [u8; 32], move hashes: Vec<[u8; 32]>, piece_leng
     .Some(PieceLayer { root: root, hashes: move hashes, upper: move upper })
 }
 
+/// How many hashes `response` would hold, without computing any of them.
+pub fn PieceLayer.response_len(layer: PieceLayer, index: u32, length: u32, proof_layers: u32) -> Option<u64> {
+    if layer.hashes.len() > 4294967295 { return .None }
+    response_size(layer.hashes.len().to_u32(), index, length, proof_layers)
+}
+
 pub fn PieceLayer.response(layer: PieceLayer, piece_length: u32, index: u32,
     length: u32, proof_layers: u32) -> Option<Vec<[u8; 32]>>
 {

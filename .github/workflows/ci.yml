@@ -61,6 +61,6 @@ jobs:
           export LEECH_AUTH_TOKEN=$(openssl rand -hex 32)
           id=$(docker run -d -e LEECH_AUTH_TOKEN -p 127.0.0.1:7878:7878 leech-daemon)
           trap 'docker rm -fv "$id"' EXIT
-          curl --fail --retry 5 --retry-connrefused -H "Authorization: Bearer $LEECH_AUTH_TOKEN" http://127.0.0.1:7878/api/v1/health
+          curl --fail --retry 5 --retry-all-errors -H "Authorization: Bearer $LEECH_AUTH_TOKEN" http://127.0.0.1:7878/api/v1/health
           docker stop "$id"
           test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" = 0

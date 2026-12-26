@@ -149,7 +149,8 @@ test "property BEP 52 aligned proofs reject a flipped bit anywhere in the respon
         let .Some(out) = build_piece_layer_response(pieces, size, index, length, proof) else { return false }
         let .Some(layer) = PieceLayer.checked(root, move pieces, size) else { return false }
         let .Some(cached) = layer.response(size, index, length, proof) else { return false }
-        if cached != out { return false }
+        if cached != out || layer.response_len(index, length, proof) != .Some(out.len()) { return false }
+        if layer.response_len(index, length, proof + 1).is_some() || layer.response_len(count, length, proof).is_some() { return false }
         if verify_piece_layer_response(root, file, size, base, index, length, proof, out).is_none() { return false }
         let i = t.pick(out.len())
         let j = t.pick(32)
