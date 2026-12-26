@@ -124,7 +124,7 @@ priv fn TcpPeerConn.welcome(mut p: TcpPeerConn, mut t: Torrent, h: transfuse.pro
         let ids: Vec<(Vec<u8>, transfuse.proto.BVal)> = [(bytes(b"ut_metadata"), .Int(1))]
         if !t.private_swarm { ids.push((bytes(b"ut_pex"), .Int(2))) }
         let data: Vec<(Vec<u8>, transfuse.proto.BVal)> = [(bytes(b"m"), .Dict(move ids)),
-            (bytes(b"p"), .Int(port.to_i64())), (bytes(b"v"), blob(b"Transfuse/0.1.0"))]
+            (bytes(b"p"), .Int(port.to_i64())), (bytes(b"v"), blob(b"Transfuse/0.3.0"))]
         if !t.info.is_empty() { data.push((bytes(b"metadata_size"), .Int(t.info.len().to_i64()))) }
         p.extension(0, encode(.Dict(move data))?)?
     }
