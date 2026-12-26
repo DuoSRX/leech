@@ -24,7 +24,13 @@
 
 ## Try it
 
-**Download:** Grab `Transfuse-macOS-arm64.dmg` (macOS 14+ on Apple silicon) or the headless `transfuse-daemon` binary for Linux (`x86_64` / `arm64`) from [GitHub Releases](https://github.com/DuoSRX/transfuse/releases). Double-clicking `.torrent` files or opening `magnet:` links routes directly into the running macOS app.
+**Download:** Install via Homebrew on Apple silicon:
+
+```sh
+brew install --cask duosrx/tap/transfuse
+```
+
+Or grab `Transfuse-macOS-arm64.dmg` (macOS 14+ on Apple silicon) or the headless `transfuse-daemon` binary for Linux (`x86_64` / `arm64`) from [GitHub Releases](https://github.com/DuoSRX/transfuse/releases). Double-clicking `.torrent` files or opening `magnet:` links routes directly into the running macOS app.
 
 **Or build from source:** Apple silicon · [Blood](https://blood-lang.org/) `0.0.19` (`export PATH="$HOME/.blood/bin:$PATH"`).
 
