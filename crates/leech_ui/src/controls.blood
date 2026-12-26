@@ -68,6 +68,22 @@ pub fn quiet_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
     })
 }
 
+/// Outlined destructive secondary button.
+pub fn danger_quiet_style<Msg>(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: RADIUS_M
+        font: ui.Font.aligned(13.0, ui.FACE_MEDIUM, .Center)
+        text_trim: .Cap
+        bg: .Some(ink(SURFACE_RAISED))
+        hover_bg: .Some(ink(0x3a101bu32))
+        pressed_bg: .Some(ink(0x4d1222u32))
+        border_w: 1.0
+        border: .Some(tint(ARTERY, 0.28))
+        color: .Some(ink(ARTERY_SOFT))
+        hover_color: .Some(ink(BONE))
+    })
+}
+
 priv fn host_switcher(mut v: ui.View<UiMsg>, m: Model) {
     let well = v.style(ui.Style {
         bg: .Some(ink(SURFACE_WELL))
@@ -265,5 +281,62 @@ priv fn magnet_body(mut v: ui.View<UiMsg>, draft: MagnetDraft, check: MagnetChec
         let add = primary_style(mut v, check.ready())
         v.button_box("add", "Add Magnet", .Fixed { pt: 124.0 }, .Fixed { pt: 38.0 }, add, UiMsg.SubmitMagnet)
         if !check.ready() { v.describe(ui.DISABLED, "") }
+    }
+}
+
+pub fn remove_dialog(mut v: ui.View<UiMsg>, draft: RemoveDraft) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(tint(0x080204u32, 0.74)) })
+    v.stack("remove", ui.Box { style: scrim, w: .Fill, h: .Fill }) { v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(UiMsg.CloseRemove)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill }) { v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { w: .Fill, h: .Hug }) { v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                let panel = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(ink(SURFACE_RAISED))
+                    border_w: 1.0
+                    border: .Some(tint(HAIRLINE, EDGE))
+                    radius: RADIUS_L
+                    pad: ui.Insets.all(24.0)
+                    shadow_blur: 48.0
+                    shadow_dy: 18.0
+                    shadow_alpha: 0.55
+                })
+                v.col("panel", ui.Box { style: panel, w: .Fixed { pt: 500.0 }, h: .Hug, gap: 16.0 }) { v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, UiMsg.CloseRemove)
+                    remove_body(mut v, draft)
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+priv fn remove_body(mut v: ui.View<UiMsg>, draft: RemoveDraft) {
+    v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 11.0 }) { v =>
+        mark(mut v, 22.0)
+        let title = type_style(mut v, 18.0, ui.FACE_SEMIBOLD, BONE)
+        v.text("title", "Remove Transfer", title)
+    }
+    v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { v =>
+        let name = type_style(mut v, 14.0, ui.FACE_MEDIUM, BONE)
+        one_line(mut v, "name", draft.name, 20.0, name)
+        let note = type_style(mut v, 12.0, ui.FACE_REGULAR, BONE_MUTED)
+        v.text("note", "Remove from the queue, or also delete downloaded files on disk.", note)
+    }
+    hairline_h(mut v, "rule")
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, justify: .End }) { v =>
+        let cancel = quiet_style(mut v)
+        v.button_box("cancel", "Cancel", .Fixed { pt: 92.0 }, .Fixed { pt: 38.0 }, cancel, UiMsg.CloseRemove)
+        v.button_box("keep", "Remove", .Fixed { pt: 96.0 }, .Fixed { pt: 38.0 }, cancel, UiMsg.ConfirmRemove { delete_files: false })
+        let purge = primary_style(mut v, true)
+        v.button_box("delete", "Delete files", .Fixed { pt: 124.0 }, .Fixed { pt: 38.0 }, purge, UiMsg.ConfirmRemove { delete_files: true })
     }
 }

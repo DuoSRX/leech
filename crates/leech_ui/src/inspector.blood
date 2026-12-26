@@ -50,12 +50,14 @@ priv fn header(mut v: ui.View<UiMsg>, i: Inspector, w: f32) {
                 v.text("facts", i.meta, meta)
             }
         }
-        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { v =>
+        v.row("actions", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { v =>
             let st = quiet_style(mut v)
             let paused = i.status is .Paused
-            v.button_box("pause", if paused { "Resume" } else { "Pause" }, .Fixed { pt: 84.0 }, .Fixed { pt: 36.0 }, st, UiMsg.TogglePause)
-            v.button_box("reannounce", "Reannounce", .Fixed { pt: 108.0 }, .Fixed { pt: 36.0 }, st, UiMsg.Reannounce)
-            v.button_box("recheck", "Recheck", .Fixed { pt: 88.0 }, .Fixed { pt: 36.0 }, st, UiMsg.Recheck)
+            v.button_box("pause", if paused { "Resume" } else { "Pause" }, .Fixed { pt: 80.0 }, .Fixed { pt: 36.0 }, st, UiMsg.TogglePause)
+            v.button_box("reannounce", "Reannounce", .Fixed { pt: 106.0 }, .Fixed { pt: 36.0 }, st, UiMsg.Reannounce)
+            v.button_box("recheck", "Recheck", .Fixed { pt: 84.0 }, .Fixed { pt: 36.0 }, st, UiMsg.Recheck)
+            let danger = danger_quiet_style(mut v)
+            v.button_box("remove", "Remove", .Fixed { pt: 80.0 }, .Fixed { pt: 36.0 }, danger, UiMsg.OpenRemove)
         }
     }
 }

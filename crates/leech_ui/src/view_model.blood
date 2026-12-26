@@ -360,8 +360,8 @@ priv fn build_inspector(d: leech.core.TorrentDetail, t: leech.core.TorrentSummar
     Inspector {
         key: torrent_key(t.info_hash),
         info_hash: t.info_hash.clone(),
-        name: fit_text(t.name, 22.0, 620.0),
-        name_short: fit_text(t.name, 22.0, 400.0),
+        name: fit_text(t.name, 22.0, 560.0),
+        name_short: fit_text(t.name, 22.0, 320.0),
         status: t.status,
         blood: t.blood_type,
         code: blood_code(t.blood_type),

@@ -60,10 +60,18 @@ pub struct MagnetDraft {
     pub sequential: bool = false
 }
 
+/// Confirmation state for removing a transfer from the queue or deleting its files on disk.
+pub struct RemoveDraft {
+    pub open: bool = false
+    pub info_hash: str = ""
+    pub name: str = ""
+}
+
 pub struct UiState {
     pub tab: Tab = Tab.Swarm
     pub filter: Filter = Filter.All
     pub magnet: MagnetDraft = MagnetDraft {}
+    pub remove: RemoveDraft = RemoveDraft {}
     /// What went wrong with the last command, shown in the footer until one succeeds.
     pub notice: str = ""
     pub model: Option<Model> = .None
@@ -80,6 +88,9 @@ pub enum UiMsg {
     TogglePause
     Reannounce
     Recheck
+    OpenRemove
+    CloseRemove
+    ConfirmRemove { delete_files: bool }
     ToggleSequential
     /// Playhead position in thousandths of the torrent.
     Seek { milli: u16 }
@@ -102,6 +113,12 @@ pub fn UiState.ingest(mut s: UiState, snap: leech.core.UiSnapshot) {
     if s.model is .Some(old) && old.host_id != snap.host.id {
         s.filter = .All
         s.notice = ""
+        s.remove = RemoveDraft {}
+    } else if s.remove.open {
+        let still_there = for t in snap.torrents {
+            if t.info_hash == s.remove.info_hash { break true }
+        } else { false }
+        if !still_there { s.remove = RemoveDraft {} }
     }
     s.model = .Some(Model.build(snap))
 }
@@ -281,10 +298,30 @@ pub fn update(mut state: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> 
             .Some(info_hash) => .Some(leech.core.UiCommand.Recheck { info_hash }),
             .None => .None,
         },
+        .OpenRemove => {
+            let .Some(m) = state.model else { return .None }
+            let .Some(i) = m.inspector else { return .None }
+            if !state.filter.admits(i.status) { return .None }
+            state.magnet.open = false
+            state.remove = RemoveDraft {
+                open: true,
+                info_hash: i.info_hash.clone(),
+                name: fit_text(i.name, 14.0, 440.0),
+            }
+            .None
+        },
+        .CloseRemove => { state.remove = RemoveDraft {}; .None },
+        .ConfirmRemove { delete_files } => {
+            if !state.remove.open || state.remove.info_hash == "" { return .None }
+            let info_hash = state.remove.info_hash.clone()
+            state.remove = RemoveDraft {}
+            .Some(leech.core.UiCommand.Remove { info_hash, delete_files })
+        },
         .ToggleSequential => sequential_command(state, .None),
         .Seek { milli } => sequential_command(state, .Some(milli)),
         .CyclePriority { file_index } => priority_command(state, file_index),
         .OpenMagnet => {
+            state.remove = RemoveDraft {}
             state.magnet.open = true
             cmds.focus(magnet_field_id())
             .None
@@ -330,6 +367,7 @@ pub fn draw(state: UiState, mut v: ui.View<UiMsg>) {
             waiting(mut v)
         }
         if state.magnet.open { magnet_dialog(mut v, state.magnet) }
+        if state.remove.open { remove_dialog(mut v, state.remove) }
     }
 }
 

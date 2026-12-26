@@ -58,6 +58,7 @@ priv fn top_id() -> ui.Id { deck_id().child("top") }
 priv fn queue_id() -> ui.Id { deck_id().child("body").child("queue") }
 priv fn inspector_id() -> ui.Id { deck_id().child("body").child("inspector") }
 priv fn dialog_id() -> ui.Id { ui.key("leech").child("magnet").child("center").child("middle").child("panel") }
+priv fn remove_dialog_id() -> ui.Id { ui.key("leech").child("remove").child("center").child("middle").child("panel") }
 
 priv fn shown(r: Rig) -> Model fails { std.NotFound } {
     let .Some(m) = r.ui.model else { fail std.NotFound {} }
@@ -211,6 +212,49 @@ test "selecting a transfer and its action buttons reach the engine" {
     assert r.sent[3u64] == leech.core.UiCommand.Reannounce { info_hash: info_hash.clone() }
     assert click(mut s, mut r, actions.child("recheck"))
     assert r.sent[4u64] == leech.core.UiCommand.Recheck { info_hash: info_hash.clone() }
+}
+
+test "removing a transfer confirms keep vs delete files and respects cancel and escape" {
+    let r = rig()
+    let s = scene(r, W, H)
+    let first = inspected(r)?.info_hash.clone()
+    let actions = inspector_id().child("header").child("actions")
+    assert s.rect_of(remove_dialog_id()) is .None
+
+    // Open and cancel via Escape.
+    assert click(mut s, mut r, actions.child("remove"))
+    assert r.ui.remove.open && r.ui.remove.info_hash == first
+    assert s.rect_of(remove_dialog_id()) is .Some(_)
+    assert rebuild_allocs(mut s, r) == 0u64
+    for f in ui.lint_layout(s, ui.LayoutLintConfig {}) {
+        std.r#test.fail_msg("remove dialog ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y}")
+    }
+    s.input_with(mut r, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, rig_draw, rig_on)
+    step(mut s, r)
+    assert !r.ui.remove.open && r.sent.len() == 0u64
+
+    // Open and cancel via Cancel button.
+    assert click(mut s, mut r, actions.child("remove"))
+    assert click(mut s, mut r, remove_dialog_id().child("actions").child("cancel"))
+    assert !r.ui.remove.open && r.sent.len() == 0u64
+
+    // Confirm Remove (keep files).
+    assert click(mut s, mut r, actions.child("remove"))
+    assert click(mut s, mut r, remove_dialog_id().child("actions").child("keep"))
+    assert !r.ui.remove.open
+    assert r.sent.len() == 1u64
+    assert r.sent[0u64] == leech.core.UiCommand.Remove { info_hash: first.clone(), delete_files: false }
+    assert shown(r)?.cards.len() == 3u64
+
+    // Select next transfer and confirm Delete files.
+    let next = shown(r)?.cards[0u64].info_hash.clone()
+    let next_key = shown(r)?.cards[0u64].key
+    assert click(mut s, mut r, queue_id().child("list").child("card").index(next_key))
+    assert click(mut s, mut r, actions.child("remove"))
+    assert click(mut s, mut r, remove_dialog_id().child("actions").child("delete"))
+    assert !r.ui.remove.open
+    assert r.sent[r.sent.len() - 1u64] == leech.core.UiCommand.Remove { info_hash: next, delete_files: true }
+    assert shown(r)?.cards.len() == 2u64
 }
 
 test "file priority cycles through all five levels" {
