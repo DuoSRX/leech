@@ -1,6 +1,6 @@
 namespace leech.app
 
-/// Install startup transfers synchronously, so malformed inputs fail before any
+/// Install local startup transfers synchronously, so malformed inputs fail before any
 /// listener opens and the very first UI frame includes the selected torrent.
 /// `loading` names the one at work, so that a failure can be explained.
 priv fn start_engine(o: Options, mut loading: str) -> leech.engine.SwarmEngine
@@ -9,28 +9,39 @@ priv fn start_engine(o: Options, mut loading: str) -> leech.engine.SwarmEngine
     let e = leech.engine.SwarmEngine.new(o.config.save_dir)?
     e.start_session(o.config.state_file)
     if o.preset is .Some(preset) { e.apply(.SetFlowPreset { preset })? }
+    // The window sends these to the seedbox once its first snapshot arrives.
+    if o.host == "remote" { return e }
     if o.source != "" {
         loading = o.source.clone()
-        let raw = if is_magnet(o.source) { Vec.new<u8>() } else { std.sys.Fs.read(o.source) ?? fail leech.engine.EngineError.Io }
-        load(mut e, o.source, raw, o)?
+        load(mut e, o.source, o)?
     }
     for item in o.opens {
         loading = item.clone()
-        if is_magnet(item) { load(mut e, item, b"", o)?; continue }
-        let raw = std.sys.Fs.read_regular_bounded(item, TORRENT_MAX) ?? fail leech.engine.EngineError.Io
-        load(mut e, item, raw, o)?
+        load(mut e, item, o)?
     }
     e
 }
 
-/// Adds a magnet, or the torrent file `raw`. One that the session restored keeps its state and is selected.
-priv fn load(mut e: leech.engine.SwarmEngine, source: str, raw: [u8], o: Options)
+/// Adds a magnet, or a torrent file. One that the session restored keeps its state and is selected.
+priv fn load(mut e: leech.engine.SwarmEngine, source: str, o: Options)
     needs { std.sys.Fs } fails { leech.engine.EngineError }
 {
-    let hash = if is_magnet(source) { e.add_magnet(source, o.config.save_dir, o.sequential, .KeepExisting)? }
-        else { e.add_torrent(raw, o.config.save_dir, o.sequential, .KeepExisting)? }
-    // A v1 link to a restored hybrid torrent has another key. Then the selection stays as it was.
-    e.apply(.SelectTorrent { info_hash: hash.to_hex() }) ?? ()
+    let hash = if is_magnet(source) {
+        if !clean_magnet_text(source) { fail leech.engine.EngineError.Protocol }
+        e.add_magnet(source, o.config.save_dir, o.sequential, .KeepExisting)?
+    } else {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(source, TORRENT_MAX) ?? fail leech.engine.EngineError.Io
+        e.add_torrent(raw, o.config.save_dir, o.sequential, .KeepExisting)?
+    }
+    // KeepExisting returns the input hash. A restored hybrid may use a different key.
+    try { e.apply(.SelectTorrent { info_hash: hash.to_hex() })? } catch {
+        leech.engine.EngineError.Range => {
+            let i = e.find(hash.announce_hash()) ?? fail leech.engine.EngineError.Range
+            let snap = e.snapshot(0)
+            e.apply(.SelectTorrent { info_hash: snap.torrents[i].info_hash.clone() })?
+        },
+        _ => ?,
+    }
 }
 
 /// One `--stats-json` record. `cpu_pct` covers the time since the last report and

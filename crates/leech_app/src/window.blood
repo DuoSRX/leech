@@ -10,6 +10,7 @@ priv fn run_window(move state: leech.ui.UiState, o: Options, meter: std.sync.Mut
             min: .Some(ui.app.Size.new(1180.0, 760.0))
         }
     }
+    let waiting = o.host == "remote" && !o.mock
     MacOpen.install()
     let r = ui.app.Runner.open<ui.app.Main, leech.ui.UiMsg>()
     defer r.close()
@@ -21,8 +22,10 @@ priv fn run_window(move state: leech.ui.UiState, o: Options, meter: std.sync.Mut
         },
         |_id, s, mut v| { leech.ui.draw(s, mut v) },
         |mut s, move msg, mut cmds| {
-            if msg is .Tick { .. } { take_opens(mut s) }
+            if !waiting && msg is .Tick { .. } { take_opens(mut s, o, mut waiting) }
             if leech.ui.update(mut s, move msg, mut cmds) is .Some(cmd) { dispatch(mut s, cmd.clone()) }
+            // A refresh can activate the seedbox. Deliver its launch items before the next host switch.
+            if waiting { take_opens(mut s, o, mut waiting) }
         },
     )) {
         // The runner waits for a first window before it honors a close, so one that never opens would hang here.

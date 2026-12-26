@@ -16,9 +16,10 @@ priv fn send(kind: u64, items: str) needs { MacOpen, std.r#test.Asserts } {
     assert MacOpen.test_send(kind.to_u32(), std.bytes.of_str(items)) == 0
 }
 
-/// One tick of the window: whatever macOS sent goes to the engine, then the deck takes its snapshot.
+/// One tick after startup dispatches events to the active host, then refreshes the deck.
 priv fn tick(mut state: leech.ui.UiState) needs { MacOpen, std.sys.Fs, leech.core.LeechSession } {
-    take_opens(mut state)
+    let waiting = false
+    take_opens(mut state, Options {}, mut waiting)
     refresh(mut state)
 }
 
@@ -43,6 +44,7 @@ priv fn drain() needs { MacOpen } {
 }
 
 test "links and files that macOS opens reach the running engine and are selected" {
+    if !(std.os.target() is .MacOs) { return }
     provide { std.sys.Host, MacOpen, std.tasks.Tasks = std.tasks.PoolTasks } {
         drain()
         let dir = std.r#test.TempDir.new()?
@@ -83,6 +85,7 @@ test "links and files that macOS opens reach the running engine and are selected
 }
 
 test "what cannot be opened leaves a notice and never reaches the engine" {
+    if !(std.os.target() is .MacOs) { return }
     provide { std.sys.Host, MacOpen } {
         drain()
         let dir = std.r#test.TempDir.new()?
@@ -91,6 +94,7 @@ test "what cannot be opened leaves a notice and never reaches the engine" {
         std.sys.Fs.write(dir.join("notes.txt")?, std.bytes.of_str(good))?
         std.sys.Fs.write(dir.join("bad.torrent")?, b"not bencode")?
         std.sys.Fs.write(dir.join("good.torrent")?, std.bytes.of_str(good))?
+        std.sys.Fs.symlink(dir.join("good.torrent")?, dir.join("link.torrent")?)?
         std.sys.Fs.make_dir_all(dir.join("dir.torrent")?)?
         let big: Vec<u8> = Vec.filled(TORRENT_MAX + 1, 0u8)
         std.sys.Fs.write(dir.join("big.torrent")?, big)?
@@ -105,6 +109,7 @@ test "what cannot be opened leaves a notice and never reaches the engine" {
                 ("notes.txt", "Not a .torrent file: notes.txt"),
                 ("missing.torrent", "Could not read missing.torrent"),
                 ("bad.torrent", "Not a valid torrent: bad.torrent"),
+                ("link.torrent", "Could not read link.torrent"),
                 ("dir.torrent", "Could not read dir.torrent"),
                 ("big.torrent", "Not a file of at most 16 MiB: big.torrent"),
             ]
@@ -113,7 +118,8 @@ test "what cannot be opened leaves a notice and never reaches the engine" {
                 tick(mut state)
                 std.r#test.assert_eq(c.0, state.notice, c.1)
             }
-            for link in ["magnet:?dn=nothing", "https://example.com/a.torrent"] {
+            for link in ["magnet:?dn=nothing", "https://example.com/a.torrent", "${leech.ui.SAMPLE_MAGNET}%00bad",
+                "${leech.ui.SAMPLE_MAGNET}\nbad", "${leech.ui.SAMPLE_MAGNET}%ff"] {
                 send(OPEN_URL, link)
                 tick(mut state)
                 assert state.notice == "That link is not a valid magnet link"
@@ -133,6 +139,7 @@ test "what cannot be opened leaves a notice and never reaches the engine" {
 }
 
 test "the queue of opened items is bounded and says when it refused some" {
+    if !(std.os.target() is .MacOs) { return }
     provide { MacOpen } {
         drain()
         let buf: Vec<u8> = Vec.filled(OPEN_BYTES, 0u8)
@@ -143,6 +150,18 @@ test "the queue of opened items is bounded and says when it refused some" {
         assert poll_into(mut buf) == ((OPEN_URL << 32u32) | OPEN_BYTES)
         assert buf[0] == 'a' && buf[OPEN_BYTES - 1] == 'a'
         assert poll_into(mut buf) == (3u64 << 32u32) && poll_into(mut buf) == 0
+        // NUL cannot truncate an event to a valid prefix. Never split a UTF-8 scalar to fit.
+        send(OPEN_URL, "${leech.ui.SAMPLE_MAGNET}\0trailing")
+        assert poll_into(mut buf) == (3u64 << 32u32)
+        let unicode = std.text.repeat("é", OPEN_BYTES / 2)
+        send(OPEN_URL, unicode)
+        send(OPEN_URL, "${unicode}é")
+        assert poll_into(mut buf) == ((OPEN_URL << 32u32) | OPEN_BYTES)
+        assert std.text.from_utf8_slice(buf)? == unicode
+        assert poll_into(mut buf) == (3u64 << 32u32)
+        let short = [42u8; 1]
+        send(OPEN_URL, "é")
+        assert MacOpen.poll(mut short) == (3u64 << 32u32) && short[0] == 42
         for i in 0u64..OPEN_ITEMS + 6 { send(OPEN_URL, "n$i") }
         for i in 0u64..OPEN_ITEMS {
             let want = "n$i"
@@ -159,6 +178,7 @@ priv fn poll_into(mut buf: Vec<u8>) -> u64 needs { MacOpen } {
 }
 
 test "items go to the seedbox when it is on screen, except torrents it would not take" {
+    if !(std.os.target() is .MacOs) { return }
     provide { std.sys.Host, MacOpen } {
         drain()
         let dir = std.r#test.TempDir.new()?
@@ -176,18 +196,37 @@ test "items go to the seedbox when it is on screen, except torrents it would not
         defer { let _ = meter.into_inner() }
         let outgoing = std.sync.Channel.new<leech.core.UiCommand>(8)
         defer outgoing.release()
-        let bridge = std.sync.Mutex.new(Bridge { remote: true, online: true, latest: .Some(handle.snapshot()) })
+        let bridge = std.sync.Mutex.new(Bridge { start_remote: true })
         defer { let _ = bridge.into_inner() }
-        exercise_remote(small, large, handle, stop, meter, bridge, outgoing)
+        let o = parse_options(["--seedbox", "http://127.0.0.1", "--host", "remote", "--no-resume", "--sequential",
+            "--torrent", small.clone(), leech.ui.SAMPLE_MAGNET])?
+        let engine = configured(o)?
+        assert engine.snapshot(1).torrents.is_empty()
+        exercise_remote(o, small, large, handle, stop, meter, bridge, outgoing)
     }
 }
 
-priv fn exercise_remote(small: str, large: str, handle: leech.engine.EngineHandle, stop: std.tasks.CancelSource,
+priv fn exercise_remote(o: Options, small: str, large: str, handle: leech.engine.EngineHandle, stop: std.tasks.CancelSource,
     meter: std.sync.Mutex<leech.engine.Meter>, bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<leech.core.UiCommand>)
     needs { MacOpen, std.sys.Fs, std.r#test.Asserts }
 {
     provide { Desktop(handle, "http://127.0.0.1", stop, meter, bridge, outgoing) } {
         let state = leech.ui.UiState.new()
+        let waiting = true
+        send(OPEN_URL, leech.ui.SAMPLE_MAGNET)
+        refresh(mut state)
+        take_opens(mut state, o, mut waiting)
+        assert waiting && outgoing.try_recv() is .Err(_)
+        deliver(bridge, handle.snapshot(), 1)
+        refresh(mut state)
+        take_opens(mut state, o, mut waiting)
+        assert !waiting && state.notice == ""
+        assert outgoing.try_recv() is .Ok(.AddTorrentBytes { save_dir: .None, sequential: true, .. })
+        assert outgoing.try_recv() is .Ok(.AddMagnet { sequential: true, .. })
+        // The same magnet arrived in an AppleEvent before the seedbox could publish a new snapshot.
+        assert outgoing.try_recv() is .Ok(.SelectTorrent { info_hash }) && info_hash == MAGNET_HASH
+        take_opens(mut state, o, mut waiting)
+        assert outgoing.try_recv() is .Err(_)
         send(OPEN_URL, leech.ui.SAMPLE_MAGNET)
         send(OPEN_FILE, small)
         tick(mut state)
@@ -233,5 +272,51 @@ test "transfers named at launch load together, and a restored one is selected ag
         let loading = ""
         let why = try { let _ = start_engine(bad, mut loading)?; "loaded" } catch { leech.engine.EngineError.Io => "io", _ => ? }
         assert why == "io" && std.text.ends_with(loading, "gone.torrent")
+    }
+}
+
+test "startup refuses symlinks and oversized files with and without a flag" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let good = dir.join("good.torrent")?
+        let link = dir.join("link.torrent")?
+        let big = dir.join("big.torrent")?
+        std.sys.Fs.write(good, std.bytes.of_str(torrent_doc("good")))?
+        std.sys.Fs.symlink(good, link)?
+        let filler: Vec<u8> = Vec.filled(TORRENT_MAX + 1, 0u8)
+        std.sys.Fs.write(big, filler)?
+        for path in [link, big] {
+            for flagged in [false, true] {
+                let args: Vec<str> = ["--no-resume"]
+                if flagged { args.push("--torrent") }
+                args.push(path.clone())
+                let refused = try { let _ = configured(parse_options(args)?)?; false } catch {
+                    leech.engine.EngineError.Io => true, _ => ?,
+                }
+                assert refused
+            }
+        }
+    }
+}
+
+test "a v1 magnet selects the restored hybrid transfer under its v2 key" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let session = dir.join("custom.json")?
+        let v2 = std.text.repeat("b", 64)
+        let hybrid = "${leech.ui.SAMPLE_MAGNET}&xt=urn:btmh:1220$v2"
+        let other = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+        let o = parse_options(["--save-dir", dir.path(), "--state-file", session.clone(), hybrid, other])?
+        let handle = leech.engine.EngineHandle.new()
+        defer handle.close()
+        handle.shutdown()
+        leech.engine.run_swarm(configured(o)?, o.config, handle)?
+        let again = parse_options(["--save-dir", dir.path(), "--state-file", session, leech.ui.SAMPLE_MAGNET])?
+        let engine = configured(again)?
+        let snap = engine.snapshot(1)
+        assert snap.torrents.len() == 2
+        assert snap.selected is .Some(d) && d.info_hash == v2
     }
 }

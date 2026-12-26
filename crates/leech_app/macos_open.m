@@ -22,11 +22,29 @@ static uint32_t g_head, g_count;
 // Something was refused since the last poll that said so.
 static bool g_dropped;
 
+// NSString can contain NULs. Never turn an invalid event into a valid prefix.
+// Bound the UTF-16 length before allocating the UTF-8 representation.
+static NSData *checked_utf8(NSString *text, size_t cap) {
+    if (!text.length || text.length > cap) return nil;
+    NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data.length || data.length > cap || memchr(data.bytes, 0, data.length)) return nil;
+    return data;
+}
+
+uint64_t leech_macos_open_home(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSData *home = checked_utf8(NSHomeDirectory(), cap);
+        if (!home || !out) return 0;
+        [home getBytes:out length:home.length];
+        return home.length;
+    }
+}
+
 static void push_item(uint32_t kind, NSString *text) {
-    const char *utf8 = text.UTF8String;
-    size_t len = utf8 ? strlen(utf8) : 0;
-    uint8_t *copy = len > 0 && len <= MAX_BYTES ? malloc(len) : NULL;
-    if (copy) memcpy(copy, utf8, len);
+    NSData *data = checked_utf8(text, MAX_BYTES);
+    size_t len = data.length;
+    uint8_t *copy = len ? malloc(len) : NULL;
+    if (copy) [data getBytes:copy length:len];
     os_unfair_lock_lock(&g_lock);
     if (copy && g_count < MAX_ITEMS) {
         g_ring[(g_head + g_count) % MAX_ITEMS] = (OpenItem){ copy, (uint32_t)len, kind };
@@ -54,7 +72,10 @@ static void push_item(uint32_t kind, NSString *text) {
     NSAppleEventDescriptor *files = [[event paramDescriptorForKeyword:keyDirectObject] coerceToDescriptorType:typeAEList];
     // One item past the bound is enough to record that some were refused.
     NSInteger n = MIN(files.numberOfItems, (NSInteger)MAX_ITEMS + 1);
-    for (NSInteger i = 1; i <= n; i++) push_item(OPEN_FILE, [files descriptorAtIndex:i].fileURLValue.path);
+    for (NSInteger i = 1; i <= n; i++) {
+        NSURL *url = [files descriptorAtIndex:i].fileURLValue;
+        push_item(OPEN_FILE, url.isFileURL ? url.path : nil);
+    }
 }
 @end
 
@@ -71,19 +92,21 @@ static void take_events(LeechOpenHandler *handler) {
 void leech_macos_open_install(void) {
     static LeechOpenHandler *handler;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        handler = [LeechOpenHandler new];
-        // AppKit replaces a document handler installed before it starts to launch with its own, which
-        // shows an alert that this app cannot open documents. One installed from here on stays.
-        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillFinishLaunchingNotification
-                                                        object:nil
-                                                         queue:nil
-                                                    usingBlock:^(NSNotification *note) {
-            (void)note;
-            take_events(handler);
-        }];
-    });
-    take_events(handler);
+    @autoreleasepool {
+        dispatch_once(&once, ^{
+            handler = [LeechOpenHandler new];
+            // AppKit replaces a document handler installed before it starts to launch with its own, which
+            // shows an alert that this app cannot open documents. One installed from here on stays.
+            [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillFinishLaunchingNotification
+                                                            object:nil
+                                                             queue:nil
+                                                        usingBlock:^(NSNotification *note) {
+                (void)note;
+                take_events(handler);
+            }];
+        });
+        take_events(handler);
+    }
 }
 
 /// Moves the oldest item into `out` and returns its kind in the high and its length in the low 32 bits.
@@ -100,7 +123,7 @@ uint64_t leech_macos_open_poll(uint8_t *out, size_t cap) {
         item.kind = OPEN_DROPPED;
     }
     os_unfair_lock_unlock(&g_lock);
-    if (item.len > cap) {
+    if (item.len > cap || (item.len && !out)) {
         item.kind = OPEN_DROPPED;
         item.len = 0;
     }

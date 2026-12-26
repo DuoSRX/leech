@@ -4,6 +4,12 @@
 
 void leech_macos_open_install(void) {}
 
+uint64_t leech_macos_open_home(uint8_t *out, size_t cap) {
+    (void)out;
+    (void)cap;
+    return 0;
+}
+
 uint64_t leech_macos_open_poll(uint8_t *out, size_t cap) {
     (void)out;
     (void)cap;
