@@ -1,4 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#16a34a"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">L</text>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2b0914"/>
+      <stop offset="100%" stop-color="#110408"/>
+    </linearGradient>
+    <linearGradient id="art" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ff4d63"/>
+      <stop offset="100%" stop-color="#c9122e"/>
+    </linearGradient>
+    <linearGradient id="vein" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#6ef2ea"/>
+      <stop offset="100%" stop-color="#2eb8b0"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="15" fill="url(#bg)"/>
+  <rect x="1" y="1" width="62" height="62" rx="14" fill="none" stroke="#ff5c72" stroke-opacity="0.28" stroke-width="1.5"/>
+  <path d="M18 16v17c0 8.5 6.3 15 14 15v-8c-3.4 0-6-3.1-6-7V16h-8z" fill="url(#art)"/>
+  <path d="M46 16v17c0 8.5-6.3 15-14 15v-8c3.4 0 6-3.1 6-7V16h8z" fill="url(#vein)"/>
+  <circle cx="32" cy="44" r="3.5" fill="#fff2ec"/>
 </svg>
