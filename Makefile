@@ -5,7 +5,7 @@ APP_VERSION ?=
 APP_BUILD ?=
 APP := dist/Leech.app
 BIN := $(APP)/Contents/MacOS
-SOURCES := $(shell find crates -name '*.blood') workspace.blood package.lock
+SOURCES := $(shell find crates -name '*.blood' -o -name '*.c' -o -name '*.m') workspace.blood package.lock
 
 .PHONY: FORCE all build daemon package run demo check test lint wasm verify-offline media clean
 all: build
