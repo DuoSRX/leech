@@ -2,6 +2,12 @@
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
+if [ -z "${BLOOD_CC:-}" ] && command -v brew >/dev/null 2>&1; then
+    llvm_clang="$(brew --prefix llvm 2>/dev/null)/bin/clang"
+    if [ -x "$llvm_clang" ]; then
+        export BLOOD_CC="$llvm_clang"
+    fi
+fi
 if [ -z "${BLOOD_WASM_LD:-}" ]; then
     if command -v wasm-ld >/dev/null 2>&1; then
         BLOOD_WASM_LD="$(command -v wasm-ld)"
