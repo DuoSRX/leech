@@ -13,5 +13,7 @@ blood-out/
 
 # Scratch & temporary renders
 scratch/
+__pycache__/
+*.pyc
 *.tmp
 .DS_Store
