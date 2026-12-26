@@ -2,7 +2,7 @@
 namespace leech.app
 
 priv fn run_window(move state: leech.ui.UiState, o: Options, meter: std.sync.Mutex<leech.engine.Meter>) -> u8
-    needs { ui.WindowHost, leech.core.LeechSession, std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio }
+    needs { ui.WindowHost, MacOpen, leech.core.LeechSession, std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio, std.sys.Fs }
 {
     let spec = ui.app.WindowSpec {
         kind: .Standard {
@@ -10,6 +10,7 @@ priv fn run_window(move state: leech.ui.UiState, o: Options, meter: std.sync.Mut
             min: .Some(ui.app.Size.new(1180.0, 760.0))
         }
     }
+    MacOpen.install()
     let r = ui.app.Runner.open<ui.app.Main, leech.ui.UiMsg>()
     defer r.close()
     while (r.next(
@@ -20,6 +21,7 @@ priv fn run_window(move state: leech.ui.UiState, o: Options, meter: std.sync.Mut
         },
         |_id, s, mut v| { leech.ui.draw(s, mut v) },
         |mut s, move msg, mut cmds| {
+            if msg is .Tick { .. } { take_opens(mut s) }
             if leech.ui.update(mut s, move msg, mut cmds) is .Some(cmd) { dispatch(mut s, cmd.clone()) }
         },
     )) {

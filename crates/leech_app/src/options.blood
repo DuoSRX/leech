@@ -3,6 +3,7 @@ namespace leech.app
 pub const USAGE: str = """
     leech [--mock] [--seedbox URL | --remote-url URL] [--auth-token TOKEN]
           [--save-dir DIR] [--torrent FILE] [--host local|remote]
+          [MAGNET | FILE.torrent]...
     leech --daemon [--bind 127.0.0.1:7878] [--web-dir ./web] [--save-dir DIR]
           [--auth-token TOKEN] [--add FILE_OR_MAGNET]
     leech --download FILE_OR_MAGNET --out DIR [--timeout 120] [--sequential]
@@ -28,6 +29,8 @@ pub struct Options {
     pub sequential: bool = false
     pub remote: str = ""
     pub source: str = ""
+    /// Magnet links and `.torrent` paths given without a flag.
+    pub opens: Vec<str> = []
     pub stats: str = ""
     pub timeout: u64 = 120
     pub config: leech.engine.DaemonConfig = leech.engine.DaemonConfig { public_deck: true, port: 7878, peer_port: 0, web_dir: .Some("./web") }
@@ -95,14 +98,26 @@ pub fn Options.check_live(o: Options) fails { BadOption } {
         fail BadOption.Invalid { flag: "--host", value: o.host.clone() }
     }
     if o.host == "remote" && o.remote == "" { fail BadOption.Missing { flag: "--seedbox" } }
-    // At most one transfer is queued before the first frame.
-    if o.select is .Some(ix) && ix != 0 {
+    // The engine selects the transfer it was given last, so an index says something only if there is one.
+    let given = o.opens.len() + if o.source == "" { 0u64 } else { 1u64 }
+    if o.select is .Some(ix) && (ix != 0 || given > 1) {
         fail BadOption.Invalid { flag: "--select", value: "$ix" }
     }
 }
 
-pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
+priv fn is_magnet(text: str) -> bool { std.text.starts_with(text, "magnet:?") }
+
+priv fn is_torrent_path(path: str) -> bool { std.text.ends_with(std.text.lower(path), ".torrent") }
+
+/// LaunchServices starts an app in `/`, where its owner cannot write.
+priv fn downloads_dir(cwd: str, home: str) -> str {
+    if cwd == "/" && home != "" { std.path.join(home, "Downloads") } else { "Downloads" }
+}
+
+/// `downloads` is where a desktop session without `--save-dir` keeps its files.
+pub fn parse_options(args: Vec<str>, downloads: str = "Downloads") -> Options fails { BadOption } {
     let o = Options {}
+    let save_dir: Option<str> = .None
     let resume = true
     let i: u64 = 0
     while i < args.len() {
@@ -116,6 +131,9 @@ pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
         if flag == "--daemon" { o.daemon = true; continue }
         if flag == "--mock" { o.mock = true; continue }
         if flag == "--sequential" { o.sequential = true; continue }
+        // Finder may pass its process serial number to an app it starts.
+        if std.text.starts_with(flag, "-psn_") { continue }
+        if !std.text.starts_with(flag, "-") && (is_magnet(flag) || is_torrent_path(flag)) { o.opens.push(move flag); continue }
         if !std.text.starts_with(flag, "--") { fail BadOption.Unknown { flag } }
         if i >= args.len() { fail BadOption.Missing { flag } }
         let value = args[i].clone()
@@ -129,7 +147,7 @@ pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
             o.download = flag == "--download"
         }
         else if flag == "--seedbox" || flag == "--remote-url" { o.remote = move value }
-        else if flag == "--out" || flag == "--save-dir" { o.config.save_dir = move value }
+        else if flag == "--out" || flag == "--save-dir" { save_dir = .Some(move value) }
         else if flag == "--state-file" { o.config.state_file = .Some(move value) }
         else if flag == "--web-dir" { o.config.web_dir = .Some(move value) }
         else if flag == "--auth-token" { o.config.auth_token = .Some(move value) }
@@ -162,11 +180,13 @@ pub fn parse_options(args: Vec<str>) -> Options fails { BadOption } {
         }
         else { fail BadOption.Unknown { flag } }
     }
+    o.config.save_dir = save_dir ?? if o.daemon { "Downloads" } else { downloads.clone() }
     let remote = o.remote != ""
     if (remote && (o.download || o.daemon || o.out != "" || o.mock))
         || (o.download && (o.daemon || o.out != "" || o.record_demo != "" || o.mock))
         || (o.daemon && (o.out != "" || o.record_demo != "" || o.mock))
         || (o.out != "" && o.record_demo != "")
+        || (!o.opens.is_empty() && (o.download || o.mock))
     {
         fail BadOption.Invalid { flag: "mode", value: "conflicting options" }
     }
@@ -239,4 +259,37 @@ test "bootstrap nodes need a host and a port" {
     for ok in hosts { assert complaint(["--bootstrap", ok.clone()]) == "" }
     let broken: Vec<str> = ["router.example.com", "router.example.com:0", "router.example.com:70000", ":6881", "::1", "a b:1", "user@host:1", "http://a:1"]
     for bad in broken { assert complaint(["--bootstrap", bad.clone()]) == "--bootstrap does not accept '$bad'" }
+}
+
+test "magnets and torrent files open without a flag, and Finder's serial number is ignored" {
+    let o = parse_options(["-psn_0_99999", "magnet:?xt=urn:btih:aa", "--save-dir", "d", "/tmp/A b.TORRENT", "c.torrent"])?
+    let want: Vec<str> = ["magnet:?xt=urn:btih:aa", "/tmp/A b.TORRENT", "c.torrent"]
+    assert o.opens == want && o.source == "" && o.config.save_dir == "d"
+    assert parse_options(["-psn_0_99999"])?.opens.is_empty()
+    assert parse_options(["--add", "a.torrent", "b.torrent"])?.source == "a.torrent"
+    // A flag is refused even if its name or its value could be a transfer.
+    assert complaint(["c.torrent", "--bad", "b.torrent"]) == "unknown option --bad"
+    assert complaint(["--bad.torrent", "b.torrent"]) == "unknown option --bad.torrent"
+    assert complaint(["--bad"]) == "--bad needs a value"
+    for bad in ["-x.torrent", "-psn", "notes.txt", "magnet:", "http://a/b", ""] {
+        assert complaint([bad.clone()]) == "unknown option $bad"
+    }
+}
+
+test "opened transfers do not combine with modes that would ignore them" {
+    let clash = "mode does not accept 'conflicting options'"
+    assert complaint(["a.torrent", "--mock"]) == clash
+    assert complaint(["a.torrent", "--download", "b.torrent", "--out", "d"]) == clash
+    assert complaint(["a.torrent", "--headless-render", "a.png", "--select", "0"]) == ""
+    assert complaint(["a.torrent", "b.torrent", "--select", "0"]) == "--select does not accept '0'"
+}
+
+test "an app that Finder started saves to the Downloads folder of its owner" {
+    assert downloads_dir("/", "/Users/me") == "/Users/me/Downloads"
+    assert downloads_dir("/", "") == "Downloads" && downloads_dir("/Users/me/src", "/Users/me") == "Downloads"
+    let o = parse_options([], "/Users/me/Downloads")?
+    assert o.config.save_dir == "/Users/me/Downloads"
+    assert o.config.state_file == .Some("/Users/me/Downloads/.leech-session.json")
+    assert parse_options(["--save-dir", "d"], "/Users/me/Downloads")?.config.save_dir == "d"
+    assert parse_options(["--daemon"], "/Users/me/Downloads")?.config.save_dir == "Downloads"
 }
