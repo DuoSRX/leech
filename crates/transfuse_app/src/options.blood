@@ -31,6 +31,7 @@ pub struct Options {
     pub source: str = ""
     /// Magnet links and `.torrent` paths given without a flag.
     pub opens: Vec<str> = []
+    pub peers: Vec<std.sys.SocketAddr> = []
     pub stats: str = ""
     pub timeout: u64 = 120
     pub config: transfuse.engine.DaemonConfig = transfuse.engine.DaemonConfig { public_deck: true, port: 7878, peer_port: 0, web_dir: .Some("./web") }
@@ -174,6 +175,14 @@ pub fn parse_options(args: Vec<str>, downloads: str = "Downloads") -> Options fa
         else if flag == "--bootstrap" {
             if !is_host_port(value) { fail BadOption.Invalid { flag, value } }
             o.config.bootstrap.push(move value)
+        }
+        else if flag == "--peer" {
+            let pair = std.text.rsplit_once(value, ":") ?? fail BadOption.Invalid { flag, value }
+            let ip_text = std.text.strip_prefix(pair.before, "[") ?? pair.before.clone()
+            let clean = std.text.strip_suffix(ip_text, "]") ?? ip_text.clone()
+            let ip = try { std.sys.IpAddr.parse(clean)? } catch { std.Malformed { .. } => fail BadOption.Invalid { flag, value } }
+            let port = number(flag, pair.after, 1, 65535)?.to_u16()
+            o.peers.push(std.sys.SocketAddr.from_ip(ip, port))
         }
         else if flag == "--timeout" { o.timeout = number(flag, value, 1, 604800)? }
         else if flag == "--peer-port" { o.config.peer_port = number(flag, value, 0, 65535)?.to_u16(); o.cli_peer_port = true }

@@ -37,6 +37,9 @@ priv fn load(mut e: transfuse.engine.SwarmEngine, source: str, o: Options)
         let raw = std.sys.Fs.read_regular_bounded_nofollow(source, TORRENT_MAX) ?? fail transfuse.engine.EngineError.Io
         e.add_torrent(raw, o.config.save_dir, o.sequential, .KeepExisting)?
     }
+    for peer in o.peers {
+        e.add_peer(hash, transfuse.core.PeerEndpoint { addr: peer })
+    }
     // KeepExisting returns the input hash. A restored hybrid may use a different key.
     try { e.apply(.SelectTorrent { info_hash: hash.to_hex() })? } catch {
         transfuse.engine.EngineError.Range => {
