@@ -1,0 +1,201 @@
+namespace transfuse.engine
+
+priv const VERIFY_WORKERS: u64 = 4
+// Across the input queue, running workers and output queue combined.
+// Each channel can hold the whole limit, so a worker never waits for the
+// reactor while holding the file cache, including during shutdown.
+priv const VERIFY_LIMIT: u64 = 8
+
+priv struct VerifyJob {
+    hash: [u8; 20]
+    generation: u64
+    piece: u32
+    peer: u32
+    endpoint: transfuse.core.PeerEndpoint
+    proof: Option<PieceProof>
+    root: str
+    spans: Vec<WriteSpan>
+    data: Vec<u8>
+}
+
+priv struct VerifyDone {
+    job: VerifyJob
+    error: Option<EngineError> = .None
+    detail: str = ""
+}
+
+priv struct VerifyPool {
+    jobs: std.sync.Channel<VerifyJob>
+    results: std.sync.Channel<VerifyDone>
+    files: std.sync.Mutex<Vec<CachedFile>>
+    wake: std.sys.Waker
+}
+
+priv fn new_verify_pool(mut poll: std.sys.Poller) -> VerifyPool fails { EngineError } {
+    // Peer tokens start at 3. The listener and UDP socket use 0 and 1.
+    let wake = poll.waker(std.sys.Token { raw: 2 }) ?? fail EngineError.Io
+    VerifyPool { jobs: std.sync.Channel.new<VerifyJob>(VERIFY_LIMIT),
+        results: std.sync.Channel.new<VerifyDone>(VERIFY_LIMIT),
+        files: std.sync.Mutex.new(Vec.new<CachedFile>()), wake: move wake }
+}
+
+priv fn release_pool(move pool: VerifyPool) needs { std.sys.Fs } {
+    let VerifyPool { jobs, results, files, wake } = move pool
+    jobs.release()
+    results.release()
+    wake.release()
+    let cache = files.into_inner()
+    for file in move cache { close_file(move file) }
+}
+
+priv fn close_pool_files(pool: VerifyPool, generation: Option<u64>) needs { std.sys.Fs } {
+    pool.files.with { mut files => close_files(mut files, generation) }
+}
+
+priv fn verify_worker(pool: VerifyPool) needs { std.sys.Fs } {
+    while true {
+        let job = pool.jobs.recv() ?? break
+        defer pool.wake.wake()
+        let done = VerifyDone { job: move job }
+        try {
+            verify_data(done.job.proof, done.job.spans, done.job.data)?
+        } catch { err => done.error = .Some(err) }
+        // The common case writes one range. Take its descriptor out of
+        // the cache so disjoint positional writes can proceed in parallel.
+        // Sample stamps and enqueue results under the same lock: even if
+        // writes finish out of order, the last publication has the last stat.
+        if done.error.is_none() && done.job.spans.len() == 1 && !done.job.spans[0].padding {
+            let lease: Option<CachedFile> = pool.files.with { mut files =>
+                try {
+                    let i = open_file(mut files, done.job.generation, done.job.root, done.job.spans[0], mut done.detail)?
+                    Option.Some(files.swap_remove(i) ?? fail EngineError.Io)
+                } catch {
+                    err => {
+                        done.error = .Some(err)
+                        Option<CachedFile>.None
+                    },
+                }
+            }
+            let .Some(file) = move lease else {
+                let _ = pool.results.send(move done)
+                continue
+            }
+            try {
+                write_payload(file, done.job.spans[0], done.job.data, mut done.detail)?
+            } catch { err => done.error = .Some(err) }
+            pool.files.with { mut files =>
+                done.job.spans[0].stamp = stamp_fd(file)
+                files.push(move file)
+                let _ = pool.results.send(move done)
+            }
+        } else {
+            pool.files.with { mut files =>
+                if done.error.is_none() {
+                    try {
+                        write_verified(mut files, done.job.generation, done.job.root, mut done.job.spans,
+                            done.job.data, mut done.detail)?
+                    } catch { err => done.error = .Some(err) }
+                }
+                let _ = pool.results.send(move done)
+            }
+        }
+    }
+}
+
+// Both paths use the same attribution rules, including when the sender
+// disconnects while its last piece is being checked. Return whether the
+// connection should close. A mixed-source failure only isolates the piece.
+priv fn piece_failed(mut t: Torrent, piece: u32, peer: u32, endpoint: transfuse.core.PeerEndpoint,
+    err: EngineError) -> bool
+{
+    let guilty = is_sole_source(t, piece, peer)
+    drop_piece(mut t, piece)
+    t.states[piece.to_u64()] = 5
+    if err is .Corrupt {
+        if !guilty {
+            isolate_piece(mut t, piece)
+            return false
+        }
+        // An isolated sender may have disconnected during verification.
+        for s in mut t.solo { if s.piece == piece { s.owner = 0 } }
+        ban_peer(mut t, endpoint)
+    }
+    if err is .Io | .BadPath {
+        let why = if t.disk.last_error != "" { t.disk.last_error.clone() } else { "Cannot write verified piece" }
+        stop_with_error(mut t, why)
+    }
+    if err is .Protocol { stop_with_error(mut t, "Torrent has data in its padding") }
+    true
+}
+
+priv fn piece_complete(mut t: Torrent, piece: u32) needs { std.sys.Fs } {
+    t.picker.reset_piece(piece)
+    t.verified(piece)
+    if t.disk.have.is_complete() {
+        t.disk.create_empty_files() ?? stop_with_error(mut t, "Cannot create empty files")
+        announce_completion(mut t)
+    }
+}
+
+priv fn SwarmEngine.accept_verified(mut e: SwarmEngine, pool: VerifyPool, move done: VerifyDone)
+    needs { std.sys.Fs }
+{
+    e.verifying -= 1
+    let job = move done.job
+    let .Some(i) = e.find(job.hash) else { return }
+    if e.torrents[i].generation != job.generation { return }
+    let piece = job.piece
+    finish_verification(mut e.torrents[i].disk, piece, move job.data)
+    e.dirty = true
+    if done.error is .Some(err) {
+        if done.detail != "" { e.torrents[i].disk.last_error = move done.detail }
+        if piece_failed(mut e.torrents[i], piece, job.peer, job.endpoint, err) {
+            e.disconnect.push(job.peer)
+        }
+    } else {
+        mark_verified(mut e.torrents[i].disk, piece, job.spans)
+        piece_complete(mut e.torrents[i], piece)
+    }
+    if e.torrents[i].disk.have.is_complete() || e.torrents[i].paused {
+        e.publish_now = true
+        if e.torrents[i].disk.verifying.is_empty() { close_pool_files(pool, .Some(job.generation)) }
+    }
+}
+
+priv fn collect_verified(mut e: SwarmEngine, pool: VerifyPool, wait_all: bool)
+    needs { std.sys.Fs } fails { EngineError }
+{
+    while e.verifying > 0 {
+        let done = if wait_all || e.verifying >= VERIFY_LIMIT {
+            pool.results.recv() ?? fail EngineError.Closed
+        } else {
+            let .Ok(next) = pool.results.try_recv() else { break }
+            move next
+        }
+        e.accept_verified(pool, move done)
+    }
+}
+
+// Finish accepted writes before removing files, changing a generation or
+// dropping reservations. An old job must never reopen a removed path.
+priv fn apply_live(mut e: SwarmEngine, pool: VerifyPool, cmd: transfuse.core.UiCommand)
+    needs { std.sys.Fs } fails { EngineError }
+{
+    match cmd {
+        .PauseAll | .SetFlowPreset { .. } => {
+            collect_verified(mut e, pool, true)?
+            close_pool_files(pool, .None)
+        },
+        .Pause { info_hash } | .Remove { info_hash, .. } | .Recheck { info_hash } |
+        .SetFilePriority { info_hash, .. } => {
+            for i in 0u64..e.torrents.len() {
+                if e.torrents[i].key != info_hash { continue }
+                if !e.torrents[i].disk.verifying.is_empty() { collect_verified(mut e, pool, true)? }
+                close_pool_files(pool, .Some(e.torrents[i].generation))
+                break
+            }
+        },
+        _ => {},
+    }
+    e.apply(cmd)?
+}

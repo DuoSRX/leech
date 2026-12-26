@@ -180,19 +180,39 @@ priv fn clear_ws_flight(mut t: Torrent, peer: u32, url: str) {
     }
 }
 
-priv fn apply_web_seed_result(mut e: SwarmEngine, move res: WebSeedResult, now: u64)
+priv fn write_web_piece(mut disk: DiskRing, piece: u32, data: [u8], generation: u64, pool: Option<view VerifyPool>)
+    needs { std.sys.Fs } fails { EngineError }
+{
+    let .Some(workers) = pool else { return disk.write_piece(piece, data)? }
+    let result = workers.files.with { mut files =>
+        try {
+            write_piece_cached(mut disk, piece, data, mut files, generation)?
+            Option<EngineError>.None
+        } catch { err => Option.Some(err) }
+    }
+    if result is .Some(err) { fail err }
+}
+
+priv fn apply_web_seed_result(mut e: SwarmEngine, move res: WebSeedResult, now: u64,
+    pool: Option<view VerifyPool> = .None)
     needs { std.sys.Fs }
 {
     let .Some(i) = e.find(res.hash) else { return }
-    let valid_gen = e.torrents[i].generation == res.generation
+    finish_web_request(mut e.torrents[i], move res, now, pool, mut e.dirty)
+}
+
+priv fn finish_web_request(mut t: Torrent, move res: WebSeedResult, now: u64,
+    pool: Option<view VerifyPool>, mut dirty: bool) needs { std.sys.Fs }
+{
+    let valid_gen = t.generation == res.generation
     if valid_gen {
-        clear_ws_flight(mut e.torrents[i], res.peer, res.url)
+        clear_ws_flight(mut t, res.peer, res.url)
     }
-    if !valid_gen || e.torrents[i].paused || e.torrents[i].checking > 0 {
+    if !valid_gen || t.paused || t.checking > 0 {
         return
     }
     let .Some(data) = move res.data else {
-        for ws in mut e.torrents[i].web_seeds {
+        for ws in mut t.web_seeds {
             if ws.url == res.url { web_seed_backoff(mut ws, now, false) }
         }
         return
@@ -205,39 +225,40 @@ priv fn apply_web_seed_result(mut e: SwarmEngine, move res: WebSeedResult, now: 
         if pos + len > data.len() { break }
         let slice = data.view_of()[pos..pos + len]
         pos += len
-        if e.torrents[i].disk.have.has(piece) { continue }
+        if t.disk.have.has(piece) || t.disk.verifying.contains(piece) { continue }
         try {
-            e.torrents[i].disk.write_piece(piece, slice)?
-            e.torrents[i].picker.reset_piece(piece)
-            e.torrents[i].verified(piece)
-            e.torrents[i].downloaded += len
+            write_web_piece(mut t.disk, piece, slice, res.generation, pool)?
+            t.disk.discard(piece)
+            t.picker.reset_piece(piece)
+            t.verified(piece)
+            t.downloaded += len
             wrote_any = true
-            e.dirty = true
+            dirty = true
         } catch {
             err => {
                 if err is .Corrupt {
-                    for ws in mut e.torrents[i].web_seeds {
+                    for ws in mut t.web_seeds {
                         if ws.url == res.url { web_seed_backoff(mut ws, now, true) }
                     }
                     return
                 } else if err is .Io | .BadPath {
-                    let why = if e.torrents[i].disk.last_error != "" { e.torrents[i].disk.last_error.clone() } else { "Cannot write verified piece" }
-                    stop_with_error(mut e.torrents[i], why)
+                    let why = if t.disk.last_error != "" { t.disk.last_error.clone() } else { "Cannot write verified piece" }
+                    stop_with_error(mut t, why)
                     return
                 } else if err is .Protocol {
-                    stop_with_error(mut e.torrents[i], "Torrent has data in its padding")
+                    stop_with_error(mut t, "Torrent has data in its padding")
                     return
                 }
             },
         }
     }
     if wrote_any {
-        for ws in mut e.torrents[i].web_seeds {
+        for ws in mut t.web_seeds {
             if ws.url == res.url { ws.fails = 0; ws.due = 0 }
         }
-        if e.torrents[i].disk.have.is_complete() {
-            e.torrents[i].disk.create_empty_files() ?? stop_with_error(mut e.torrents[i], "Cannot create empty files")
-            announce_completion(mut e.torrents[i])
+        if t.disk.have.is_complete() {
+            t.disk.create_empty_files() ?? stop_with_error(mut t, "Cannot create empty files")
+            announce_completion(mut t)
         }
     }
 }
@@ -272,13 +293,7 @@ priv fn pick_ws_batch(mut t: Torrent, peer: u32, max_bytes: u64) -> (Vec<u32>, V
     (move pieces, move lens, total)
 }
 
-priv fn schedule_web_seeds(mut e: SwarmEngine, jobs: std.sync.Channel<WebSeedJob>,
-    results: std.sync.Channel<WebSeedResult>, now: u64)
-    needs { std.sys.Fs }
-{
-    while results.try_recv() is .Ok(res) {
-        apply_web_seed_result(mut e, move res, now)
-    }
+priv fn ring_budget(e: SwarmEngine) -> u64 {
     let budget = DEFAULT_RING_BYTES
     for t in e.torrents {
         budget -= smaller(budget, t.disk.used_bytes())
@@ -286,6 +301,25 @@ priv fn schedule_web_seeds(mut e: SwarmEngine, jobs: std.sync.Channel<WebSeedJob
             budget -= smaller(budget, t.disk.length(f.piece).to_u64())
         }
     }
+    budget
+}
+
+priv fn schedule_web_seeds(mut e: SwarmEngine, jobs: std.sync.Channel<WebSeedJob>,
+    results: std.sync.Channel<WebSeedResult>, pool: VerifyPool, now: u64)
+    needs { std.sys.Fs } fails { EngineError }
+{
+    while results.try_recv() is .Ok(res) {
+        let .Some(i) = e.find(res.hash) else { continue }
+        if res.generation != e.torrents[i].generation { continue }
+        // Settle racing peer writes before updating the same file stamps.
+        if !e.torrents[i].disk.verifying.is_empty() { collect_verified(mut e, pool, true)? }
+        apply_web_seed_result(mut e, move res, now, .Some(pool))
+        if e.torrents[i].paused || e.torrents[i].disk.have.is_complete() {
+            e.publish_now = true
+            close_pool_files(pool, .Some(e.torrents[i].generation))
+        }
+    }
+    let budget = ring_budget(e)
     for i in 0u64..e.torrents.len() {
         if e.torrents[i].paused || e.torrents[i].checking > 0 || e.torrents[i].info.is_empty() ||
             !e.torrents[i].disk.fetch.files.is_empty() || e.torrents[i].disk.have.is_complete() ||

@@ -16,7 +16,6 @@ pub linear struct Network {
     priv links: Vec<Link>
     priv mux: UtpMux = UtpMux {}
     priv events: Vec<std.sys.PollEvent> = []
-    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
     // Lowered when the process runs out of descriptors, then raised again.
     priv ceiling: u64 = NO_CEILING
     priv raise_at: u64 = 0
@@ -275,8 +274,8 @@ priv fn tcp_flush(mut link: Link, fd: std.os.Fd, mut poll: std.sys.Poller, now: 
     }
 }
 
-priv fn tcp_io(mut link: Link, mut poll: std.sys.Poller, events: [std.sys.PollEvent], mut rx: std.bytes.Bytes,
-    mut e: SwarmEngine, port: u16, now: u64, mut budget: u64, mut more_io: bool)
+priv fn tcp_io(mut link: Link, mut poll: std.sys.Poller, events: [std.sys.PollEvent],
+    mut e: SwarmEngine, port: u16, now: u64, mut budget: u64, mut more_io: bool, pool: Option<view VerifyPool>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } fails { EngineError }
 {
     let .Some(fd) = link.fd else { fail .Closed }
@@ -307,29 +306,32 @@ priv fn tcp_io(mut link: Link, mut poll: std.sys.Poller, events: [std.sys.PollEv
         tcp_flush(mut link, fd, mut poll, now)?
         return
     }
-    rx.clear()
     let eof = false
+    let received = 0u64
     if readable {
-        // Drain up to 512 KiB per peer per tick reusing a single scratch buffer.
-        for _ in 0u64..4u64 {
-            let n = try { std.sys.Net.recv_upto(fd, mut rx, 131072)? }
+        // Small reads until the peer delivers blocks. Limit each turn to
+        // 2 MiB so a continuously readable socket cannot starve the others.
+        let batch = if link.peer.last_block_at == 0 { 16384u64 } else { 131072u64 }
+        for _ in 0u64..16u64 {
+            let n = try { std.sys.Net.recv_upto(fd, mut link.peer.inbox, batch)? }
                 catch { std.sys.IoError { kind: .WouldBlock, .. } => break, _ => fail EngineError.Io }
             if n == 0 {
                 eof = true
                 break
             }
-            if n < 131072 { break }
+            received += n
+            if n < batch { break }
         }
-        if rx.len() >= 524288 { more_io = true }
+        if received == 16 * batch { more_io = true }
     }
-    if eof && rx.len() == 0 { fail .Closed }
-    process_peer(mut link.peer, mut e, rx.view_of(), port, now, mut budget)?
+    if eof && received == 0 { fail .Closed }
+    process_inbox(mut link.peer, mut e, received, port, now, mut budget, pool)?
     if eof { fail .Closed }
     tcp_flush(mut link, fd, mut poll, now)?
 }
 
 priv fn utp_io(mut link: Link, mut mux: UtpMux, socket: std.os.Fd, mut e: SwarmEngine,
-    port: u16, now: u64, mut budget: u64)
+    port: u16, now: u64, mut budget: u64, pool: Option<view VerifyPool>)
     needs { std.sys.Net, std.sys.Fs, std.sys.Random } fails { EngineError }
 {
     for s in mut mux.streams {
@@ -338,7 +340,7 @@ priv fn utp_io(mut link: Link, mut mux: UtpMux, socket: std.os.Fd, mut e: SwarmE
         let done = s.closed || s.eof
         if done && data.is_empty() { fail .Closed }
         if !done { s.retry(socket, now * 1000)? }
-        process_peer(mut link.peer, mut e, data, port, now, mut budget)?
+        process_peer(mut link.peer, mut e, data, port, now, mut budget, pool)?
         if done { fail .Closed }
         let sent = s.write(socket, link.peer.tx.view_of(), now * 1000)?
         note_sent(mut link.peer, sent, now)?
@@ -417,12 +419,29 @@ priv fn check_batch(torrents: [Torrent], work: [u64]) -> Vec<bool>
     }
 }
 
+// One missing payload rules out every piece of a fresh single-file
+// download. Avoid allocating and scheduling one failed read per piece.
+priv fn missing_payload(t: Torrent) -> bool needs { std.sys.Fs } {
+    if t.checking != t.disk.have.piece_count() || t.disk.meta.files.len() != 1 ||
+        t.disk.meta.files[0].is_padding { return false }
+    let path = checked_path(t.disk.root, t.disk.meta.files[0].path) ?? return false
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        false
+    } catch { std.sys.IoError { kind, .. } => kind is .NotFound }
+}
+
 priv fn check_torrents(mut e: SwarmEngine, budget: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let room = budget
     let work = Vec.new<u64>()
     for i in 0u64..e.torrents.len() {
         let t = e.torrents[i]
         if t.paused || t.checking == 0 { continue }
+        if missing_payload(t) {
+            e.torrents[i].checking = 0
+            e.dirty = true
+            continue
+        }
         let n = t.disk.length(t.checking - 1).to_u64()
         if n > room { continue }
         room -= n
@@ -440,6 +459,7 @@ priv fn check_torrents(mut e: SwarmEngine, budget: u64) -> bool needs { std.sys.
             e.torrents[i].disk.have.set(piece)
             stamp_piece(mut e.torrents[i].disk, piece)
             e.torrents[i].verified(piece)
+            if piece == 0 && e.torrents[i].disk.have.is_complete() { e.publish_now = true }
         }
     }
     true
@@ -459,11 +479,18 @@ priv fn SwarmEngine.stop_stray_lookup(mut e: SwarmEngine) {
 pub fn SwarmEngine.step(mut e: SwarmEngine, mut net: Network, wait_ms: u64 = 5)
     needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { EngineError }
 {
+    poll_step(mut e, mut net, wait_ms, .None)?
+}
+
+priv fn poll_step(mut e: SwarmEngine, mut net: Network, wait_ms: u64, pool: Option<view VerifyPool>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { EngineError }
+{
     net.events.clear()
     let wait = if e.hashing || e.busy { 0u64 } else { wait_ms * 1000000 }
     e.busy = false
     let _ = std.sys.Poll.wait(mut net.poll, mut net.events, .Some(wait)) ?? fail EngineError.Io
     let now = std.sys.Clock.now() / 1000000
+    if pool is .Some(workers) { collect_verified(mut e, workers, false)? }
     net.recover(now)
     net.mux.limit = net.capacity(e)
     e.stop_stray_lookup()
@@ -479,11 +506,8 @@ pub fn SwarmEngine.step(mut e: SwarmEngine, mut net: Network, wait_ms: u64 = 5)
         e.bootstrap_due = now + 15000
     }
     e.dht.advance(net.socket, now)
-    let budget = DEFAULT_RING_BYTES
-    for t in mut e.torrents {
-        start_turn(mut t)
-        budget -= smaller(budget, t.disk.used_bytes())
-    }
+    for t in mut e.torrents { start_turn(mut t) }
+    let budget = ring_budget(e)
     e.hashing = check_torrents(mut e, budget)
     for i in 0u64..e.torrents.len() {
         if e.torrents[i].paused { continue }
@@ -531,20 +555,29 @@ pub fn SwarmEngine.step(mut e: SwarmEngine, mut net: Network, wait_ms: u64 = 5)
     let i = 0u64
     while i < net.links.len() {
         if (e.rates.limits.utp_only && net.links[i].fd.is_some()) ||
-            i >= net.capacity(e) {
+            i >= net.capacity(e) || e.disconnect.contains(net.links[i].peer.id) {
             net.drop_peer(mut e, i, now)
             continue
         }
         let ok = try {
             if net.links[i].fd.is_some() {
-                tcp_io(mut net.links[i], mut net.poll, net.events, mut net.rx, mut e, net.port, now, mut budget, mut more_io)?
+                tcp_io(mut net.links[i], mut net.poll, net.events, mut e, net.port, now, mut budget, mut more_io, pool)?
             } else {
-                utp_io(mut net.links[i], mut net.mux, net.socket, mut e, net.port, now, mut budget)?
+                utp_io(mut net.links[i], mut net.mux, net.socket, mut e, net.port, now, mut budget, pool)?
             }
             true
         } catch { EngineError.Closed | EngineError.Protocol | EngineError.Timeout | EngineError.Io |
             EngineError.Corrupt | EngineError.BadPath | EngineError.Range | EngineError.RingFull => false }
         if ok { i += 1 } else { net.drop_peer(mut e, i, now) }
+    }
+    if !e.disconnect.is_empty() {
+        // A verification may have finished mid-batch, after its sender's turn.
+        let j = 0u64
+        while j < net.links.len() {
+            if e.disconnect.contains(net.links[j].peer.id) { net.drop_peer(mut e, j, now) }
+            else { j += 1 }
+        }
+        e.disconnect.clear()
     }
     if more_io { e.busy = true }
 }

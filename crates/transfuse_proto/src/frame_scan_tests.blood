@@ -1,0 +1,30 @@
+namespace transfuse.proto
+
+test "the borrowed frame scanner enforces the same early limits as the decoder" {
+    for n in [1u32, 9u32, 10u32, 13u32, 49u32, transfuse.core.MAX_BLOCK_LEN + 9,
+        transfuse.core.MAX_BLOCK_LEN + 10, MAX_FRAME_LEN, MAX_FRAME_LEN + 1] {
+        for id in 0u8..255u8 {
+            let header = Vec.filled(5, id)
+            header.put_u32_be(0, n)
+            let decoder = FrameDecoder.new()
+            let accepts = try {
+                let _ = decoder.feed(header)?
+                true
+            } catch { err => err != .Frame }
+            let scanned = try {
+                let _ = scan_frame(header)?
+                true
+            } catch { err => err != .Frame }
+            assert accepts == scanned
+        }
+    }
+    let raw = encode_message(.Piece { piece: 3, offset: 9, data: [42] })?
+    for n in 0u64..raw.len() { assert scan_frame(raw.view_of()[0..n])?.is_none() }
+    assert scan_frame(raw)? == .Some(.Piece(transfuse.core.BlockSpec { piece: 3, offset: 9, length: 1 }))
+    raw.put_u32_be(9, 4294967295)
+    let invalid = try {
+        let _ = scan_frame(raw)?
+        false
+    } catch { err => err is .Frame }
+    assert invalid
+}

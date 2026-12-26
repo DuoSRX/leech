@@ -23,6 +23,8 @@ priv struct PiecePlan {
     // block is in both. `reserved` mirrors `Picker.pending`.
     received: Bitfield
     reserved: Bitfield
+    // Only endgame pieces can require cancellations on receive.
+    duplicated: bool = false
 }
 
 priv fn block_count(length: u32) -> u32 {
@@ -184,6 +186,7 @@ pub fn Picker.pick(mut p: Picker, peer: u32, have: Bitfield, peer_have: Bitfield
             p.plans[i].received = Bitfield.new(blocks)
             p.plans[i].reserved = Bitfield.new(blocks)
         }
+        if p.plans[i].reserved.has(block_index(block)) { p.plans[i].duplicated = true }
         p.plans[i].reserved.set(block_index(block))
         p.pending.push(Reservation { peer: peer, block: block })
     }
@@ -230,10 +233,31 @@ pub fn Picker.pick_from(mut p: Picker, peer: u32, candidates: [u32], have: Bitfi
             p.plans[i].received = Bitfield.new(blocks)
             p.plans[i].reserved = Bitfield.new(blocks)
         }
+        if p.plans[i].reserved.has(block_index(block)) { p.plans[i].duplicated = true }
         p.plans[i].reserved.set(block_index(block))
         p.pending.push(Reservation { peer: peer, block: block })
     }
     chosen
+}
+
+/// Continue a request batch on the piece just chosen. Stop at the first
+/// hole in the run so the caller can reapply its normal ranking rules.
+pub fn Picker.pick_next(mut p: Picker, peer: u32, previous: transfuse.core.BlockSpec) -> Option<transfuse.core.BlockSpec> {
+    if p.pending.is_empty() || p.pending[p.pending.len() - 1] != (Reservation { peer: peer, block: previous }) {
+        return .None
+    }
+    let i = previous.piece.to_u64()
+    if i >= p.plans.len() || p.plans[i].priority is .Skip { return .None }
+    let k = block_index(previous) + 1
+    if k >= p.plans[i].reserved.piece_count() || !p.plans[i].reserved.has(k - 1) ||
+        p.plans[i].reserved.has(k) || p.plans[i].received.has(k) { return .None }
+    let offset = k * transfuse.core.BLOCK_LEN
+    let left = p.plans[i].length - offset
+    let block = transfuse.core.BlockSpec { piece: previous.piece, offset: offset,
+        length: std.num.min<u32>(left, transfuse.core.BLOCK_LEN) }
+    p.plans[i].reserved.set(k)
+    p.pending.push(Reservation { peer: peer, block: block })
+    .Some(block)
 }
 
 /// Picks the first block of an untouched wanted piece (zero received, zero reserved)
@@ -343,13 +367,17 @@ pub fn Picker.release_block(mut p: Picker, peer: u32, block: transfuse.core.Bloc
 /// None means unsolicited, stale or already received. Some contains the
 /// requests to cancel on other peers, even if the list is empty.
 pub fn Picker.receive(mut p: Picker, peer: u32, block: transfuse.core.BlockSpec) -> Option<Vec<Reservation>> {
-    if !p.pending.contains(Reservation { peer: peer, block: block }) { return .None }
-    let cancels = Vec.new<Reservation>()
-    for r in p.pending {
-        if r.block == block && r.peer != peer { cancels.push(r) }
-    }
-    p.pending.retain { r => r.block != block }
     let i = block.piece.to_u64()
+    if i >= p.plans.len() || !p.plans[i].reserved.has(block_index(block)) { return .None }
+    let index = for j in 0u64..p.pending.len() {
+        if p.pending[j].peer == peer && p.pending[j].block == block { break j }
+    } else { return .None }
+    let _ = p.pending.swap_remove(index) ?? return .None
+    let cancels = Vec.new<Reservation>()
+    if p.plans[i].duplicated {
+        for r in p.pending { if r.block == block { cancels.push(r) } }
+        if !cancels.is_empty() { p.pending.retain { r => r.block != block } }
+    }
     p.plans[i].reserved.clear(block_index(block))
     p.plans[i].received.set(block_index(block))
     .Some(move cancels)
@@ -364,6 +392,7 @@ pub fn Picker.downloaded(p: Picker, piece: u32) -> bool {
 pub fn Picker.reset_piece(mut p: Picker, piece: u32) {
     if piece >= p.piece_count() { return }
     let i = piece.to_u64()
+    p.plans[i].duplicated = false
     p.plans[i].received = Bitfield.new(0)
     p.plans[i].reserved = Bitfield.new(0)
     p.pending.retain { r => r.block.piece != piece }

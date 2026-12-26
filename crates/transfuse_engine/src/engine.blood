@@ -226,8 +226,9 @@ priv fn isolate_piece(mut t: Torrent, piece: u32) {
 priv fn release_solo(mut t: Torrent, peer: u32) {
     for i in 0u64..t.solo.len() {
         if t.solo[i].owner != peer { continue }
-        t.solo[i].owner = 0
         let piece = t.solo[i].piece
+        if t.disk.verifying.contains(piece) { continue }
+        t.solo[i].owner = 0
         drop_piece(mut t, piece)
     }
 }
@@ -317,6 +318,9 @@ pub struct SwarmEngine {
     priv farewells: Vec<TrackerJob> = []
     priv hashing: bool = false
     priv busy: bool = false
+    priv verifying: u64 = 0
+    priv disconnect: Vec<u32> = []
+    priv publish_now: bool = false
     priv dirty: bool = false
     priv state_file: Option<str> = .None
     // Every spelling of the session file that a transfer could claim.
@@ -740,27 +744,27 @@ priv fn schedule_announces(mut e: SwarmEngine, jobs: std.sync.Channel<TrackerJob
 
 priv fn SwarmEngine.reactor(mut e: SwarmEngine, mut net: Network, handle: EngineHandle,
     jobs: std.sync.Channel<TrackerJob>, results: std.sync.Channel<TrackerResult>,
-    ws_jobs: std.sync.Channel<WebSeedJob>, ws_results: std.sync.Channel<WebSeedResult>)
+    ws_jobs: std.sync.Channel<WebSeedJob>, ws_results: std.sync.Channel<WebSeedResult>, pool: VerifyPool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
     fails { EngineError }
 {
+    errdefer { collect_verified(mut e, pool, true) ?? () }
+    e.busy = true
     let publish = 0u64
     let save_at = std.sys.Clock.now() / 1000000 + SAVE_INTERVAL_MS
     while !handle.stop.is_cancelled() {
         for _ in 0u64..32u64 {
             let .Ok(cmd) = handle.commands.try_recv() else { break }
             publish = 0
-            e.apply(cmd) ?? continue
+            apply_live(mut e, pool, cmd) ?? continue
         }
-        e.step(mut net)?
+        poll_step(mut e, mut net, 5, .Some(pool))?
         let now = std.sys.Clock.now() / 1000000
         schedule_announces(mut e, jobs, results, net.port(), now)
-        schedule_web_seeds(mut e, ws_jobs, ws_results, now)
-        for t in e.torrents {
-            if !t.paused && t.checking == 0 && !t.info.is_empty() && t.disk.have.is_complete() && e.dirty {
-                publish = 0
-                break
-            }
+        schedule_web_seeds(mut e, ws_jobs, ws_results, pool, now)?
+        if e.publish_now {
+            publish = 0
+            e.publish_now = false
         }
         save_if_due(mut e, now, mut save_at)
         // Peers wait meanwhile. On a slow disk or with a long queue, save
@@ -770,9 +774,12 @@ priv fn SwarmEngine.reactor(mut e: SwarmEngine, mut net: Network, handle: Engine
         if now >= publish {
             let snapshot = e.snapshot(now)
             std.sync.Shared.with_mutex(handle.latest) { mut frame => frame = move snapshot }
+            let _ = handle.updates.try_send(true)
             publish = now + 250
         }
     }
+    collect_verified(mut e, pool, true)?
+    close_pool_files(pool, .None)
     // Include commands accepted just before the window closed.
     while handle.commands.try_recv() is .Ok(cmd) { e.apply(cmd) ?? continue }
     flush_session(mut e)?
@@ -784,6 +791,8 @@ pub fn SwarmEngine.run(mut e: SwarmEngine, addr: std.sys.SocketAddr, handle: Eng
 {
     let net = Network.bind(addr)?
     defer net.close()
+    let pool = new_verify_pool(mut net.poll)?
+    defer release_pool(move pool)
     let jobs = std.sync.Channel.new<TrackerJob>(32)
     defer jobs.release()
     let results = std.sync.Channel.new<TrackerResult>(32)
@@ -795,6 +804,11 @@ pub fn SwarmEngine.run(mut e: SwarmEngine, addr: std.sys.SocketAddr, handle: Eng
     let cancel = handle.stop.share()
     defer cancel.close()
     scope {
+        let verifiers = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..VERIFY_WORKERS {
+            let worker = fork { verify_worker(pool) }
+            verifiers.push(move worker)
+        }
         let workers = Vec.new<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0u64..TRACKER_WORKERS {
             let worker = fork { tracker_worker(jobs, results, cancel) }
@@ -807,13 +821,15 @@ pub fn SwarmEngine.run(mut e: SwarmEngine, addr: std.sys.SocketAddr, handle: Eng
         }
         defer {
             handle.shutdown()
+            pool.jobs.close()
             jobs.close()
             results.close()
             ws_jobs.close()
             ws_results.close()
+            for worker in move verifiers { worker.join_ok() }
             for worker in move workers { worker.join_ok() }
             for worker in move ws_workers { worker.join_ok() }
         }
-        e.reactor(mut net, handle, jobs, results, ws_jobs, ws_results)?
+        e.reactor(mut net, handle, jobs, results, ws_jobs, ws_results, pool)?
     }
 }

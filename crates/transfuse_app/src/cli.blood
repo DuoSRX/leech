@@ -151,7 +151,7 @@ priv fn benchmark(o: Options, handle: transfuse.engine.EngineHandle, stop: std.t
         if stats.complete { return 0 }
         if trouble is .Some(why) { std.sys.Stdio.eprintln(why); return 1 }
         if expired { std.sys.Stdio.eprintln("Download timed out"); return 124 }
-        std.sys.Clock.sleep(std.time.millis(25))
+        handle.wait_snapshot(25000000)
     }
     1
 }

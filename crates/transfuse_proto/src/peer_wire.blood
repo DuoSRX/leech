@@ -226,6 +226,29 @@ pub fn decode_message(raw: [u8]) -> WireMessage fails { ProtoError } {
     }
 }
 
+/// The first complete frame in a byte stream. Piece payloads stay in the
+/// caller's buffer at [13..13 + block.length]. Other messages use decode_message.
+@derive(Copy, Eq)
+pub enum FrameHead {
+    Piece(transfuse.core.BlockSpec)
+    Message(u64)
+}
+
+pub fn scan_frame(raw: [u8]) -> Option<FrameHead> fails { ProtoError } {
+    if raw.len() < 4 { return .None }
+    let n = std.bytes.load_u32_be(raw, 0).to_u64()
+    if n > MAX_FRAME_LEN.to_u64() { fail .Frame }
+    if n == 0 { return .Some(.Message(4)) }
+    if raw.len() < 5 { return .None }
+    check_size(raw[4], n)?
+    if raw.len() < n + 4 { return .None }
+    if raw[4] != 7 { return .Some(.Message(n + 4)) }
+    let offset = std.bytes.load_u32_be(raw, 9)
+    if !valid_block(offset, n - 9) { fail .Frame }
+    .Some(.Piece(transfuse.core.BlockSpec { piece: std.bytes.load_u32_be(raw, 5),
+        offset: offset, length: (n - 9).to_u32() }))
+}
+
 pub struct FrameDecoder {
     priv pending: Vec<u8>
 }

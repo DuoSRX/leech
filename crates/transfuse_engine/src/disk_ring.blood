@@ -113,7 +113,7 @@ priv fn file_stamp(path: str) -> FileStamp needs { std.sys.Fs } {
 }
 
 /// Each unfinished piece reserves its entire payload before the first block.
-/// Completing a slot verifies and flushes it immediately, in any order.
+/// Both assembly and verification count against the same payload budget.
 pub struct DiskRing {
     pub meta: transfuse.proto.Metainfo
     pub root: str
@@ -122,7 +122,8 @@ pub struct DiskRing {
     priv fetch: LayerFetch
     // Indexed by file.
     priv stamps: Vec<FileStamp>
-    priv created_dirs: Vec<str> = []
+    // A detached buffer is still charged to used until the reactor gets it back.
+    priv verifying: Vec<u32> = []
     priv lengths: Vec<u32>
     priv slots: Vec<Slot>
     priv free_bufs: Vec<Vec<u8>> = []
@@ -181,48 +182,86 @@ pub fn DiskRing.first_file(d: DiskRing, start: u64) -> u64 {
     lo
 }
 
-priv fn DiskRing.matches(d: DiskRing, piece: u32, data: [u8]) -> bool {
+// Project just the hashes and covered file ranges into a worker job. A
+// worker never borrows mutable torrent state or clones the entire metainfo.
+priv struct PieceProof {
+    v1: Option<[u8; 20]> = .None
+    v2: Option<[u8; 32]> = .None
+    width: u32 = 0
+    covered: u64 = 0
+}
+
+priv fn piece_proof(d: DiskRing, piece: u32) -> Option<PieceProof> {
     let i = piece.to_u64()
-    if data.len() == 0 || data.len() != d.length(piece).to_u64() { return false }
+    let proof = PieceProof {}
     if d.meta.info_hash.v1_bytes().is_some() {
-        if i >= d.meta.pieces.len() || !transfuse.proto.verify_piece_v1(data, d.meta.pieces[i]) { return false }
+        if i >= d.meta.pieces.len() { return .None }
+        proof.v1 = .Some(d.meta.pieces[i])
     }
-    if d.meta.info_hash.v2_bytes().is_none() { return true }
+    if d.meta.info_hash.v2_bytes().is_none() { return .Some(move proof) }
     let size = d.meta.piece_length
     let start = i * size.to_u64()
     let idx = d.first_file(start)
-    if idx >= d.meta.file_roots.len() { return false }
-    let .Some(root) = d.meta.file_roots[idx] else { return false }
+    if idx >= d.meta.file_roots.len() { return .None }
+    let .Some(root) = d.meta.file_roots[idx] else { return .None }
     let file = d.meta.files[idx]
-    if file.offset > start { return false }
-    let n = smaller(file.offset + file.length - start, data.len())
+    if file.offset > start { return .None }
+    proof.covered = smaller(file.offset + file.length - start, d.length(piece).to_u64())
     if file.length <= size.to_u64() {
-        return transfuse.proto.verify_piece_v2(data[0..n], n.to_u32(), root)
-    }
-    if transfuse.proto.find_piece_layer(d.meta.piece_layers, root) is .Some(j) {
+        proof.width = proof.covered.to_u32()
+        proof.v2 = .Some(root)
+    } else if transfuse.proto.find_piece_layer(d.meta.piece_layers, root) is .Some(j) {
         let k = (start - file.offset) / size.to_u64()
-        let hashes = d.meta.piece_layers[j].hashes
-        return k < hashes.len() && transfuse.proto.verify_piece_v2(data[0..n], size, hashes[k])
+        if k >= d.meta.piece_layers[j].hashes.len() { return .None }
+        proof.width = size
+        proof.v2 = .Some(d.meta.piece_layers[j].hashes[k])
+    } else if !d.meta.piece_layers.is_empty() || proof.v1.is_none() {
+        // Only a hybrid magnet without layers may rely on v1 alone.
+        return .None
     }
-    // A hybrid fetched through a magnet has no layers at all. Its v1 piece
-    // hash, checked above, is then the only one and is sufficient.
-    d.meta.piece_layers.is_empty() && d.meta.info_hash.v1_bytes().is_some()
+    .Some(move proof)
 }
 
-// Padding is never stored and always reads back as zeros. Settle this for
-// the whole piece before its first byte reaches a file.
-priv fn DiskRing.padding_is_zero(d: DiskRing, piece: u32, data: [u8]) -> bool {
+priv fn matches(proof: Option<PieceProof>, data: [u8]) -> bool {
+    let .Some(h) = proof else { return false }
+    if h.v1 is .Some(v1) && !transfuse.proto.verify_piece_v1(data, v1) { return false }
+    if h.v2 is .Some(v2) { return transfuse.proto.verify_piece_v2(data[0..h.covered], h.width, v2) }
+    h.v1.is_some()
+}
+
+priv struct WriteSpan {
+    index: u64
+    path: str
+    at: u64
+    lo: u64
+    hi: u64
+    padding: bool
+    stamp: FileStamp = FileStamp {}
+}
+
+priv fn write_spans(d: DiskRing, piece: u32) -> Vec<WriteSpan> {
     let start = piece.to_u64() * d.meta.piece_length.to_u64()
-    let end = start + data.len()
+    let end = start + d.length(piece).to_u64()
+    let spans = Vec.new<WriteSpan>()
     for i in d.first_file(start)..d.meta.files.len() {
         let f = d.meta.files[i]
         if f.offset >= end { break }
-        if !f.is_padding || f.length == 0 { continue }
-        for j in (larger(start, f.offset) - start)..(smaller(end, f.offset + f.length) - start) {
-            if data[j] != 0 { return false }
-        }
+        if f.length == 0 { continue }
+        let lo = larger(start, f.offset)
+        let hi = smaller(end, f.offset + f.length)
+        spans.push(WriteSpan { index: i, path: f.path.clone(), at: lo - f.offset,
+            lo: lo - start, hi: hi - start, padding: f.is_padding })
     }
-    true
+    spans
+}
+
+// Padding is never stored. Check the entire piece before the first write.
+priv fn verify_data(proof: Option<PieceProof>, spans: [WriteSpan], data: [u8]) fails { EngineError } {
+    if !matches(proof, data) { fail .Corrupt }
+    for span in spans {
+        if !span.padding { continue }
+        for i in span.lo..span.hi { if data[i] != 0 { fail .Protocol } }
+    }
 }
 
 priv fn write_span(path: str, at: u64, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -237,34 +276,94 @@ priv fn write_span(path: str, at: u64, data: [u8]) needs { std.sys.Fs } fails { 
     }
 }
 
-priv fn write_span_stamped(path: str, at: u64, data: [u8], mut created_dirs: Vec<str>) -> FileStamp
-    needs { std.sys.Fs } fails { std.sys.IoError }
+// File descriptors are linear. The pool owns this cache for the lifetime
+// of run, and synchronous callers use a short-lived cache for one piece.
+priv linear struct CachedFile {
+    generation: u64
+    index: u64
+    path: str
+    fd: std.os.Fd
+}
+
+priv fn close_file(move file: CachedFile) needs { std.sys.Fs } {
+    let CachedFile { fd, .. } = move file
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn close_files(mut files: Vec<CachedFile>, generation: Option<u64>) needs { std.sys.Fs } {
+    let i = files.len()
+    while i > 0 {
+        i -= 1
+        if generation is .Some(g) && g != files[i].generation { continue }
+        let file = files.swap_remove(i) ?? continue
+        close_file(move file)
+    }
+}
+
+priv fn open_file(mut files: Vec<CachedFile>, generation: u64, root: str, span: WriteSpan, mut last_error: str)
+    -> u64 needs { std.sys.Fs } fails { EngineError }
 {
-    let parent = std.path.parent_view(path)
-    if parent is .Some(dir) {
-        let dir_str = dir.to_owned()
-        if !created_dirs.contains(dir_str) {
-            std.sys.Fs.make_dir_all(dir)?
-            if created_dirs.len() < 128 { created_dirs.push(move dir_str) }
-        }
+    for i in 0u64..files.len() {
+        if files[i].generation == generation && files[i].index == span.index { return i }
     }
-    let fd = try { std.sys.Fs.open(path, .ReadWriteCreateNoFollow)? } catch {
-        std.sys.IoError { kind: .NotFound, .. } => {
-            if parent is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
-            std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    // Allow one additional checked-out descriptor per worker.
+    while files.len() >= 32 - VERIFY_WORKERS {
+        let evicted = files.swap_remove(0) ?? fail EngineError.Io
+        close_file(move evicted)
+    }
+    let path = checked_path_reported(root, span.path, mut last_error)?
+    let fd = try {
+        if std.path.parent_view(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            last_error = format_disk_error(kind, path)
+            fail EngineError.Io
         },
-        _ => ?,
     }
-    defer std.sys.Fs.close_quiet(move fd)
-    let pos = 0u64
-    while pos < data.len() {
-        let n = std.sys.Fs.write_at(fd, at + pos, data[pos..data.len()])?
-        if n == 0 { fail std.sys.io(.UnexpectedEof, path) }
-        pos += n
+    files.push(CachedFile { generation: generation, index: span.index, path: move path, fd: move fd })
+    files.len() - 1
+}
+
+priv fn write_payload(file: CachedFile, span: WriteSpan, data: [u8], mut last_error: str)
+    needs { std.sys.Fs } fails { EngineError }
+{
+    let pos = span.lo
+    try {
+        while pos < span.hi {
+            let n = std.sys.Fs.write_at(file.fd, span.at + (pos - span.lo), data[pos..span.hi])?
+            if n == 0 { fail std.sys.io(.UnexpectedEof, file.path) }
+            pos += n
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            last_error = format_disk_error(kind, file.path)
+            fail EngineError.Io
+        },
     }
-    let st = std.sys.Fs.stat_fd(fd) ?? return FileStamp {}
+}
+
+priv fn stamp_fd(file: CachedFile) -> FileStamp needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_fd(file.fd) ?? return FileStamp {}
     if !(st.kind is .File) { return FileStamp {} }
     FileStamp { len: st.len, modified: std.num.max<i64>(st.modified.ns, 0).to_u64() }
+}
+
+priv fn write_verified(mut files: Vec<CachedFile>, generation: u64, root: str, mut spans: Vec<WriteSpan>,
+    data: [u8], mut last_error: str) needs { std.sys.Fs } fails { EngineError }
+{
+    for span in mut spans {
+        if span.padding { continue }
+        let i = open_file(mut files, generation, root, span, mut last_error)?
+        write_payload(files[i], span, data, mut last_error)?
+        span.stamp = stamp_fd(files[i])
+    }
+}
+
+priv fn mark_verified(mut d: DiskRing, piece: u32, spans: [WriteSpan]) {
+    for span in spans { if !span.padding { d.stamps[span.index] = span.stamp } }
+    d.have.set(piece)
+    if d.have.is_complete() { d.free_bufs.clear() }
 }
 
 priv fn DiskRing.transfer(d: DiskRing, piece: u32, offset: u32, mut data: Vec<u8>, write: bool)
@@ -289,32 +388,6 @@ priv fn DiskRing.transfer(d: DiskRing, piece: u32, offset: u32, mut data: Vec<u8
             let part = std.sys.Fs.read_exact_at(fd, lo - f.offset, hi - lo) ?? fail EngineError.Io
             data.copy_from_slice(lo - start, part, 0, part.len())
         }
-    }
-}
-
-priv fn DiskRing.write_verified(mut d: DiskRing, piece: u32, data: [u8])
-    needs { std.sys.Fs } fails { EngineError }
-{
-    if data.is_empty() || data.len() != d.length(piece).to_u64() { fail .Range }
-    d.last_error = ""
-    let start = piece.to_u64() * d.meta.piece_length.to_u64()
-    let end = start + data.len()
-    for i in d.first_file(start)..d.meta.files.len() {
-        let f = d.meta.files[i]
-        if f.offset >= end { break }
-        if f.length == 0 || f.is_padding { continue }
-        let lo = larger(start, f.offset)
-        let hi = smaller(end, f.offset + f.length)
-        let path = checked_path_reported(d.root, f.path, mut d.last_error)?
-        let stamp = try {
-            write_span_stamped(path, lo - f.offset, data[lo - start..hi - start], mut d.created_dirs)?
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                d.last_error = format_disk_error(kind, path)
-                fail EngineError.Io
-            },
-        }
-        d.stamps[i] = stamp
     }
 }
 
@@ -353,7 +426,7 @@ priv fn check_piece(d: DiskRing, piece: u32) -> bool needs { std.sys.Fs } {
     if n == 0 || n > d.cap - d.used { return false }
     let data = Vec.filled(n, 0u8)
     d.transfer(piece, 0, mut data, false) ?? return false
-    d.matches(piece, data)
+    matches(piece_proof(d, piece), data)
 }
 
 priv fn DiskRing.slot(d: DiskRing, piece: u32) -> Option<u64> {
@@ -368,14 +441,14 @@ priv fn DiskRing.slot(d: DiskRing, piece: u32) -> Option<u64> {
 priv fn DiskRing.take_slot(mut d: DiskRing, i: u64) -> Slot fails { EngineError } {
     let vacant = Slot { piece: 0, data: [], received: [] }
     let slot = std.Vec.replace(mut d.slots, i, move vacant) ?? fail EngineError.Range
-    d.used -= slot.data.len()
     d.occupied -= 1
     slot
 }
 
 pub fn DiskRing.discard(mut d: DiskRing, piece: u32) {
     let .Some(i) = d.slot(piece) else { return }
-    let _ = d.take_slot(i) ?? return
+    let slot = d.take_slot(i) ?? return
+    d.used -= slot.data.len()
 }
 
 pub fn DiskRing.clear_pending(mut d: DiskRing) {
@@ -384,10 +457,11 @@ pub fn DiskRing.clear_pending(mut d: DiskRing) {
     d.occupied = 0
     d.cursor = 0
     d.used = 0
+    for piece in d.verifying { d.used += d.length(piece).to_u64() }
 }
 
 priv fn DiskRing.recycle_buf(mut d: DiskRing, move buf: Vec<u8>) {
-    if buf.len() == d.meta.piece_length.to_u64() && d.free_bufs.len() < 16 {
+    if !d.have.is_complete() && buf.len() == d.meta.piece_length.to_u64() && d.free_bufs.len() < 16 {
         d.free_bufs.push(move buf)
     }
 }
@@ -395,7 +469,7 @@ priv fn DiskRing.recycle_buf(mut d: DiskRing, move buf: Vec<u8>) {
 pub fn DiskRing.reserve(mut d: DiskRing, piece: u32) -> u64 fails { EngineError } {
     if d.slot(piece) is .Some(i) { return i }
     let n = d.length(piece).to_u64()
-    if n == 0 || d.have.has(piece) { fail .Range }
+    if n == 0 || d.have.has(piece) || d.verifying.contains(piece) { fail .Range }
     if n > d.cap - d.used { fail .RingFull }
     let data = if n == d.meta.piece_length.to_u64() {
         d.free_bufs.pop() ?? Vec.filled(n, 0u8)
@@ -418,43 +492,39 @@ pub fn DiskRing.reserve(mut d: DiskRing, piece: u32) -> u64 fails { EngineError 
     i
 }
 
-pub fn DiskRing.write_block(mut d: DiskRing, b: transfuse.core.BlockSpec, data: [u8]) -> bool
-    needs { std.sys.Fs } fails { EngineError }
+priv fn assemble(mut d: DiskRing, b: transfuse.core.BlockSpec, data: [u8]) -> Option<Vec<u8>>
+    fails { EngineError }
 {
     let size = d.length(b.piece)
     if b.offset >= size || b.offset % transfuse.core.BLOCK_LEN != 0 || b.length.to_u64() != data.len() ||
         data.len() != smaller((size - b.offset).to_u64(), 16384) { fail .Range }
     let i = d.reserve(b.piece)?
     let k = b.offset.to_u64() / 16384
-    if d.slots[i].received[k] { return false }
+    if d.slots[i].received[k] { return .None }
     d.slots[i].data.copy_from_slice(b.offset.to_u64(), data, 0, data.len())
     d.slots[i].received[k] = true
     d.slots[i].count += 1
-    if d.slots[i].count != d.slots[i].received.len() { return false }
+    if d.slots[i].count != d.slots[i].received.len() { return .None }
     let done = d.take_slot(i)?
-    let ok_hash = d.matches(b.piece, done.data)
-    let ok_pad = if ok_hash { d.padding_is_zero(b.piece, done.data) } else { false }
-    if !ok_hash {
-        d.recycle_buf(move done.data)
-        fail .Corrupt
-    }
-    // The hash is right, so the torrent itself is at fault and not a peer.
-    if !ok_pad {
-        d.recycle_buf(move done.data)
-        fail .Protocol
-    }
-    let write_res = try {
-        d.write_verified(b.piece, done.data.view_of())?
-        true
-    } catch {
-        err => {
-            d.recycle_buf(move done.data)
-            fail err
-        },
-    }
-    let _ = write_res
-    d.recycle_buf(move done.data)
-    d.have.set(b.piece)
+    .Some(move done.data)
+}
+
+priv fn release_buf(mut d: DiskRing, move data: Vec<u8>) {
+    d.used -= data.len()
+    d.recycle_buf(move data)
+}
+
+priv fn finish_verification(mut d: DiskRing, piece: u32, move data: Vec<u8>) {
+    d.verifying.retain { k => k != piece }
+    release_buf(mut d, move data)
+}
+
+pub fn DiskRing.write_block(mut d: DiskRing, b: transfuse.core.BlockSpec, data: [u8]) -> bool
+    needs { std.sys.Fs } fails { EngineError }
+{
+    let .Some(buf) = move assemble(mut d, b, data)? else { return false }
+    defer release_buf(mut d, move buf)
+    d.write_piece(b.piece, buf)?
     true
 }
 
@@ -462,11 +532,20 @@ pub fn DiskRing.write_block(mut d: DiskRing, b: transfuse.core.BlockSpec, data: 
 pub fn DiskRing.write_piece(mut d: DiskRing, piece: u32, data: [u8])
     needs { std.sys.Fs } fails { EngineError }
 {
-    if d.have.has(piece) || data.len() != d.length(piece).to_u64() { fail .Range }
-    if !d.matches(piece, data) { fail .Corrupt }
-    if !d.padding_is_zero(piece, data) { fail .Protocol }
-    d.write_verified(piece, data)?
-    d.have.set(piece)
+    let files = Vec.new<CachedFile>()
+    defer { for file in move files { close_file(move file) } }
+    write_piece_cached(mut d, piece, data, mut files, 0)?
+}
+
+priv fn write_piece_cached(mut d: DiskRing, piece: u32, data: [u8], mut files: Vec<CachedFile>, generation: u64)
+    needs { std.sys.Fs } fails { EngineError }
+{
+    if d.have.has(piece) || data.is_empty() || data.len() != d.length(piece).to_u64() { fail .Range }
+    let spans = write_spans(d, piece)
+    verify_data(piece_proof(d, piece), spans, data)?
+    d.last_error = ""
+    write_verified(mut files, generation, d.root, mut spans, data, mut d.last_error)?
+    mark_verified(mut d, piece, spans)
 }
 
 /// No piece covers an empty file, so nothing else would ever create it.

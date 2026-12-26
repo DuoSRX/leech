@@ -1,0 +1,195 @@
+namespace transfuse.engine
+
+priv fn deliver(mut e: SwarmEngine, mut p: TcpPeerConn, pool: VerifyPool, raw: [u8], now: u64)
+    needs { std.sys.Fs, std.sys.Random } fails { EngineError }
+{
+    let budget = e.torrents[0].disk.cap_bytes() - e.torrents[0].disk.used_bytes()
+    start_turn(mut e.torrents[0])
+    process_peer(mut p, mut e, raw, 6881, now, mut budget, .Some(pool))?
+}
+
+test "worker holds the ring charge until BEP 52 verification and reuses the open file" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = pattern(32769)
+        let e = SwarmEngine.new(dir.path())?
+        let _ = e.add_torrent(sample_v2(data), dir.path(), false)?
+        e.torrents[0].checking = 0
+        e.torrents[0].disk.cap = 32768
+        let p = join(mut e, 1, true, 1000)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let pool = new_verify_pool(mut poll)?
+        defer release_pool(move pool)
+        scope {
+            let worker = fork { verify_worker(pool) }
+            defer {
+                pool.jobs.close()
+                worker.join_ok()
+            }
+            deliver(mut e, mut p, pool, wire([.HaveAll, .Unchoke]), 1000)?
+            let raw = wire([piece_of(data, block(0, 0, 16384), 32768), .KeepAlive,
+                piece_of(data, block(0, 16384, 16384), 32768)])
+            // Split a header, a payload and a keepalive across reads.
+            let start = 0u64
+            for end in [3u64, 12u64, 29u64, 16399u64, raw.len()] {
+                deliver(mut e, mut p, pool, raw[start..end], 1001)?
+                start = end
+            }
+            assert e.verifying == 1 && e.torrents[0].disk.used_bytes() == 32768
+            assert e.torrents[0].disk.have.count_have() == 0 && e.torrents[0].done == 0
+            let full = try {
+                let _ = e.torrents[0].disk.reserve(1)?
+                false
+            } catch { err => err is .RingFull }
+            assert full
+            collect_verified(mut e, pool, true)?
+            assert e.torrents[0].disk.used_bytes() == 0 && e.torrents[0].done == 32768
+            assert e.torrents[0].disk.free_bufs.len() == 1
+            assert pool.files.with({ files => files.len() }) == 1
+            deliver(mut e, mut p, pool, b"", 1200)?
+            deliver(mut e, mut p, pool, wire([piece_of(data, block(1, 0, 1), 32768)]), 1201)?
+            disconnected(mut e, p)
+            collect_verified(mut e, pool, true)?
+            assert e.publish_now && e.torrents[0].disk.have.is_complete()
+            assert pool.files.with({ files => files.len() }) == 0
+            assert e.torrents[0].disk.used_bytes() == 0 && e.torrents[0].done == data.len()
+            assert std.sys.Fs.read(dir.join("test.bin")?)? == data
+            let session = dir.join("state.json")?
+            e.save_session(session)?
+            let restored = SwarmEngine.new(dir.path())?
+            assert restored.restore_session(session)? == 1
+            assert restored.torrents[0].checking == 0 && restored.torrents[0].disk.have.is_complete()
+        }
+    }
+}
+
+test "worker rejects a link planted between assembly and the first write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let victim = dir.join("victim")?
+        std.sys.Fs.write(victim, b"precious")?
+        let e = fresh(dir.path(), b"abc", 16384)?
+        let p = join(mut e, 1, true, 1000)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let pool = new_verify_pool(mut poll)?
+        defer release_pool(move pool)
+        deliver(mut e, mut p, pool, wire([.HaveAll, .Unchoke]), 1000)?
+        deliver(mut e, mut p, pool, wire([.Piece { piece: 0, offset: 0, data: bytes(b"abc") }]), 1001)?
+        std.sys.Fs.symlink(victim, dir.join("test.bin")?)?
+        pool.jobs.close()
+        verify_worker(pool)
+        collect_verified(mut e, pool, true)?
+        assert e.torrents[0].paused && e.torrents[0].banned.is_empty()
+        assert std.text.contains(e.torrents[0].disk.last_error, "symlink")
+        assert e.torrents[0].disk.used_bytes() == 0 && e.torrents[0].done == 0
+        assert std.sys.Fs.read(victim)? == bytes(b"precious")
+    }
+}
+
+test "worker attributes corrupt pieces after disconnect and isolates mixed sources" {
+    provide { std.sys.Host } {
+        for mixed in [false, true] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let data = pattern(32768)
+            let e = fresh(dir.path(), data, 32768)?
+            let evil = join(mut e, 1, false, 1000)?
+            let good = join(mut e, 2, false, 1000)?
+            let poll = std.sys.Poll.open()?
+            defer std.sys.Poll.close(mut poll) ?? ()
+            let pool = new_verify_pool(mut poll)?
+            defer release_pool(move pool)
+            deliver(mut e, mut evil, pool, wire([.Bitfield([128]), .Unchoke]), 1000)?
+            deliver(mut e, mut evil, pool, wire([garbage(block(0, 0, 16384))]), 1001)?
+            let tail = wire([piece_of(data, block(0, 16384, 16384), 32768)])
+            if mixed {
+                deliver(mut e, mut evil, pool, wire([.Choke]), 1002)?
+                deliver(mut e, mut good, pool, wire([.Bitfield([128]), .Unchoke]), 1002)?
+                deliver(mut e, mut good, pool, tail, 1003)?
+            } else {
+                deliver(mut e, mut evil, pool, tail, 1003)?
+            }
+            disconnected(mut e, evil)
+            pool.jobs.close()
+            verify_worker(pool)
+            collect_verified(mut e, pool, true)?
+            assert e.torrents[0].disk.used_bytes() == 0 && e.torrents[0].states[0] == 5
+            assert e.torrents[0].banned.is_empty() == mixed
+            assert e.torrents[0].solo.is_empty() != mixed
+            assert !e.torrents[0].paused && !std.sys.Fs.exists(dir.join("test.bin")?)?
+        }
+    }
+}
+
+test "live commands settle writes before resetting or removing a torrent" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let pool = new_verify_pool(mut poll)?
+        defer release_pool(move pool)
+        let data = pattern(16384 * 16)
+        let e = fresh(dir.path(), data, 16384)?
+        let key = e.torrents[0].key.clone()
+        let p = join(mut e, 1, true, 1000)?
+        scope {
+            let a = fork { verify_worker(pool) }
+            let b = fork { verify_worker(pool) }
+            defer {
+                pool.jobs.close()
+                a.join_ok()
+                b.join_ok()
+            }
+            deliver(mut e, mut p, pool, wire([.HaveAll, .Unchoke]), 1000)?
+            let batch = Vec.new<transfuse.proto.WireMessage>()
+            for i in 0u32..8u32 { batch.push(piece_of(data, block(i, 0, 16384), 16384)) }
+            deliver(mut e, mut p, pool, wire(batch), 1001)?
+            assert e.verifying == 8
+            apply_live(mut e, pool, .Pause { info_hash: key.clone() })?
+            assert e.verifying == 0 && e.torrents[0].disk.used_bytes() == 0
+            assert e.torrents[0].done == 131072 && e.torrents[0].paused
+            assert pool.files.with({ files => files.len() }) == 0
+            assert e.torrents[0].disk.stamps[0] == file_stamp(dir.join("test.bin")?)
+            apply_live(mut e, pool, .Resume { info_hash: key.clone() })?
+            let q = join(mut e, 2, true, 1100)?
+            deliver(mut e, mut q, pool, wire([.HaveAll, .Unchoke]), 1100)?
+            deliver(mut e, mut q, pool, wire([piece_of(data, block(8, 0, 16384), 16384)]), 1101)?
+            assert e.verifying == 1
+            apply_live(mut e, pool, .Remove { info_hash: key.clone(), delete_files: true })?
+            assert e.verifying == 0 && e.torrents.is_empty()
+            assert pool.files.with({ files => files.len() }) == 0
+            assert !std.sys.Fs.exists(dir.join("test.bin")?)?
+        }
+    }
+}
+
+test "worker refuses verified nonzero padding before writing the first span" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let doc = bytes(b"d4:infod5:filesld6:lengthi3e4:pathl1:aeed4:attr1:p6:lengthi2e4:pathl4:.pad1:2eee4:name1:x12:piece lengthi16384e6:pieces20:")
+        doc.push_bytes(std.crypto.sha1(b"abcXY"))
+        doc.push_bytes(b"ee")
+        let e = SwarmEngine.new(dir.path())?
+        let _ = e.add_torrent(doc, dir.path(), false)?
+        e.torrents[0].checking = 0
+        let p = join(mut e, 1, true, 1000)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let pool = new_verify_pool(mut poll)?
+        defer release_pool(move pool)
+        deliver(mut e, mut p, pool, wire([.HaveAll, .Unchoke]), 1000)?
+        deliver(mut e, mut p, pool, wire([.Piece { piece: 0, offset: 0, data: bytes(b"abcXY") }]), 1001)?
+        pool.jobs.close()
+        verify_worker(pool)
+        collect_verified(mut e, pool, true)?
+        assert e.torrents[0].paused && e.torrents[0].banned.is_empty()
+        assert e.torrents[0].error == .Some("Torrent has data in its padding")
+        assert !std.sys.Fs.exists(dir.join("x/a")?)?
+    }
+}
