@@ -39,6 +39,50 @@ priv fn summary(t: Torrent) -> leech.core.TorrentSummary {
         error_message: t.error.clone() }
 }
 
+priv fn magnet_escape(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out = Vec.with_capacity<u8>(raw.len())
+    let hex = b"0123456789ABCDEF"
+    for b in raw {
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+            b == '-' || b == '_' || b == '.' || b == '~'
+        if ok {
+            out.push(b)
+        } else {
+            out.push('%')
+            out.push(hex[(b / 16u8).to_u64()])
+            out.push(hex[(b % 16u8).to_u64()])
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn detail_magnet_uri(t: Torrent) -> str {
+    if t.magnet_uri is .Some(uri) && uri != "" { return uri.clone() }
+    let out = "magnet:?"
+    let has_v1 = false
+    if t.hash.v1_bytes() is .Some(v1) {
+        out = "${out}xt=urn:btih:${std.enc.hex_str(v1)}"
+        has_v1 = true
+    }
+    if t.hash.v2_bytes() is .Some(v2) {
+        let sep = if has_v1 { "&" } else { "" }
+        out = "${out}${sep}xt=urn:btmh:1220${std.enc.hex_32(v2)}"
+    }
+    if t.disk.meta.name != "" {
+        out = "${out}&dn=${magnet_escape(t.disk.meta.name)}"
+    }
+    let added = 0u64
+    for tr in t.trackers {
+        if added >= 5u64 { break }
+        if tr.view_data.url != "" {
+            out = "${out}&tr=${magnet_escape(tr.view_data.url)}"
+            added += 1u64
+        }
+    }
+    out
+}
+
 priv fn detail(t: Torrent, now: u64) -> leech.core.TorrentDetail {
     let files = Vec.new<leech.core.FileView>()
     let size = t.disk.meta.piece_length.to_u64()
@@ -65,6 +109,7 @@ priv fn detail(t: Torrent, now: u64) -> leech.core.TorrentDetail {
     for i in 0u64..take { states.push(t.states[i * t.states.len() / take]) }
     leech.core.TorrentDetail { info_hash: t.key.clone(), piece_count: t.disk.have.piece_count(),
         piece_length: t.disk.meta.piece_length, hash_mode: t.hash.hash_mode_label(), save_dir: t.disk.root.clone(),
+        magnet_uri: detail_magnet_uri(t),
         piece_states: move states, files: move files, peers: t.peers.clone(), trackers: move trackers }
 }
 
@@ -74,6 +119,9 @@ pub fn SwarmEngine.snapshot(mut e: SwarmEngine, now_ms: u64) -> leech.core.UiSna
     snap.seq = e.seq
     snap.timestamp_ms = now_ms
     snap.flow_preset = e.preset
+    let settings = e.settings.clone()
+    settings.save_dir = e.root.clone()
+    snap.settings = move settings
     snap.dht_nodes = e.dht.routing_table_node_count()
     let dt = larger(now_ms, e.last) - e.last
     let sample = e.last == 0 || dt >= 500

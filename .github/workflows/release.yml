@@ -21,7 +21,7 @@ permissions:
 jobs:
   package:
     name: Build & package macOS arm64
-    runs-on: macos-26
+    runs-on: macos-15
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       notarize: ${{ steps.meta.outputs.notarize }}

@@ -11,7 +11,30 @@ const now = () => BigInt(Math.floor(performance.now()))
 const buffers = new Map()
 // Frame flags, and the clip index that stands for no clip.
 const ANIMATING = 4, HAS_DEADLINE = 8, MODAL = 64, NO_CLIP = 0xffffffff
-let wasm, width, height, scale, frameWake, timerWake, flags = 0
+let wasm, width, height, scale, frameWake, timerWake, flags = 0, fieldFocused = false
+
+const torrentPicker = document.createElement('input')
+torrentPicker.type = 'file'
+torrentPicker.accept = '.torrent'
+torrentPicker.hidden = true
+document.body.appendChild(torrentPicker)
+torrentPicker.onchange = async () => {
+  const file = torrentPicker.files?.[0]
+  torrentPicker.value = ''
+  if (!file) return
+  await sendTorrentFile(file)
+}
+
+async function sendTorrentFile(file) {
+  if (socket?.readyState !== WebSocket.OPEN) return
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  let bin = ''
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
+  }
+  const bencode_base64 = btoa(bin)
+  socket.send(JSON.stringify({ AddTorrentBytes: { bencode_base64, save_dir: null, sequential: false } }))
+}
 
 // Reconnect waits double from the first to the second value (ms).
 const RETRY_MIN = 1000, RETRY_MAX = 30000
@@ -44,11 +67,32 @@ function upload(text, send) {
 function flushCommands() {
   for (;;) {
     const size = wasm.leech_wasm_take_command_json(0, 0)
-    if (!size) return
+    if (!size) break
     const p = reserve('command', size)
     wasm.leech_wasm_take_command_json(p, size)
     if (socket?.readyState === WebSocket.OPEN) {
       socket.send(decoder.decode(new Uint8Array(wasm.memory.buffer, p, size)))
+    }
+  }
+  if (!wasm.leech_wasm_take_action_json) return
+  for (;;) {
+    const size = wasm.leech_wasm_take_action_json(0, 0)
+    if (!size) return
+    const p = reserve('action', size)
+    wasm.leech_wasm_take_action_json(p, size)
+    const action = JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, p, size)))
+    if (action.kind === 'copy' && action.text) {
+      navigator.clipboard?.writeText(action.text).catch(() => {})
+    } else if (action.kind === 'open_torrent') {
+      torrentPicker.click()
+    } else if (action.kind === 'paste_magnet') {
+      navigator.clipboard?.readText().then(t => {
+        const trimmed = (t || '').trim()
+        if (trimmed.startsWith('magnet:?') && wasm.leech_wasm_open_magnet_text) {
+          upload(trimmed, wasm.leech_wasm_open_magnet_text)
+          step()
+        }
+      }).catch(() => {})
     }
   }
 }
@@ -289,6 +333,7 @@ function step(kind = 1, mods = 0, a = 0, b = 0) {
     if (scale !== (window.devicePixelRatio || 1)) resize()
     paint(frame)
     flags = frame.h[1]
+    fieldFocused = !!(frame.h[14] || frame.h[15])
     rest()
     if (!online) return
     if (flags & ANIMATING) frameWake = requestAnimationFrame(() => step())
@@ -342,23 +387,47 @@ function bindInput() {
     step()
     return taken
   }
-  canvas.onpaste = e => {
-    if (!(flags & MODAL)) return
+  canvas.ondragover = e => { e.preventDefault() }
+  canvas.ondrop = e => {
     e.preventDefault()
-    edit(2,e.clipboardData.getData('text/plain').trim())
+    for (const file of e.dataTransfer?.files || []) {
+      if (file.name.toLowerCase().endsWith('.torrent')) sendTorrentFile(file)
+    }
+  }
+  canvas.onpaste = e => {
+    const text = e.clipboardData.getData('text/plain').trim()
+    if (fieldFocused || (flags & MODAL)) {
+      e.preventDefault()
+      edit(2, text)
+    } else if (text.startsWith('magnet:?') && wasm.leech_wasm_open_magnet_text) {
+      e.preventDefault()
+      upload(text, wasm.leech_wasm_open_magnet_text)
+      step()
+    }
   }
   canvas.onkeydown = e => {
-    // AltGr types characters, and Windows reports it as Ctrl+Alt.
     const typing = e.getModifierState('AltGraph')
-    if (e.isComposing || e.metaKey || ((e.ctrlKey || e.altKey) && !typing)) return
-    const code = keys[e.key], modal = flags & MODAL
-    if (modal && e.key === 'Backspace') edit(3)
-    else if (modal && e.key === 'Delete') edit(4)
-    else if (modal && [...e.key].length === 1 && edit(1,e.key)) {}
-    // Outside a dialog the arrows, Home and End still scroll the page.
-    else if (code && (modal || code < 60000)) {
-      // Holding Enter or Space must not press a button over and over.
-      if (!e.repeat || code === 9 || code > 60000) step(7,e.shiftKey ? 2 : 0,code)
+    if (e.isComposing) return
+    const editing = fieldFocused || (flags & MODAL)
+    const modBits = (e.metaKey || e.ctrlKey ? 1 : 0) | (e.shiftKey ? 2 : 0) | (e.altKey ? 4 : 0)
+    if ((e.metaKey || e.ctrlKey) && !typing) {
+      const k = e.key.toLowerCase()
+      if (k === 'n' || k === 'o' || k === 'f' || k === ',' || k === '/' || (e.shiftKey && k === 'c')) {
+        step(7, modBits, k.codePointAt(0))
+        e.preventDefault()
+      }
+      return
+    }
+    if (e.altKey && !typing) return
+    const code = keys[e.key]
+    if (editing && e.key === 'Backspace') edit(3)
+    else if (editing && e.key === 'Delete') edit(4)
+    else if (editing && [...e.key].length === 1 && edit(1, e.key)) {}
+    else if (code) {
+      if (!e.repeat || code === 9 || code > 60000) step(7, e.shiftKey ? 2 : 0, code)
+    }
+    else if (!editing && [...e.key].length === 1) {
+      step(7, e.shiftKey ? 2 : 0, e.key.codePointAt(0))
     }
     else return
     e.preventDefault()

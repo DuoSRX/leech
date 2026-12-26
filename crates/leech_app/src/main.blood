@@ -10,7 +10,8 @@ priv fn launch() -> u8
     needs { std.sys.Env, std.sys.HostTelemetry, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, ui.WindowHost, MacOpen }
 {
-    let downloads = downloads_dir(std.os.env("HOME") ?? "")
+    let home = std.os.env("HOME") ?? ""
+    let downloads = downloads_dir(home)
     let o = try { parse_options(std.os.args(), downloads)? } catch {
         e => {
             std.sys.Stdio.eprintln("leech: ${e.message()}\n\n$USAGE")
@@ -21,6 +22,26 @@ priv fn launch() -> u8
         say(USAGE)
         return 0u8
     }
+    let desktop_mode = !o.mock && !o.daemon && !o.download && o.out == ""
+    let prefs_file: Option<str> = if desktop_mode { prefs_path(home) } else { .None }
+    let prefs = if prefs_file is .Some(p) { load_prefs(p) } else { DesktopPrefs {} }
+    if desktop_mode {
+        if !o.cli_save_dir && prefs.settings.save_dir != "" {
+            o.config.save_dir = prefs.settings.save_dir.clone()
+            if o.config.state_file.is_some() {
+                o.config.state_file = .Some(std.path.join(o.config.save_dir, ".leech-session.json"))
+            }
+        }
+        if !o.cli_peer_port && prefs.settings.listen_port != 0u16 {
+            o.config.peer_port = prefs.settings.listen_port
+        }
+        if !o.cli_remote && prefs.remote_url != "" {
+            o.remote = prefs.remote_url.clone()
+            if o.config.auth_token.is_none() && prefs.remote_token != "" {
+                o.config.auth_token = .Some(prefs.remote_token.clone())
+            }
+        }
+    }
     if !o.mock {
         try { o.check_live()? } catch {
             e => {
@@ -29,7 +50,7 @@ priv fn launch() -> u8
             }
         }
         let loading = ""
-        let engine = try { start_engine(o, mut loading)? } catch {
+        let engine = try { start_engine(o, mut loading, prefs)? } catch {
             e => {
                 let why = match e {
                     .Io => "the file could not be read",
@@ -48,23 +69,25 @@ priv fn launch() -> u8
             return 0
         }
         let state = leech.ui.UiState.new()
+        state.set_desktop_prefs(o.remote, o.config.auth_token ?? "")
         state.ingest(engine.snapshot(std.sys.Clock.now() / 1000000))
         decorate(mut state, o)
         if o.out != "" {
             return render_png(move state, o)
         }
-        return live(move engine, move state, o)
+        return live(move engine, move state, o, prefs_file)
     }
     let shared = std.sync.Shared.new_mutex(leech.core.MockSwarm.new())
     defer std.sync.Shared.release_mutex(move shared)
     provide { leech.core.LeechSession.Mock(shared) } {
         let state = leech.ui.UiState.new()
+        state.set_desktop_prefs("", "")
         prepare(mut state, o)
         if o.record_demo != "" { record_demo(move state, o) }
         else if o.out == "" {
             let meter = std.sync.Mutex.new(leech.engine.Meter {})
             defer { let _ = meter.into_inner() }
-            run_window(move state, o, meter)
+            run_window(move state, o, meter, .None)
         }
         else { render_png(move state, o) }
     }
@@ -135,7 +158,7 @@ priv fn decorate(mut state: leech.ui.UiState, o: Options) {
 /// How often the mock engine advances and the deck takes a new snapshot.
 pub const TICK_MS: u32 = 250u32
 
-priv fn live(move engine: leech.engine.SwarmEngine, move state: leech.ui.UiState, o: Options) -> u8
+priv fn live(move engine: leech.engine.SwarmEngine, move state: leech.ui.UiState, o: Options, prefs_file: Option<str>) -> u8
     needs { std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll,
         std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, MacOpen }
 {
@@ -166,7 +189,7 @@ priv fn live(move engine: leech.engine.SwarmEngine, move state: leech.ui.UiState
             leech.engine.run_swarm(move e, o.config, handle)?
         }
         let result = if o.download { benchmark(o, handle, stop) }
-            else { desktop(client, handle, o, stop, meter, bridge, outgoing, move state) }
+            else { desktop(client, handle, o, stop, meter, bridge, outgoing, move state, prefs_file) }
         handle.shutdown()
         if worker.join() is .Err(_) {
             std.sys.Stdio.eprintln("Swarm engine failed")
@@ -179,7 +202,7 @@ priv fn live(move engine: leech.engine.SwarmEngine, move state: leech.ui.UiState
 /// Shows the window, with the seedbox link beside it, until the person closes it.
 priv fn desktop(client: Option<RemoteWsClient>, handle: leech.engine.EngineHandle, o: Options, stop: std.tasks.CancelSource,
     meter: std.sync.Mutex<leech.engine.Meter>, bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<leech.core.UiCommand>,
-    move state: leech.ui.UiState) -> u8
+    move state: leech.ui.UiState, prefs_file: Option<str>) -> u8
     needs { std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random,
         std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, MacOpen }
 {
@@ -189,7 +212,7 @@ priv fn desktop(client: Option<RemoteWsClient>, handle: leech.engine.EngineHandl
             defer done.store(true, .Release)
             if client is .Some(c) { remote_worker(c, bridge, outgoing) }
         }
-        let code = provide { Desktop(handle, o.remote, stop, meter, bridge, outgoing) } { run_window(move state, o, meter) }
+        let code = provide { Desktop(handle, o.remote, stop, meter, bridge, outgoing) } { run_window(move state, o, meter, prefs_file) }
         outgoing.close()
         handle.shutdown()
         await_flush(done)

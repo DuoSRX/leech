@@ -7,6 +7,7 @@ priv const SAVE_INTERVAL_MS: u64 = 5000
 pub struct SessionState {
     pub version: u32 = 1
     pub flow_preset: leech.core.FlowPreset
+    pub settings: leech.core.EngineSettings = leech.core.EngineSettings {}
     pub selected: Option<str>
     pub torrents: Vec<PersistedTorrent>
 }
@@ -110,7 +111,9 @@ priv fn restore_hashes(mut d: DiskRing, chunks: [str]) fails { EngineError } {
 }
 
 pub fn SwarmEngine.export_session(e: SwarmEngine) -> SessionState {
-    let state = SessionState { flow_preset: e.preset, selected: .None, torrents: [] }
+    let settings = e.settings.clone()
+    settings.save_dir = e.root.clone()
+    let state = SessionState { flow_preset: e.preset, settings: move settings, selected: .None, torrents: [] }
     if e.selected != "" { state.selected = .Some(e.selected.clone()) }
     for t in e.torrents {
         let urls = Vec.new<str>()
@@ -279,8 +282,11 @@ pub fn SwarmEngine.restore_session(mut e: SwarmEngine, path: str) -> u64
 {
     let .Some(state) = read_session(path)? else { return 0 }
     if !e.torrents.is_empty() { fail .Protocol }
+    let restored = state.settings.clone()
+    restored.save_dir = e.root.clone()
     let next = SwarmEngine { root: e.root.clone(), peer_id: e.peer_id, dht: e.dht.clone(),
-        rates: traffic(state.flow_preset), epoch: e.epoch, reserved: session_names(e.root, path) }
+        settings: restored.clone(), allow_root_change: e.allow_root_change,
+        rates: traffic_with(state.flow_preset, restored), epoch: e.epoch, reserved: session_names(e.root, path) }
     for saved in state.torrents { next.restore_one(saved)? }
     let selected = state.selected.unwrap_or("")
     if selected != "" && !next.torrents.any({ t => t.key == selected }) { fail .Corrupt }
@@ -288,6 +294,7 @@ pub fn SwarmEngine.restore_session(mut e: SwarmEngine, path: str) -> u64
     e.epoch = next.epoch
     e.selected = move selected
     e.preset = state.flow_preset
+    e.settings = move next.settings
     e.rates = move next.rates
     e.torrents.len()
 }

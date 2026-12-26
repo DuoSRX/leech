@@ -6,7 +6,7 @@ Package {
         macos: Link {
             c_sources: ["macos_open.m"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra"]
-            frameworks: ["AppKit", "Foundation"]
+            frameworks: ["AppKit", "Foundation", "UserNotifications"]
         }
         linux: Link {
             c_sources: ["macos_open_stub.c"]

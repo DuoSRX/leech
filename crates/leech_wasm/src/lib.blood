@@ -5,9 +5,16 @@ extern service Slot {
     fn set(id: u64) = "leech_wasm_store";
 }
 
+@derive(std.Json)
+priv struct WebAction {
+    kind: str
+    text: str = ""
+}
+
 priv struct App {
     state: leech.ui.UiState = leech.ui.UiState.new()
     pending: Vec<str> = []
+    actions: Vec<str> = []
 }
 
 priv struct Deck {
@@ -44,6 +51,21 @@ priv fn update(mut app: App, move msg: leech.ui.UiMsg, move cmds: ui.Cmds<leech.
             app.state.report("")
         }
     }
+    if app.state.take_action() is .Some(action) {
+        match move action {
+            .CopyText { text, label } => {
+                app.actions.push(std.json.encode(WebAction { kind: "copy", text }))
+                app.state.report(label)
+            },
+            .OpenTorrentPicker => {
+                app.actions.push(std.json.encode(WebAction { kind: "open_torrent" }))
+            },
+            .PasteMagnetFromClipboard => {
+                app.actions.push(std.json.encode(WebAction { kind: "paste_magnet" }))
+            },
+            _ => {},
+        }
+    }
     cmds
 }
 
@@ -53,11 +75,8 @@ pub fn step(now_ms: u64, kind: u32, mods: u32, a: i32, b: i32) -> i32 {
         if Slot.get() == 0 { return 0 }
         std.hot.with_box_mut<Deck, i32>(Slot.get()) { mut d =>
             let h = d.surface.step_with(mut d.app, nanos(now_ms), kind, mods, a, b, draw, update)
-            // This host draws the editor on the canvas. ui.web normally filters
-            // single-line field runs for hosts with a native DOM input overlay.
-            if d.app.state.magnet.open {
-                h.runs = d.surface.shell.core.fb.runs.len().to_u32()
-            }
+            // This host draws all text fields on the canvas rather than using a DOM overlay.
+            h.runs = d.surface.shell.core.fb.runs.len().to_u32()
             ui.web.write_header(h, mut d.header).to_i32()
         }
     }
@@ -107,6 +126,35 @@ pub fn take_command_json(mut out: [u8]) -> u32 {
     }
 }
 
+@export("leech_wasm_take_action_json")
+pub fn take_action_json(mut out: [u8]) -> u32 {
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        let d = std.hot.box_take<Deck>(Slot.get())
+        defer std.hot.box_put(Slot.get(), move d)
+        if d.app.actions.is_empty() { return 0u32 }
+        let n = std.text.len(d.app.actions[0])
+        if out.len() >= n {
+            let _ = std.slice.copy_from<u8>(mut out, d.app.actions[0])
+            d.app.actions.drop_front(1)
+        }
+        n.to_u32()
+    }
+}
+
+@export("leech_wasm_open_magnet_text")
+pub fn open_magnet_text(data: [u8]) -> i32 {
+    let text = std.text.from_utf8_slice(data) ?? return 0
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        std.hot.with_box_mut<Deck, i32>(Slot.get()) { mut d =>
+            d.app.state.open_magnet_with(std.text.trim(text))
+            d.surface.win.invalidate()
+            1
+        }
+    }
+}
+
 @export("leech_wasm_frame_header")
 pub fn frame_header(mut out: [u32]) -> u32 {
     provide { Slot } {
@@ -153,12 +201,9 @@ pub fn copy_runs(mut out: [ui.engine.TextRun]) -> u32 {
         if Slot.get() == 0 { return 0 }
         let d = std.hot.box_take<Deck>(Slot.get())
         defer std.hot.box_put(Slot.get(), move d)
-        if d.app.state.magnet.open {
-            let runs = d.surface.shell.core.fb.runs.view_of()
-            if out.len() >= runs.len() { let _ = std.slice.copy_from(mut out, runs) }
-            return runs.len().to_u32()
-        }
-        d.surface.copy_runs(mut out)
+        let runs = d.surface.shell.core.fb.runs.view_of()
+        if out.len() >= runs.len() { let _ = std.slice.copy_from(mut out, runs) }
+        runs.len().to_u32()
     }
 }
 
@@ -232,9 +277,9 @@ test "Wasm deck keeps frame state and drains commands once" {
     assert step(1, 1, 0, 0, 0) == 1
     let h = [0u32; 32]
     assert frame_header(mut h) == 32 && h[0] == 2 && h[2] > 0 && h[5] > 0 && h[7] > 0
-    // Donor preset in the top bar. HostEvent positions are sixteenths of a point.
-    assert step(2, 4, 0, 19200, 384) == 1
-    assert step(3, 5, 0, 19200, 384) == 1
+    // Donor preset in the top bar (shifted left by Settings button). HostEvent positions are sixteenths of a point.
+    assert step(2, 4, 0, 17824, 384) == 1
+    assert step(3, 5, 0, 17824, 384) == 1
     let buf = [0u8; 256]
     let required = take_command_json(mut buf[0..1])
     let n = take_command_json(mut buf)

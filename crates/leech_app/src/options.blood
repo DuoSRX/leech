@@ -46,6 +46,9 @@ pub struct Options {
     pub select: Option<u64> = .None
     pub preset: Option<leech.core.FlowPreset> = .None
     pub help: bool = false
+    pub cli_save_dir: bool = false
+    pub cli_peer_port: bool = false
+    pub cli_remote: bool = false
 }
 
 pub enum BadOption {
@@ -162,8 +165,8 @@ pub fn parse_options(args: Vec<str>, downloads: str = "Downloads") -> Options fa
             o.source = move value
             o.download = flag == "--download"
         }
-        else if flag == "--seedbox" || flag == "--remote-url" { o.remote = move value }
-        else if flag == "--out" || flag == "--save-dir" { save_dir = .Some(move value) }
+        else if flag == "--seedbox" || flag == "--remote-url" { o.remote = move value; o.cli_remote = true }
+        else if flag == "--out" || flag == "--save-dir" { save_dir = .Some(move value); o.cli_save_dir = true }
         else if flag == "--state-file" { o.config.state_file = .Some(move value) }
         else if flag == "--web-dir" { o.config.web_dir = .Some(move value) }
         else if flag == "--auth-token" { o.config.auth_token = .Some(move value) }
@@ -173,7 +176,7 @@ pub fn parse_options(args: Vec<str>, downloads: str = "Downloads") -> Options fa
             o.config.bootstrap.push(move value)
         }
         else if flag == "--timeout" { o.timeout = number(flag, value, 1, 604800)? }
-        else if flag == "--peer-port" { o.config.peer_port = number(flag, value, 0, 65535)?.to_u16() }
+        else if flag == "--peer-port" { o.config.peer_port = number(flag, value, 0, 65535)?.to_u16(); o.cli_peer_port = true }
         else if flag == "--bind" {
             let pair = std.text.rsplit_once(value, ":") ?? fail BadOption.Invalid { flag, value }
             let ip = std.text.strip_prefix(pair.before, "[") ?? pair.before.clone()

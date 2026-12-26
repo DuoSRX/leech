@@ -275,7 +275,18 @@ priv struct Traffic {
 }
 
 priv fn traffic(preset: leech.core.FlowPreset) -> Traffic {
+    traffic_with(preset, leech.core.EngineSettings {})
+}
+
+priv fn traffic_with(preset: leech.core.FlowPreset, settings: leech.core.EngineSettings) -> Traffic {
     let limits = preset.limits()
+    if settings.down_limit_bps > 0 { limits.down_limit_bps = settings.down_limit_bps }
+    if settings.up_limit_bps > 0 { limits.up_limit_bps = settings.up_limit_bps }
+    if settings.max_peers_per_torrent > 0 {
+        let clamped = smaller(settings.max_peers_per_torrent.to_u64(), 500).to_u32()
+        limits.max_peers_per_torrent = clamped
+        if limits.max_global_peers < clamped { limits.max_global_peers = clamped }
+    }
     Traffic { limits: limits, download: limiter(limits.down_limit_bps), upload: limiter(limits.up_limit_bps) }
 }
 
@@ -285,6 +296,8 @@ pub struct SwarmEngine {
     priv torrents: Vec<Torrent> = []
     priv selected: str = ""
     priv preset: leech.core.FlowPreset = .OpenVein
+    priv settings: leech.core.EngineSettings = leech.core.EngineSettings {}
+    priv allow_root_change: bool = false
     priv rates: Traffic
     priv root: str
     priv seq: u64 = 0
@@ -310,7 +323,19 @@ pub fn SwarmEngine.new(root: str) -> SwarmEngine needs { std.sys.Random } fails 
     let seed = [0u8; 12]
     for i in 0u64..12u64 { seed[i] = data[i] }
     SwarmEngine { peer_id: leech.core.PeerId.generate(seed), root: root.clone(),
+        settings: leech.core.EngineSettings { save_dir: root.clone() },
         dht: Dht.new()?, rates: traffic(.OpenVein) }
+}
+
+/// Only the local desktop app lets settings relocate the default download root.
+pub fn SwarmEngine.allow_root_changes(mut e: SwarmEngine, allow: bool) { e.allow_root_change = allow }
+
+/// Applies persisted desktop preferences before the reactor starts.
+pub fn SwarmEngine.configure_settings(mut e: SwarmEngine, settings: leech.core.EngineSettings) {
+    let next = settings.clone()
+    if next.save_dir == "" { next.save_dir = e.root.clone() }
+    e.settings = move next
+    e.rates = traffic_with(e.preset, e.settings)
 }
 
 /// Contacted whenever the routing table is empty.
@@ -483,8 +508,50 @@ pub fn SwarmEngine.apply(mut e: SwarmEngine, cmd: leech.core.UiCommand)
         .SetFlowPreset { preset } => {
             e.dirty = true
             e.preset = preset
-            e.rates = traffic(preset)
+            e.rates = traffic_with(preset, e.settings)
             for t in mut e.torrents { t.reset_connections() }
+            return
+        },
+        .PauseAll => {
+            for t in mut e.torrents {
+                if !t.paused {
+                    t.paused = true
+                    t.reset_connections()
+                }
+            }
+            e.dirty = true
+            return
+        },
+        .ResumeAll => {
+            for i in 0u64..e.torrents.len() {
+                if e.torrents[i].disputed { continue }
+                if e.torrents[i].paused || e.torrents[i].error.is_some() {
+                    e.torrents[i].paused = false
+                    e.torrents[i].error = .None
+                    e.torrents[i].dht_due = 0
+                }
+            }
+            e.dirty = true
+            return
+        },
+        .UpdateSettings { settings } => {
+            let next = settings.clone()
+            if next.save_dir == "" {
+                next.save_dir = e.root.clone()
+            } else if next.save_dir != e.root {
+                if !e.allow_root_change {
+                    next.save_dir = restored_dir(e.root, next.save_dir)?
+                } else {
+                    std.sys.Fs.make_dir_all(next.save_dir) ?? fail EngineError.BadPath
+                    let st = std.sys.Fs.stat(next.save_dir) ?? fail EngineError.BadPath
+                    if !(st.kind is .Dir) { fail .BadPath }
+                }
+                e.root = next.save_dir.clone()
+                if e.state_file is .Some(file) { e.reserved = session_names(e.root, file) }
+            }
+            e.settings = move next
+            e.rates = traffic_with(e.preset, e.settings)
+            e.dirty = true
             return
         },
         .Tick { .. } => return,

@@ -59,6 +59,10 @@ priv fn queue_id() -> ui.Id { deck_id().child("body").child("queue") }
 priv fn inspector_id() -> ui.Id { deck_id().child("body").child("inspector") }
 priv fn dialog_id() -> ui.Id { ui.key("leech").child("magnet").child("center").child("middle").child("panel") }
 priv fn remove_dialog_id() -> ui.Id { ui.key("leech").child("remove").child("center").child("middle").child("panel") }
+priv fn menu_id() -> ui.Id { ui.key("leech").child("context_menu").child("pos").child("row").child("panel") }
+priv fn settings_id() -> ui.Id { ui.key("leech").child("settings").child("center").child("middle").child("panel") }
+priv fn shortcuts_id() -> ui.Id { ui.key("leech").child("shortcuts").child("center").child("middle").child("panel") }
+priv fn quit_id() -> ui.Id { ui.key("leech").child("quit").child("center").child("middle").child("panel") }
 
 priv fn shown(r: Rig) -> Model fails { std.NotFound } {
     let .Some(m) = r.ui.model else { fail std.NotFound {} }
@@ -676,4 +680,120 @@ test "one-way downloads keep their direction on both halves of the swarm" {
     paint_pulses(mut c, f, .Left, peers, r.left, r.left_n, r.venous_left)
     paint_pulses(mut c, f, .Right, peers, r.right, r.right_n, r.venous_right)
     assert c.len() == 22u64
+}
+
+test "queue search, sort cycling, and pause all / resume all work cleanly" {
+    let r = rig()
+    let s = scene(r, W, H)
+    assert r.ui.visible_cards.len() == 4u64
+    let cmds = ui.Cmds.new<UiMsg>()
+    let _ = update(mut r.ui, .SearchTyped { text: "UBUNTU" }, mut cmds)
+    assert r.ui.visible_cards.len() == 1u64
+    step(mut s, r)
+    assert rebuild_allocs(mut s, r) == 0u64
+    let _ = update(mut r.ui, .ClearSearch, mut cmds)
+    assert r.ui.visible_cards.len() == 4u64
+
+    // Cycle sort through Speed -> Progress -> Name -> Ratio -> Added.
+    assert click(mut s, mut r, queue_id().child("tools").child("sort"))
+    assert r.ui.sort == SortBy.Speed
+    let m = shown(r)?
+    let first_speed = m.cards[r.ui.visible_cards[0u64]]
+    let last_speed = m.cards[r.ui.visible_cards[r.ui.visible_cards.len() - 1u64]]
+    assert (first_speed.down_bps + first_speed.up_bps) >= (last_speed.down_bps + last_speed.up_bps)
+    assert rebuild_allocs(mut s, r) == 0u64
+
+    // Pause all then Resume all.
+    assert click(mut s, mut r, queue_id().child("tools").child("bulk"))
+    assert r.sent[r.sent.len() - 1u64] == leech.core.UiCommand.PauseAll
+    assert !shown(r)?.has_active
+    assert click(mut s, mut r, queue_id().child("tools").child("bulk"))
+    assert r.sent[r.sent.len() - 1u64] == leech.core.UiCommand.ResumeAll
+    assert shown(r)?.has_active
+}
+
+test "card context menu opens, copies magnet, pauses, and passes layout lint" {
+    let r = rig()
+    r.ui.supports_native_host = true
+    let s = scene(r, W, H)
+    let first_key = shown(r)?.cards[0u64].key
+    let more = queue_id().child("list").child("card").index(first_key).child("body").child("head").child("more")
+    assert click(mut s, mut r, more)
+    assert r.ui.menu.open
+    assert s.rect_of(menu_id()) is .Some(_)
+    assert rebuild_allocs(mut s, r) == 0u64
+    for f in ui.lint_layout(s, ui.LayoutLintConfig {}) {
+        std.r#test.fail_msg("context menu ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y}")
+    }
+    assert click(mut s, mut r, menu_id().child("copy_magnet"))
+    assert !r.ui.menu.open
+    let act = r.ui.take_action()
+    assert act is .Some(.CopyText { .. })
+
+    // Reopen and reveal in Finder.
+    assert click(mut s, mut r, more)
+    assert click(mut s, mut r, menu_id().child("reveal"))
+    assert r.ui.take_action() is .Some(.RevealPath { .. })
+}
+
+test "settings modal edits, validates, saves settings and passes layout lint" {
+    let r = rig()
+    r.ui.set_desktop_prefs("https://box.example:9091", "secret-token")
+    let s = scene(r, W, H)
+    assert click(mut s, mut r, top_id().child("settings"))
+    assert r.ui.settings.open
+    assert s.rect_of(settings_id()) is .Some(_)
+    assert rebuild_allocs(mut s, r) == 0u64
+    for f in ui.lint_layout(s, ui.LayoutLintConfig {}) {
+        std.r#test.fail_msg("settings ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y}")
+    }
+    let cmds = ui.Cmds.new<UiMsg>()
+    let _ = update(mut r.ui, .SettingsDown { text: "10" }, mut cmds)
+    let _ = update(mut r.ui, .SettingsUp { text: "2.5" }, mut cmds)
+    let _ = update(mut r.ui, .SettingsPeers { text: "80" }, mut cmds)
+    let _ = update(mut r.ui, .SettingsPort { text: "51413" }, mut cmds)
+    let _ = update(mut r.ui, .SettingsToggleSeq, mut cmds)
+    step(mut s, r)
+    assert click(mut s, mut r, settings_id().child("actions").child("save"))
+    assert !r.ui.settings.open
+    assert r.sent.len() == 1u64
+    let m = shown(r)?
+    assert m.settings.down_limit_bps == 10u64 * 1_048_576u64
+    assert m.settings.max_peers_per_torrent == 80u32
+    assert m.settings.listen_port == 51413u16
+    assert m.settings.default_sequential
+    assert r.ui.take_action() is .Some(.SaveRemote { .. })
+}
+
+test "keyboard shortcuts navigate, switch tabs, open modals, and show cheatsheet and quit confirm" {
+    let r = rig()
+    r.ui.supports_native_host = true
+    let s = scene(r, W, H)
+    let first = inspected(r)?.info_hash.clone()
+    s.input_with(mut r, ui.Input.Key { key: ui.KeyIn.Down, mods: ui.Mods {} }, rig_draw, rig_on)
+    step(mut s, r)
+    assert inspected(r)?.info_hash != first
+    s.input_with(mut r, ui.Input.Key { key: ui.KeyIn.Char { ch: '3' }, mods: ui.Mods {} }, rig_draw, rig_on)
+    step(mut s, r)
+    assert r.ui.tab == Tab.Files
+    s.input_with(mut r, ui.Input.Key { key: ui.KeyIn.Char { ch: '?' }, mods: ui.Mods {} }, rig_draw, rig_on)
+    step(mut s, r)
+    assert r.ui.shortcuts_open && s.rect_of(shortcuts_id()) is .Some(_)
+    for f in ui.lint_layout(s, ui.LayoutLintConfig {}) {
+        std.r#test.fail_msg("shortcuts ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y}")
+    }
+    s.input_with(mut r, ui.Input.Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, rig_draw, rig_on)
+    step(mut s, r)
+    assert !r.ui.shortcuts_open
+
+    // Quit confirmation when downloading.
+    assert !r.ui.request_quit()
+    s.invalidate()
+    step(mut s, r)
+    assert r.ui.quit_open && s.rect_of(quit_id()) is .Some(_)
+    for f in ui.lint_layout(s, ui.LayoutLintConfig {}) {
+        std.r#test.fail_msg("quit ${f.rule.slug()} ${f.detail} at ${f.rect.x},${f.rect.y}")
+    }
+    assert click(mut s, mut r, quit_id().child("actions").child("quit"))
+    assert !r.ui.quit_open && r.ui.take_action() is .Some(.ConfirmQuit)
 }

@@ -556,3 +556,56 @@ test "CPU use is in tenths of a percent of one core" {
     assert cpu_tenths(8000000000, 1000000000) == 8000
     assert cpu_tenths(18446744073709551615, 1) == 65535
 }
+
+test "PauseAll, ResumeAll, UpdateSettings and synthesized magnet URIs work safely" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let other = std.r#test.TempDir.new()?
+        defer other.close_quiet()
+        let e = SwarmEngine.new(dir.path())?
+        let doc = sample_doc(b"hello-world-payload", 16384)
+        let _ = e.add_torrent(doc, dir.path(), false)?
+        let _ = e.add_magnet("magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel", dir.path(), false)?
+
+        // PauseAll and ResumeAll toggle every transfer.
+        e.apply(.PauseAll)?
+        let paused = e.snapshot(1000)
+        assert paused.torrents.len() == 2 && paused.torrents[0].status is .Paused && paused.torrents[1].status is .Paused
+        e.apply(.ResumeAll)?
+        let resumed = e.snapshot(2000)
+        assert !(resumed.torrents[0].status is .Paused) && !(resumed.torrents[1].status is .Paused)
+
+        // Daemon mode refuses escaping save_dir outside e.root.
+        let escaped = try {
+            e.apply(.UpdateSettings { settings: leech.core.EngineSettings { save_dir: other.path() } })?
+            false
+        } catch { EngineError.BadPath => true, _ => ? }
+        assert escaped
+
+        // Local desktop mode permits relocating default download root and applies rate caps.
+        e.allow_root_changes(true)
+        e.apply(.UpdateSettings { settings: leech.core.EngineSettings {
+            save_dir: other.path(),
+            down_limit_bps: 5_242_880,
+            up_limit_bps: 1_048_576,
+            max_peers_per_torrent: 75,
+            listen_port: 51413,
+            default_sequential: true,
+        } })?
+        let snap = e.snapshot(3000)
+        assert snap.settings.save_dir == other.path()
+        assert snap.settings.down_limit_bps == 5_242_880
+        assert snap.settings.max_peers_per_torrent == 75
+        assert snap.settings.listen_port == 51413
+        assert snap.settings.default_sequential
+        assert e.rates.limits.down_limit_bps == 5_242_880 && e.rates.limits.max_peers_per_torrent == 75
+
+        // Synthesized magnet URI on the .torrent transfer includes its btih and display name.
+        e.apply(.SelectTorrent { info_hash: snap.torrents[0].info_hash.clone() })?
+        let sel = e.snapshot(4000).selected
+        let .Some(det) = sel else { fail EngineError.Protocol }
+        assert std.text.starts_with(det.magnet_uri, "magnet:?xt=urn:btih:")
+        assert std.text.contains(det.magnet_uri, "dn=test.bin")
+    }
+}

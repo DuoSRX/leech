@@ -8,6 +8,12 @@ extern service MacOpen {
     fn install() = "leech_macos_open_install";
     /// Moves out the oldest item: its kind in the high 32 bits, its length in the low ones.
     fn poll(mut out: [u8]) -> u64 = "leech_macos_open_poll";
+    fn pick_torrent(mut out: [u8]) -> u64 = "leech_macos_open_pick_torrent";
+    fn pick_dir(initial: [u8], mut out: [u8]) -> u64 = "leech_macos_open_pick_dir";
+    fn reveal(path: [u8]) -> i32 = "leech_macos_open_reveal";
+    fn copy(text: [u8]) -> i32 = "leech_macos_open_copy";
+    fn paste(mut out: [u8]) -> u64 = "leech_macos_open_paste";
+    fn notify(title: [u8], body: [u8]) = "leech_macos_open_notify";
     /// Sends this process the event that LaunchServices would. Several paths are joined by newlines.
     fn test_send(kind: u32, items: [u8]) -> i32 = "leech_macos_open_test_send";
 }
@@ -15,6 +21,8 @@ extern service MacOpen {
 priv const OPEN_NONE: u64 = 0
 priv const OPEN_URL: u64 = 1
 priv const OPEN_FILE: u64 = 2
+priv const OPEN_RIGHT_CLICK: u64 = 4
+priv const OPEN_MENU_CMD: u64 = 5
 
 /// The bounds of the queue in `macos_open.m`.
 priv const OPEN_ITEMS: u64 = 64
@@ -47,6 +55,13 @@ priv struct OpenBatch {
 priv fn take_opens(mut state: leech.ui.UiState, o: Options, mut waiting: bool)
     needs { MacOpen, std.sys.Fs, leech.core.LeechSession }
 {
+    let quit_ignored = false
+    take_opens_and_events(mut state, o, mut waiting, mut quit_ignored)
+}
+
+priv fn take_opens_and_events(mut state: leech.ui.UiState, o: Options, mut waiting: bool, mut quit_now: bool)
+    needs { MacOpen, std.sys.Fs, leech.core.LeechSession }
+{
     let batch = OpenBatch {}
     // Until the first seedbox snapshot, Desktop still targets the local engine.
     // Leave launch events in the bounded queue, even if connecting takes several ticks.
@@ -69,11 +84,89 @@ priv fn take_opens(mut state: leech.ui.UiState, o: Options, mut waiting: bool)
         }
         let kind = got >> 32u32
         if kind == OPEN_NONE { break }
+        let raw = buf.view_of()[0u64..(got & 4294967295u64)]
+        if kind == OPEN_RIGHT_CLICK {
+            handle_right_click(mut state, raw)
+            continue
+        }
+        if kind == OPEN_MENU_CMD {
+            handle_menu_cmd(mut state, raw, mut quit_now)
+            continue
+        }
         batch.any = true
         // A later success must not hide an earlier failure.
-        try { batch.event(mut state, kind, buf.view_of()[0u64..(got & 4294967295u64)])? } catch { e => batch.trouble = e.why.clone() }
+        try { batch.event(mut state, kind, raw)? } catch { e => batch.trouble = e.why.clone() }
     }
     if batch.any { state.report(batch.trouble) }
+}
+
+priv fn handle_right_click(mut state: leech.ui.UiState, raw: [u8]) {
+    let text = std.text.from_utf8_slice(raw) ?? return
+    let pair = std.text.split_once(text, ",") ?? return
+    let x = (std.text.parse_i64(pair.before) ?? 0).to_f32()
+    let y = (std.text.parse_i64(pair.after) ?? 0).to_f32()
+    state.open_context_for_selected(x, y)
+}
+
+priv fn handle_menu_cmd(mut state: leech.ui.UiState, raw: [u8], mut quit_now: bool)
+    needs { leech.core.LeechSession }
+{
+    let cmd = std.text.from_utf8_slice(raw) ?? return
+    let cmds = ui.Cmds.new<leech.ui.UiMsg>()
+    if cmd == "add_magnet" {
+        let _ = leech.ui.update(mut state, .OpenMagnet, mut cmds)
+    } else if cmd == "open_torrent" {
+        let _ = leech.ui.update(mut state, .OpenTorrentPicker, mut cmds)
+    } else if cmd == "settings" {
+        let _ = leech.ui.update(mut state, .OpenSettings, mut cmds)
+    } else if cmd == "shortcuts" {
+        let _ = leech.ui.update(mut state, .ToggleShortcuts, mut cmds)
+    } else if cmd == "reveal" {
+        let _ = leech.ui.update(mut state, .RevealSelected, mut cmds)
+    } else if cmd == "pause_all" {
+        dispatch(mut state, leech.core.UiCommand.PauseAll)
+    } else if cmd == "resume_all" {
+        dispatch(mut state, leech.core.UiCommand.ResumeAll)
+    } else if cmd == "quit" {
+        if state.request_quit() { quit_now = true }
+    }
+}
+
+priv fn pick_and_add_torrent(mut state: leech.ui.UiState)
+    needs { MacOpen, std.sys.Fs, leech.core.LeechSession }
+{
+    let buf: Vec<u8> = Vec.filled(OPEN_BYTES, 0u8)
+    let len = {
+        let out: [u8] = buf.view_of_mut()
+        MacOpen.pick_torrent(mut out)
+    }
+    if len == 0u64 { return }
+    let path = std.text.from_utf8_slice(buf.view_of()[0u64..len]) ?? return
+    let batch = OpenBatch {}
+    let seq = if state.model is .Some(m) { m.settings.default_sequential } else { false }
+    batch.submit(mut state, path, false, seq)
+    state.report(batch.trouble)
+    refresh(mut state)
+}
+
+priv fn pick_save_dir(initial: str) -> str needs { MacOpen } {
+    let buf: Vec<u8> = Vec.filled(OPEN_BYTES, 0u8)
+    let len = {
+        let out: [u8] = buf.view_of_mut()
+        MacOpen.pick_dir(std.bytes.of_str(initial), mut out)
+    }
+    if len == 0u64 { return "" }
+    std.text.from_utf8_slice(buf.view_of()[0u64..len]) ?? ""
+}
+
+priv fn read_clipboard() -> str needs { MacOpen } {
+    let buf: Vec<u8> = Vec.filled(OPEN_BYTES, 0u8)
+    let len = {
+        let out: [u8] = buf.view_of_mut()
+        MacOpen.paste(mut out)
+    }
+    if len == 0u64 { return "" }
+    std.text.from_utf8_slice(buf.view_of()[0u64..len]) ?? ""
 }
 
 priv fn OpenBatch.event(mut batch: OpenBatch, mut state: leech.ui.UiState, kind: u64, raw: [u8])

@@ -34,7 +34,10 @@ pub fn top_bar(mut v: ui.View<UiMsg>, m: Model) {
         host_switcher(mut v, m)
         v.space()
         flow_presets(mut v, m.preset)
-        v.spacer("gap", .Fixed { pt: 14.0 }, .Fixed { pt: 1.0 })
+        v.spacer("gap", .Fixed { pt: 10.0 }, .Fixed { pt: 1.0 })
+        let prefs = quiet_style(mut v)
+        v.button_box("settings", "Settings", .Fixed { pt: 78.0 }, .Fixed { pt: 38.0 }, prefs, UiMsg.OpenSettings)
+        v.spacer("gap_add", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
         let add = primary_style(mut v, true)
         v.button_box("add_magnet", "+ Add Magnet", .Fixed { pt: 132.0 }, .Fixed { pt: 38.0 }, add, UiMsg.OpenMagnet)
     }
@@ -338,5 +341,327 @@ priv fn remove_body(mut v: ui.View<UiMsg>, draft: RemoveDraft) {
         v.button_box("keep", "Remove", .Fixed { pt: 96.0 }, .Fixed { pt: 38.0 }, cancel, UiMsg.ConfirmRemove { delete_files: false })
         let purge = primary_style(mut v, true)
         v.button_box("delete", "Delete files", .Fixed { pt: 124.0 }, .Fixed { pt: 38.0 }, purge, UiMsg.ConfirmRemove { delete_files: true })
+    }
+}
+
+priv fn menu_row(mut v: ui.View<UiMsg>, key: str, label: str, hint: str, hue: u32, move msg: UiMsg) {
+    let st = v.style(ui.Style {
+        radius: RADIUS_S
+        pad: ui.Insets.xy(10.0, 0.0)
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(ink(SURFACE_HOVER))
+        pressed_bg: .Some(ink(SURFACE_CARD))
+    })
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Fixed { pt: 32.0 }, align: .Center, gap: 8.0 }) { v =>
+        v.on_click(move msg)
+        let text = type_style(mut v, 13.0, ui.FACE_MEDIUM, hue)
+        v.text("label", label, text)
+        v.space()
+        if hint != "" {
+            let k = type_style(mut v, 11.0, ui.FACE_MONO, BONE_DIM)
+            v.text("hint", hint, k)
+        }
+    }
+}
+
+pub fn context_menu(mut v: ui.View<UiMsg>, menu: ContextMenu, w: f32, h: f32, can_reveal: bool) {
+    let menu_w: f32 = 232.0
+    let menu_h: f32 = if can_reveal { 324.0 } else { 290.0 }
+    let left = std.num.max<f32>(12.0, std.num.min<f32>(menu.x, w - menu_w - 12.0))
+    let top = std.num.max<f32>(12.0, std.num.min<f32>(menu.y, h - menu_h - 12.0))
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    v.stack("context_menu", ui.Box { style: scrim, w: .Fill, h: .Fill }) { v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(UiMsg.CloseContextMenu)
+        v.decorative()
+        v.col("pos", ui.Box { w: .Fill, h: .Fill }) { v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fixed { pt: top })
+            v.row("row", ui.Box { w: .Fill, h: .Hug }) { v =>
+                v.spacer("left", .Fixed { pt: left }, .Fixed { pt: 0.0 })
+                let card = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(ink(SURFACE_RAISED))
+                    border_w: 1.0
+                    border: .Some(tint(HAIRLINE, EDGE_STRONG))
+                    radius: RADIUS_M
+                    pad: ui.Insets.all(6.0)
+                    shadow_blur: 32.0
+                    shadow_dy: 12.0
+                    shadow_alpha: 0.60
+                })
+                v.col("panel", ui.Box { style: card, w: .Fixed { pt: menu_w }, h: .Hug, gap: 2.0 }) { v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, UiMsg.CloseContextMenu)
+                    v.row("title", ui.Box { style: v.style(ui.Style { pad: ui.Insets.xy(10.0, 5.0) }), w: .Fill, h: .Hug }) { v =>
+                        let name = type_style(mut v, 11.5, ui.FACE_SEMIBOLD, BONE_MUTED)
+                        one_line(mut v, "name", menu.name, 16.0, name)
+                    }
+                    hairline_h(mut v, "rule_top")
+                    menu_row(mut v, "pause", if menu.paused { "Resume" } else { "Pause" }, "Space", BONE, UiMsg.MenuTogglePause)
+                    if can_reveal {
+                        menu_row(mut v, "reveal", "Reveal in Finder", "⌘⇧R", BONE, UiMsg.MenuReveal)
+                    }
+                    menu_row(mut v, "copy_magnet", "Copy Magnet Link", "⌘⇧C", BONE, UiMsg.MenuCopyMagnet)
+                    menu_row(mut v, "copy_hash", "Copy Info Hash", "", BONE, UiMsg.MenuCopyHash)
+                    menu_row(mut v, "reannounce", "Reannounce", "", BONE, UiMsg.MenuReannounce)
+                    menu_row(mut v, "recheck", "Recheck Pieces", "", BONE, UiMsg.MenuRecheck)
+                    hairline_h(mut v, "rule_danger")
+                    menu_row(mut v, "remove", "Remove…", "⌫", ARTERY_SOFT, UiMsg.MenuOpenRemove)
+                    menu_row(mut v, "delete", "Delete Files…", "", ARTERY_SOFT, UiMsg.MenuDeleteFiles)
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+priv fn settings_field_style(mut v: ui.View<UiMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ink(SURFACE_WELL))
+        radius: RADIUS_M
+        border_w: 1.0
+        border: .Some(tint(HAIRLINE, EDGE))
+        pad: ui.Insets.xy(12.0, 7.0)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(ink(BONE))
+    })
+}
+
+pub fn settings_dialog(mut v: ui.View<UiMsg>, draft: SettingsDraft, native: bool) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(tint(0x080204u32, 0.74)) })
+    v.stack("settings", ui.Box { style: scrim, w: .Fill, h: .Fill }) { v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(UiMsg.CloseSettings)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill }) { v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { w: .Fill, h: .Hug }) { v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                let panel = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(ink(SURFACE_RAISED))
+                    border_w: 1.0
+                    border: .Some(tint(HAIRLINE, EDGE))
+                    radius: RADIUS_L
+                    pad: ui.Insets.all(24.0)
+                    shadow_blur: 48.0
+                    shadow_dy: 18.0
+                    shadow_alpha: 0.55
+                })
+                v.col("panel", ui.Box { style: panel, w: .Fixed { pt: 560.0 }, h: .Hug, gap: 14.0 }) { v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, UiMsg.CloseSettings)
+                    settings_body(mut v, draft, native)
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+priv fn settings_body(mut v: ui.View<UiMsg>, draft: SettingsDraft, native: bool) {
+    let field = settings_field_style(mut v)
+    let label = type_style(mut v, 12.0, ui.FACE_MEDIUM, BONE_MUTED)
+    v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 11.0 }) { v =>
+        mark(mut v, 22.0)
+        let title = type_style(mut v, 18.0, ui.FACE_SEMIBOLD, BONE)
+        v.text("title", "Settings", title)
+        v.space()
+        let hint = type_style(mut v, 11.5, ui.FACE_REGULAR, BONE_DIM)
+        v.text("hint", "Blank caps inherit the active flow preset", hint)
+    }
+    v.col("dir_group", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { v =>
+        v.text("label", "Default download folder", label)
+        v.row("row", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, gap: 8.0 }) { v =>
+            v.field("save_dir", "Downloads folder path", draft.save_dir, ui.FieldSpec { w: .Fill, h: .Fill, style: field }) { move s => UiMsg.SettingsSaveDir { text: s } }
+            if native {
+                let pick = quiet_style(mut v)
+                v.button_box("choose", "Choose…", .Fixed { pt: 90.0 }, .Fill, pick, UiMsg.SettingsPickDir)
+            }
+        }
+    }
+    v.row("caps", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { v =>
+        v.col("down", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { v =>
+            v.text("label", "Download cap (MB/s)", label)
+            v.field("input", "Preset / unlimited", draft.down_mbps, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field }) { move s => UiMsg.SettingsDown { text: s } }
+        }
+        v.col("up", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { v =>
+            v.text("label", "Upload cap (MB/s)", label)
+            v.field("input", "Preset / unlimited", draft.up_mbps, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field }) { move s => UiMsg.SettingsUp { text: s } }
+        }
+    }
+    v.row("net", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { v =>
+        v.col("peers", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { v =>
+            v.text("label", "Max peers per torrent", label)
+            v.field("input", "Preset (e.g. 120)", draft.max_peers, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field }) { move s => UiMsg.SettingsPeers { text: s } }
+        }
+        v.col("port", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { v =>
+            v.text("label", "Listen port (next restart)", label)
+            v.field("input", "0 = auto", draft.listen_port, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field }) { move s => UiMsg.SettingsPort { text: s } }
+        }
+    }
+    v.row("seq", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { v =>
+        v.col("copy", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { v =>
+            let name = type_style(mut v, 13.0, ui.FACE_MEDIUM, BONE)
+            v.text("name", "Default Sequential Streaming", name)
+            let note = type_style(mut v, 12.0, ui.FACE_REGULAR, BONE_MUTED)
+            v.text("note", "New magnet links start in sequential playback order by default.", note)
+        }
+        toggle(mut v, "switch", "Default Sequential Streaming", draft.default_sequential, UiMsg.SettingsToggleSeq)
+    }
+    if native {
+        hairline_h(mut v, "rule_remote")
+        v.row("remote", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { v =>
+            v.col("url", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { v =>
+                v.text("label", "Remote Seedbox URL", label)
+                v.field("input", "https://seedbox:9091", draft.remote_url, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field }) { move s => UiMsg.SettingsRemoteUrl { text: s } }
+            }
+            v.col("token", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { v =>
+                v.text("label", "Seedbox Auth Token", label)
+                v.field("input", "Bearer token", draft.remote_token, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 38.0 }, style: field }) { move s => UiMsg.SettingsRemoteToken { text: s } }
+            }
+        }
+    }
+    hairline_h(mut v, "rule_foot")
+    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { v =>
+        let keys_btn = quiet_style(mut v)
+        v.button_box("shortcuts", "Shortcuts (?)", .Fixed { pt: 112.0 }, .Fixed { pt: 38.0 }, keys_btn, UiMsg.ToggleShortcuts)
+        v.space()
+        let cancel = quiet_style(mut v)
+        v.button_box("cancel", "Cancel", .Fixed { pt: 92.0 }, .Fixed { pt: 38.0 }, cancel, UiMsg.CloseSettings)
+        let save = primary_style(mut v, true)
+        v.button_box("save", "Save Settings", .Fixed { pt: 132.0 }, .Fixed { pt: 38.0 }, save, UiMsg.SubmitSettings)
+    }
+}
+
+priv fn shortcut_row(mut v: ui.View<UiMsg>, key: str, keys: str, action: str) {
+    v.row(key, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, gap: 12.0 }) { v =>
+        let cap = v.style(ui.Style {
+            radius: RADIUS_S
+            pad: ui.Insets.xy(8.0, 0.0)
+            bg: .Some(ink(SURFACE_WELL))
+            border_w: 1.0
+            border: .Some(tint(HAIRLINE, EDGE))
+        })
+        v.row("cap", ui.Box { style: cap, w: .Fixed { pt: 88.0 }, h: .Fixed { pt: 22.0 }, align: .Center, justify: .Center }) { v =>
+            let k = type_style(mut v, 11.5, ui.FACE_MONO, BONE)
+            v.text("k", keys, k)
+        }
+        let desc = type_style(mut v, 13.0, ui.FACE_REGULAR, BONE_MUTED)
+        v.text("desc", action, desc)
+    }
+}
+
+pub fn shortcuts_dialog(mut v: ui.View<UiMsg>, native: bool) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(tint(0x080204u32, 0.74)) })
+    v.stack("shortcuts", ui.Box { style: scrim, w: .Fill, h: .Fill }) { v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(UiMsg.CloseShortcuts)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill }) { v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { w: .Fill, h: .Hug }) { v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                let panel = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(ink(SURFACE_RAISED))
+                    border_w: 1.0
+                    border: .Some(tint(HAIRLINE, EDGE))
+                    radius: RADIUS_L
+                    pad: ui.Insets.all(24.0)
+                    shadow_blur: 48.0
+                    shadow_dy: 18.0
+                    shadow_alpha: 0.55
+                })
+                v.col("panel", ui.Box { style: panel, w: .Fixed { pt: 460.0 }, h: .Hug, gap: 12.0 }) { v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, UiMsg.CloseShortcuts)
+                    v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 11.0 }) { v =>
+                        mark(mut v, 22.0)
+                        let title = type_style(mut v, 18.0, ui.FACE_SEMIBOLD, BONE)
+                        v.text("title", "Keyboard Shortcuts", title)
+                    }
+                    v.col("list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { v =>
+                        shortcut_row(mut v, "nav", "↑ / ↓", "Select previous / next transfer")
+                        shortcut_row(mut v, "pause", "Space", "Pause or resume transfer")
+                        shortcut_row(mut v, "remove", "⌫ / Del", "Remove selected transfer")
+                        shortcut_row(mut v, "tabs", "1 – 5", "Switch inspector tabs")
+                        shortcut_row(mut v, "add", "⌘N", "Add magnet link")
+                        shortcut_row(mut v, "open", "⌘O", "Open .torrent file")
+                        shortcut_row(mut v, "paste", "⌘V", "Paste magnet from clipboard")
+                        shortcut_row(mut v, "find", "⌘F", "Search transfer queue")
+                        shortcut_row(mut v, "copy", "⌘⇧C", "Copy magnet link")
+                        if native {
+                            shortcut_row(mut v, "reveal", "⌘⇧R", "Reveal in Finder")
+                        }
+                        shortcut_row(mut v, "prefs", "⌘,", "Open Settings")
+                        shortcut_row(mut v, "help", "?", "Toggle this sheet")
+                    }
+                    hairline_h(mut v, "rule")
+                    v.row("actions", ui.Box { w: .Fill, h: .Hug, justify: .End }) { v =>
+                        let done = quiet_style(mut v)
+                        v.button_box("done", "Done", .Fixed { pt: 92.0 }, .Fixed { pt: 36.0 }, done, UiMsg.CloseShortcuts)
+                    }
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
+    }
+}
+
+pub fn quit_dialog(mut v: ui.View<UiMsg>) {
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(tint(0x080204u32, 0.74)) })
+    v.stack("quit", ui.Box { style: scrim, w: .Fill, h: .Fill }) { v =>
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("backdrop", ui.Box { style: clear, w: .Fill, h: .Fill })
+        v.on_click(UiMsg.CloseQuit)
+        v.decorative()
+        v.col("center", ui.Box { w: .Fill, h: .Fill }) { v =>
+            v.spacer("top", .Fixed { pt: 0.0 }, .Fill)
+            v.row("middle", ui.Box { w: .Fill, h: .Hug }) { v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                let panel = v.style(ui.Style {
+                    overlay: true
+                    blocks_input: true
+                    bg: .Some(ink(SURFACE_RAISED))
+                    border_w: 1.0
+                    border: .Some(tint(HAIRLINE, EDGE))
+                    radius: RADIUS_L
+                    pad: ui.Insets.all(24.0)
+                    shadow_blur: 48.0
+                    shadow_dy: 18.0
+                    shadow_alpha: 0.55
+                })
+                v.col("panel", ui.Box { style: panel, w: .Fixed { pt: 460.0 }, h: .Hug, gap: 16.0 }) { v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, UiMsg.CloseQuit)
+                    v.row("head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 11.0 }) { v =>
+                        mark(mut v, 22.0)
+                        let title = type_style(mut v, 18.0, ui.FACE_SEMIBOLD, BONE)
+                        v.text("title", "Downloads In Progress", title)
+                    }
+                    let note = type_style(mut v, 13.0, ui.FACE_REGULAR, BONE_MUTED)
+                    v.text("note", "Active transfers will pause and resume automatically next time you open Leech.", note)
+                    hairline_h(mut v, "rule")
+                    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, justify: .End }) { v =>
+                        let keep = quiet_style(mut v)
+                        v.button_box("keep", "Keep Running", .Fixed { pt: 120.0 }, .Fixed { pt: 38.0 }, keep, UiMsg.CloseQuit)
+                        let quit = primary_style(mut v, true)
+                        v.button_box("quit", "Quit Leech", .Fixed { pt: 116.0 }, .Fixed { pt: 38.0 }, quit, UiMsg.ConfirmQuit)
+                    }
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+            v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill)
+        }
     }
 }

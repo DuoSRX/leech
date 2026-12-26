@@ -67,11 +67,83 @@ pub struct RemoveDraft {
     pub name: str = ""
 }
 
+@derive(Copy, Eq, Show)
+pub enum SortBy { Added, Speed, Progress, Name, Ratio }
+
+pub fn SortBy.label(s: SortBy) -> str {
+    match s {
+        .Added => "Order",
+        .Speed => "Speed",
+        .Progress => "Done",
+        .Name => "Name",
+        .Ratio => "Ratio",
+    }
+}
+
+pub fn SortBy.next(s: SortBy) -> SortBy {
+    match s {
+        .Added => SortBy.Speed,
+        .Speed => SortBy.Progress,
+        .Progress => SortBy.Name,
+        .Name => SortBy.Ratio,
+        .Ratio => SortBy.Added,
+    }
+}
+
+/// Side-effect requested by the pure UI layer and carried out by the native or web host.
+@derive(Eq)
+pub enum HostAction {
+    OpenTorrentPicker
+    PickSaveDir
+    RevealPath { path: str }
+    CopyText { text: str, label: str }
+    PasteMagnetFromClipboard
+    SaveRemote { settings: leech.core.EngineSettings, url: str, token: str }
+    ConfirmQuit
+}
+
+/// Floating context menu anchored to a transfer card or cursor position.
+pub struct ContextMenu {
+    pub open: bool = false
+    pub info_hash: str = ""
+    pub name: str = ""
+    pub magnet_uri: str = ""
+    pub paused: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+}
+
+/// Editable draft inside the Settings modal.
+pub struct SettingsDraft {
+    pub open: bool = false
+    pub save_dir: str = ""
+    pub down_mbps: str = ""
+    pub up_mbps: str = ""
+    pub max_peers: str = ""
+    pub listen_port: str = ""
+    pub default_sequential: bool = false
+    pub remote_url: str = ""
+    pub remote_token: str = ""
+}
+
 pub struct UiState {
     pub tab: Tab = Tab.Swarm
     pub filter: Filter = Filter.All
+    pub sort: SortBy = SortBy.Added
+    pub query: str = ""
+    pub query_lower: str = ""
+    /// Indices into `model.cards` after filtering and sorting, precomputed outside `draw`.
+    pub visible_cards: Vec<u64> = []
     pub magnet: MagnetDraft = MagnetDraft {}
     pub remove: RemoveDraft = RemoveDraft {}
+    pub menu: ContextMenu = ContextMenu {}
+    pub settings: SettingsDraft = SettingsDraft {}
+    pub shortcuts_open: bool = false
+    pub quit_open: bool = false
+    pub supports_native_host: bool = false
+    pub saved_remote_url: str = ""
+    pub saved_remote_token: str = ""
+    pub pending_action: Option<HostAction> = .None
     /// What went wrong with the last command, shown in the footer until one succeeds.
     pub notice: str = ""
     pub model: Option<Model> = .None
@@ -82,7 +154,13 @@ pub enum UiMsg {
     Tick { dt_ms: u32 }
     ShowTab { tab: Tab }
     ShowFilter { filter: Filter }
+    SearchTyped { text: str }
+    ClearSearch
+    FocusSearch
+    CycleSort
+    TogglePauseAll
     Select { key: u64 }
+    SelectOffset { delta: i32 }
     SwitchHost { slot: u64 }
     SetPreset { preset: leech.core.FlowPreset }
     TogglePause
@@ -91,6 +169,37 @@ pub enum UiMsg {
     OpenRemove
     CloseRemove
     ConfirmRemove { delete_files: bool }
+    OpenContextMenu { key: u64, x: f32, y: f32 }
+    CloseContextMenu
+    MenuTogglePause
+    MenuReannounce
+    MenuRecheck
+    MenuReveal
+    MenuCopyMagnet
+    MenuCopyHash
+    MenuOpenRemove
+    MenuDeleteFiles
+    RevealSelected
+    RevealFile { file_index: u32 }
+    CopySelectedMagnet
+    OpenTorrentPicker
+    PasteMagnet
+    OpenSettings
+    CloseSettings
+    SettingsSaveDir { text: str }
+    SettingsDown { text: str }
+    SettingsUp { text: str }
+    SettingsPeers { text: str }
+    SettingsPort { text: str }
+    SettingsToggleSeq
+    SettingsRemoteUrl { text: str }
+    SettingsRemoteToken { text: str }
+    SettingsPickDir
+    SubmitSettings
+    ToggleShortcuts
+    CloseShortcuts
+    CloseQuit
+    ConfirmQuit
     ToggleSequential
     /// Playhead position in thousandths of the torrent.
     Seek { milli: u16 }
@@ -112,15 +221,242 @@ pub fn UiState.new() -> UiState { UiState {} }
 pub fn UiState.ingest(mut s: UiState, snap: leech.core.UiSnapshot) {
     if s.model is .Some(old) && old.host_id != snap.host.id {
         s.filter = .All
+        s.query = ""
+        s.query_lower = ""
         s.notice = ""
         s.remove = RemoveDraft {}
-    } else if s.remove.open {
-        let still_there = for t in snap.torrents {
-            if t.info_hash == s.remove.info_hash { break true }
-        } else { false }
-        if !still_there { s.remove = RemoveDraft {} }
+        s.menu = ContextMenu {}
+    } else {
+        if s.remove.open {
+            let still_there = for t in snap.torrents {
+                if t.info_hash == s.remove.info_hash { break true }
+            } else { false }
+            if !still_there { s.remove = RemoveDraft {} }
+        }
+        if s.menu.open {
+            let still_there = for t in snap.torrents {
+                if t.info_hash == s.menu.info_hash { break true }
+            } else { false }
+            if !still_there { s.menu = ContextMenu {} }
+        }
     }
     s.model = .Some(Model.build(snap))
+    rebuild_visible(mut s)
+}
+
+/// Removes and returns the pending native/web host action, if any.
+pub fn UiState.take_action(mut s: UiState) -> Option<HostAction> {
+    std.mem.replace(mut s.pending_action, .None)
+}
+
+/// Supplies persisted desktop host preferences (remote seedbox URL and token).
+pub fn UiState.set_desktop_prefs(mut s: UiState, remote_url: str, remote_token: str) {
+    s.supports_native_host = true
+    s.saved_remote_url = remote_url.clone()
+    s.saved_remote_token = remote_token.clone()
+}
+
+/// Applies a directory chosen via the native folder picker into the open Settings draft.
+pub fn UiState.set_settings_save_dir(mut s: UiState, dir: str) {
+    if s.settings.open && dir != "" {
+        s.settings.save_dir = dir.clone()
+    }
+}
+
+/// Opens the Add Magnet dialog prefilled with `uri` (e.g. from Cmd+V clipboard paste).
+pub fn UiState.open_magnet_with(mut s: UiState, uri: str) {
+    close_overlays(mut s)
+    let default_seq = if s.model is .Some(m) { m.settings.default_sequential } else { false }
+    s.magnet = MagnetDraft { open: true, uri: uri.clone(), sequential: default_seq }
+}
+
+/// Opens the context menu for the currently selected transfer at logical window coordinates `(x, y)`.
+pub fn UiState.open_context_for_selected(mut s: UiState, x: f32, y: f32) {
+    let .Some(m) = s.model else { return }
+    let .Some(i) = m.inspector else { return }
+    if !s.filter.admits(i.status) { return }
+    close_overlays(mut s)
+    s.menu = ContextMenu {
+        open: true,
+        info_hash: i.info_hash.clone(),
+        name: fit_text(i.name, 13.0, 200.0),
+        magnet_uri: i.magnet_uri.clone(),
+        paused: i.status is .Paused,
+        x,
+        y,
+    }
+}
+
+/// Returns `true` when safe to quit immediately; otherwise opens the Quit confirmation dialog.
+pub fn UiState.request_quit(mut s: UiState) -> bool {
+    if s.quit_open { return true }
+    let busy = if s.model is .Some(m) { m.has_downloading } else { false }
+    if !busy { return true }
+    close_overlays(mut s)
+    s.quit_open = true
+    false
+}
+
+pub fn UiState.any_modal_open(s: UiState) -> bool {
+    s.magnet.open || s.remove.open || s.menu.open || s.settings.open || s.shortcuts_open || s.quit_open
+}
+
+priv fn close_overlays(mut s: UiState) {
+    s.magnet.open = false
+    s.remove = RemoveDraft {}
+    s.menu = ContextMenu {}
+    s.settings.open = false
+    s.shortcuts_open = false
+    s.quit_open = false
+}
+
+priv fn card_before(a: Card, b: Card, sort: SortBy) -> bool {
+    match sort {
+        .Added => false,
+        .Speed => (a.down_bps + a.up_bps) > (b.down_bps + b.up_bps),
+        .Progress => a.progress_milli > b.progress_milli,
+        .Name => a.name_lower < b.name_lower,
+        .Ratio => a.ratio_milli > b.ratio_milli,
+    }
+}
+
+priv fn rebuild_visible(mut s: UiState) {
+    s.visible_cards.clear()
+    let .Some(m) = s.model else { return }
+    for idx in 0u64..m.cards.len() {
+        let c = m.cards[idx]
+        if !s.filter.admits(c.status) { continue }
+        if s.query_lower != "" && !std.text.contains(c.name_lower, s.query_lower) { continue }
+        s.visible_cards.push(idx)
+    }
+    if s.sort is .Added || s.visible_cards.len() < 2u64 { return }
+    // Insertion sort preserves relative order for ties without allocating.
+    for i in 1u64..s.visible_cards.len() {
+        let pick = s.visible_cards[i]
+        let j = i
+        while j > 0u64 && card_before(m.cards[pick], m.cards[s.visible_cards[j - 1u64]], s.sort) {
+            s.visible_cards[j] = s.visible_cards[j - 1u64]
+            j -= 1u64
+        }
+        s.visible_cards[j] = pick
+    }
+}
+
+priv fn bps_to_mbps_text(bps: u64) -> str {
+    if bps == 0u64 { return "" }
+    let mib = 1_048_576u64
+    if bps % mib == 0u64 { return "${bps / mib}" }
+    let tenths = (bps * 10u64 + mib / 2u64) / mib
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+priv fn parse_mbps_bps(raw: str) -> Option<u64> {
+    let text = std.text.trim_view(raw)
+    if text.len() == 0u64 { return .Some(0u64) }
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let frac_scale: u64 = 1
+    let seen_dot = false
+    let seen_digit = false
+    for idx in 0u64..text.len() {
+        let b = std.text.byte(text, idx)
+        if b == '.' && !seen_dot {
+            seen_dot = true
+        } else if b >= '0' && b <= '9' {
+            seen_digit = true
+            let d = (b - '0').to_u64()
+            if !seen_dot {
+                if whole > 100_000u64 { return .None }
+                whole = whole * 10u64 + d
+            } else if frac_scale < 1000u64 {
+                frac = frac * 10u64 + d
+                frac_scale *= 10u64
+            }
+        } else {
+            return .None
+        }
+    }
+    if !seen_digit { return .None }
+    let mib = 1_048_576u64
+    .Some(whole * mib + (frac * mib) / frac_scale)
+}
+
+priv fn parse_u32_opt(raw: str, max_val: u64) -> Option<u32> {
+    let text = std.text.trim_view(raw)
+    if text.len() == 0u64 { return .Some(0u32) }
+    let val: u64 = 0
+    for idx in 0u64..text.len() {
+        let b = std.text.byte(text, idx)
+        if b < '0' || b > '9' { return .None }
+        val = val * 10u64 + (b - '0').to_u64()
+        if val > max_val { return .None }
+    }
+    .Some(val.to_u32())
+}
+
+priv fn open_settings_draft(s: UiState) -> SettingsDraft {
+    let cur = if s.model is .Some(m) { m.settings.clone() } else { leech.core.EngineSettings {} }
+    SettingsDraft {
+        open: true,
+        save_dir: cur.save_dir,
+        down_mbps: bps_to_mbps_text(cur.down_limit_bps),
+        up_mbps: bps_to_mbps_text(cur.up_limit_bps),
+        max_peers: if cur.max_peers_per_torrent == 0u32 { "" } else { "${cur.max_peers_per_torrent}" },
+        listen_port: if cur.listen_port == 0u16 { "" } else { "${cur.listen_port}" },
+        default_sequential: cur.default_sequential,
+        remote_url: s.saved_remote_url.clone(),
+        remote_token: s.saved_remote_token.clone(),
+    }
+}
+
+priv fn select_offset_command(s: UiState, delta: i32) -> Option<leech.core.UiCommand> {
+    let .Some(m) = s.model else { return .None }
+    if s.visible_cards.is_empty() { return .None }
+    let cur: Option<u64> = .None
+    if m.inspector is .Some(i) {
+        for pos in 0u64..s.visible_cards.len() {
+            if m.cards[s.visible_cards[pos]].info_hash == i.info_hash {
+                cur = .Some(pos)
+                break
+            }
+        }
+    }
+    let next_pos: u64 = match cur {
+        .None => if delta < 0 { s.visible_cards.len() - 1u64 } else { 0u64 },
+        .Some(pos) => {
+            if delta < 0 {
+                if pos == 0u64 { 0u64 } else { pos - 1u64 }
+            } else {
+                if pos + 1u64 >= s.visible_cards.len() { s.visible_cards.len() - 1u64 } else { pos + 1u64 }
+            }
+        },
+    }
+    let hash = m.cards[s.visible_cards[next_pos]].info_hash.clone()
+    .Some(leech.core.UiCommand.SelectTorrent { info_hash: hash })
+}
+
+priv fn reveal_selected_path(s: UiState) -> Option<str> {
+    let .Some(m) = s.model else { return .None }
+    if m.remote_host { return .None }
+    let .Some(i) = m.inspector else { return .None }
+    if i.raw_save_dir == "" { return .None }
+    if i.files.len() == 1u64 && i.files[0u64].raw_path != "" {
+        return .Some(std.path.join(i.raw_save_dir, i.files[0u64].raw_path))
+    }
+    .Some(i.raw_save_dir.clone())
+}
+
+priv fn reveal_file_path(s: UiState, file_index: u32) -> Option<str> {
+    let .Some(m) = s.model else { return .None }
+    if m.remote_host { return .None }
+    let .Some(i) = m.inspector else { return .None }
+    if i.raw_save_dir == "" { return .None }
+    for f in i.files {
+        if f.index == file_index && f.raw_path != "" {
+            return .Some(std.path.join(i.raw_save_dir, f.raw_path))
+        }
+    }
+    .Some(i.raw_save_dir.clone())
 }
 
 /// Records the outcome of a dispatched command; an empty `detail` clears the last notice.
@@ -282,11 +618,39 @@ pub fn update(mut state: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> 
     match msg {
         .Tick { dt_ms } => .Some(leech.core.UiCommand.Tick { dt_ms }),
         .ShowTab { tab } => { state.tab = tab; .None },
-        .ShowFilter { filter } => { state.filter = filter; .None },
+        .ShowFilter { filter } => { state.filter = filter; rebuild_visible(mut state); .None },
+        .SearchTyped { text } => {
+            state.query = text.clone()
+            state.query_lower = ascii_lower_str(text)
+            rebuild_visible(mut state)
+            .None
+        },
+        .ClearSearch => {
+            state.query = ""
+            state.query_lower = ""
+            rebuild_visible(mut state)
+            .None
+        },
+        .FocusSearch => {
+            close_overlays(mut state)
+            cmds.focus(search_field_id())
+            .None
+        },
+        .CycleSort => {
+            state.sort = state.sort.next()
+            rebuild_visible(mut state)
+            .None
+        },
+        .TogglePauseAll => {
+            let .Some(m) = state.model else { return .None }
+            if m.cards.is_empty() { return .None }
+            if m.has_active { .Some(leech.core.UiCommand.PauseAll) } else { .Some(leech.core.UiCommand.ResumeAll) }
+        },
         .Select { key } => match card_hash(state, key) {
             .Some(info_hash) => .Some(leech.core.UiCommand.SelectTorrent { info_hash }),
             .None => .None,
         },
+        .SelectOffset { delta } => select_offset_command(state, delta),
         .SwitchHost { slot } => host_command(state, slot),
         .SetPreset { preset } => .Some(leech.core.UiCommand.SetFlowPreset { preset }),
         .TogglePause => pause_command(state),
@@ -302,7 +666,7 @@ pub fn update(mut state: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> 
             let .Some(m) = state.model else { return .None }
             let .Some(i) = m.inspector else { return .None }
             if !state.filter.admits(i.status) { return .None }
-            state.magnet.open = false
+            close_overlays(mut state)
             state.remove = RemoveDraft {
                 open: true,
                 info_hash: i.info_hash.clone(),
@@ -317,12 +681,196 @@ pub fn update(mut state: UiState, move msg: UiMsg, mut cmds: ui.Cmds<UiMsg>) -> 
             state.remove = RemoveDraft {}
             .Some(leech.core.UiCommand.Remove { info_hash, delete_files })
         },
+        .OpenContextMenu { key, x, y } => {
+            let .Some(m) = state.model else { return .None }
+            for c in m.cards {
+                if c.key != key { continue }
+                close_overlays(mut state)
+                state.menu = ContextMenu {
+                    open: true,
+                    info_hash: c.info_hash.clone(),
+                    name: fit_text(c.raw_name, 13.0, 200.0),
+                    magnet_uri: c.magnet_uri.clone(),
+                    paused: c.status is .Paused,
+                    x,
+                    y,
+                }
+                return .Some(leech.core.UiCommand.SelectTorrent { info_hash: c.info_hash.clone() })
+            }
+            .None
+        },
+        .CloseContextMenu => { state.menu = ContextMenu {}; .None },
+        .MenuTogglePause => {
+            if !state.menu.open { return .None }
+            let info_hash = state.menu.info_hash.clone()
+            let paused = state.menu.paused
+            state.menu = ContextMenu {}
+            if paused { .Some(leech.core.UiCommand.Resume { info_hash }) }
+            else { .Some(leech.core.UiCommand.Pause { info_hash }) }
+        },
+        .MenuReannounce => {
+            if !state.menu.open { return .None }
+            let info_hash = state.menu.info_hash.clone()
+            state.menu = ContextMenu {}
+            .Some(leech.core.UiCommand.Reannounce { info_hash })
+        },
+        .MenuRecheck => {
+            if !state.menu.open { return .None }
+            let info_hash = state.menu.info_hash.clone()
+            state.menu = ContextMenu {}
+            .Some(leech.core.UiCommand.Recheck { info_hash })
+        },
+        .MenuReveal => {
+            state.menu = ContextMenu {}
+            if reveal_selected_path(state) is .Some(path) {
+                state.pending_action = .Some(HostAction.RevealPath { path })
+            }
+            .None
+        },
+        .MenuCopyMagnet => {
+            if !state.menu.open { return .None }
+            let uri = state.menu.magnet_uri.clone()
+            state.menu = ContextMenu {}
+            if uri != "" {
+                state.pending_action = .Some(HostAction.CopyText { text: uri, label: "Copied magnet link" })
+            }
+            .None
+        },
+        .MenuCopyHash => {
+            if !state.menu.open { return .None }
+            let hash = state.menu.info_hash.clone()
+            state.menu = ContextMenu {}
+            if hash != "" {
+                state.pending_action = .Some(HostAction.CopyText { text: hash, label: "Copied info hash" })
+            }
+            .None
+        },
+        .MenuOpenRemove => {
+            if !state.menu.open { return .None }
+            let info_hash = state.menu.info_hash.clone()
+            let name = state.menu.name.clone()
+            state.menu = ContextMenu {}
+            state.remove = RemoveDraft { open: true, info_hash, name }
+            .None
+        },
+        .MenuDeleteFiles => {
+            if !state.menu.open { return .None }
+            let info_hash = state.menu.info_hash.clone()
+            let name = state.menu.name.clone()
+            state.menu = ContextMenu {}
+            state.remove = RemoveDraft { open: true, info_hash, name }
+            .None
+        },
+        .RevealSelected => {
+            if reveal_selected_path(state) is .Some(path) {
+                state.pending_action = .Some(HostAction.RevealPath { path })
+            }
+            .None
+        },
+        .RevealFile { file_index } => {
+            if reveal_file_path(state, file_index) is .Some(path) {
+                state.pending_action = .Some(HostAction.RevealPath { path })
+            }
+            .None
+        },
+        .CopySelectedMagnet => {
+            let .Some(m) = state.model else { return .None }
+            let .Some(i) = m.inspector else { return .None }
+            if !state.filter.admits(i.status) { return .None }
+            state.pending_action = .Some(HostAction.CopyText { text: i.magnet_uri.clone(), label: "Copied magnet link" })
+            .None
+        },
+        .OpenTorrentPicker => {
+            close_overlays(mut state)
+            state.pending_action = .Some(HostAction.OpenTorrentPicker)
+            .None
+        },
+        .PasteMagnet => {
+            state.pending_action = .Some(HostAction.PasteMagnetFromClipboard)
+            .None
+        },
+        .OpenSettings => {
+            close_overlays(mut state)
+            state.settings = open_settings_draft(state)
+            .None
+        },
+        .CloseSettings => { state.settings.open = false; .None },
+        .SettingsSaveDir { text } => { state.settings.save_dir = text; .None },
+        .SettingsDown { text } => { state.settings.down_mbps = text; .None },
+        .SettingsUp { text } => { state.settings.up_mbps = text; .None },
+        .SettingsPeers { text } => { state.settings.max_peers = text; .None },
+        .SettingsPort { text } => { state.settings.listen_port = text; .None },
+        .SettingsToggleSeq => { state.settings.default_sequential = !state.settings.default_sequential; .None },
+        .SettingsRemoteUrl { text } => { state.settings.remote_url = text; .None },
+        .SettingsRemoteToken { text } => { state.settings.remote_token = text; .None },
+        .SettingsPickDir => {
+            state.pending_action = .Some(HostAction.PickSaveDir)
+            .None
+        },
+        .SubmitSettings => {
+            if !state.settings.open { return .None }
+            let .Some(down_limit_bps) = parse_mbps_bps(state.settings.down_mbps) else {
+                state.report("Download cap must be a number in MB/s (or blank for preset)")
+                return .None
+            }
+            let .Some(up_limit_bps) = parse_mbps_bps(state.settings.up_mbps) else {
+                state.report("Upload cap must be a number in MB/s (or blank for preset)")
+                return .None
+            }
+            let .Some(max_peers_per_torrent) = parse_u32_opt(state.settings.max_peers, 500u64) else {
+                state.report("Max peers must be between 0 and 500")
+                return .None
+            }
+            let .Some(port_u32) = parse_u32_opt(state.settings.listen_port, 65535u64) else {
+                state.report("Listen port must be between 0 and 65535")
+                return .None
+            }
+            let save_dir = std.text.trim(state.settings.save_dir)
+            let remote_url = std.text.trim(state.settings.remote_url)
+            let remote_token = std.text.trim(state.settings.remote_token)
+            let default_sequential = state.settings.default_sequential
+            state.settings.open = false
+            let next_settings = leech.core.EngineSettings {
+                save_dir,
+                down_limit_bps,
+                up_limit_bps,
+                max_peers_per_torrent,
+                listen_port: port_u32.to_u16(),
+                default_sequential,
+            }
+            if state.supports_native_host {
+                state.saved_remote_url = remote_url.clone()
+                state.saved_remote_token = remote_token.clone()
+                state.pending_action = .Some(HostAction.SaveRemote {
+                    settings: next_settings.clone(),
+                    url: remote_url,
+                    token: remote_token,
+                })
+            }
+            .Some(leech.core.UiCommand.UpdateSettings { settings: next_settings })
+        },
+        .ToggleShortcuts => {
+            let next = !state.shortcuts_open
+            close_overlays(mut state)
+            state.shortcuts_open = next
+            .None
+        },
+        .CloseShortcuts => { state.shortcuts_open = false; .None },
+        .CloseQuit => { state.quit_open = false; .None },
+        .ConfirmQuit => {
+            state.quit_open = false
+            state.pending_action = .Some(HostAction.ConfirmQuit)
+            .None
+        },
         .ToggleSequential => sequential_command(state, .None),
         .Seek { milli } => sequential_command(state, .Some(milli)),
         .CyclePriority { file_index } => priority_command(state, file_index),
         .OpenMagnet => {
-            state.remove = RemoveDraft {}
+            let default_seq = if state.model is .Some(m) { m.settings.default_sequential } else { false }
+            let had_uri = state.magnet.uri != ""
+            close_overlays(mut state)
             state.magnet.open = true
+            if !had_uri { state.magnet.sequential = default_seq }
             cmds.focus(magnet_field_id())
             .None
         },
@@ -351,12 +899,15 @@ pub fn draw(state: UiState, mut v: ui.View<UiMsg>) {
     v.stack("leech", ui.Box { style: page, w: .Fill, h: .Fill }) { v =>
         if state.model is .Some(m) {
             v.col("deck", ui.Box { w: .Fill, h: .Fill }) { v =>
+                if !state.any_modal_open() {
+                    bind_deck_keys(mut v, state.supports_native_host && !m.remote_host)
+                }
                 top_bar(mut v, m)
                 hairline_h(mut v, "rule_top")
                 v.row("body", ui.Box { w: .Fill, h: .Fill }) { v =>
-                    queue(mut v, m, state.filter)
+                    queue(mut v, m, state.filter, state.sort, state.query, state.visible_cards)
                     hairline_v(mut v, "rule_queue", .Fill)
-                    inspector(mut v, m, state.tab, main_width(w), h - TOP_BAR_H - DECK_H - FOOTER_H - 3.0, state.filter)
+                    inspector(mut v, m, state.tab, main_width(w), h - TOP_BAR_H - DECK_H - FOOTER_H - 3.0, state.filter, state.supports_native_host && !m.remote_host)
                 }
                 hairline_h(mut v, "rule_deck")
                 throughput(mut v, m.deck, w)
@@ -366,8 +917,44 @@ pub fn draw(state: UiState, mut v: ui.View<UiMsg>) {
         } else {
             waiting(mut v)
         }
+        let can_reveal = state.supports_native_host && (if state.model is .Some(m) { !m.remote_host } else { false })
+        if state.menu.open { context_menu(mut v, state.menu, w, h, can_reveal) }
         if state.magnet.open { magnet_dialog(mut v, state.magnet) }
         if state.remove.open { remove_dialog(mut v, state.remove) }
+        if state.settings.open { settings_dialog(mut v, state.settings, state.supports_native_host) }
+        if state.shortcuts_open { shortcuts_dialog(mut v, state.supports_native_host) }
+        if state.quit_open { quit_dialog(mut v) }
+    }
+}
+
+priv fn bind_deck_keys(mut v: ui.View<UiMsg>, can_reveal: bool) {
+    let none = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    let cmd_shift = ui.Mods { cmd: true, shift: true }
+    v.key(.Up, none, UiMsg.SelectOffset { delta: -1 })
+    v.key(.Down, none, UiMsg.SelectOffset { delta: 1 })
+    v.key(.Char { ch: 'k' }, none, UiMsg.SelectOffset { delta: -1 })
+    v.key(.Char { ch: 'j' }, none, UiMsg.SelectOffset { delta: 1 })
+    v.key(.Space, none, UiMsg.TogglePause)
+    v.key(.Backspace, none, UiMsg.OpenRemove)
+    v.key(.Delete, none, UiMsg.OpenRemove)
+    v.key(.Backspace, cmd, UiMsg.OpenRemove)
+    v.key(.Char { ch: '1' }, none, UiMsg.ShowTab { tab: Tab.Swarm })
+    v.key(.Char { ch: '2' }, none, UiMsg.ShowTab { tab: Tab.Pieces })
+    v.key(.Char { ch: '3' }, none, UiMsg.ShowTab { tab: Tab.Files })
+    v.key(.Char { ch: '4' }, none, UiMsg.ShowTab { tab: Tab.Peers })
+    v.key(.Char { ch: '5' }, none, UiMsg.ShowTab { tab: Tab.Trackers })
+    v.key(.Char { ch: '?' }, ui.Mods { shift: true }, UiMsg.ToggleShortcuts)
+    v.key(.Char { ch: '?' }, none, UiMsg.ToggleShortcuts)
+    v.key(.Char { ch: '/' }, cmd, UiMsg.ToggleShortcuts)
+    v.key(.Char { ch: 'n' }, cmd, UiMsg.OpenMagnet)
+    v.key(.Char { ch: 'o' }, cmd, UiMsg.OpenTorrentPicker)
+    v.key(.Char { ch: 'f' }, cmd, UiMsg.FocusSearch)
+    v.key(.Char { ch: ',' }, cmd, UiMsg.OpenSettings)
+    v.key(.Char { ch: 'v' }, cmd, UiMsg.PasteMagnet)
+    v.key(.Char { ch: 'c' }, cmd_shift, UiMsg.CopySelectedMagnet)
+    if can_reveal {
+        v.key(.Char { ch: 'r' }, cmd_shift, UiMsg.RevealSelected)
     }
 }
 

@@ -16,11 +16,18 @@ pub struct Card {
     pub key: u64
     pub info_hash: str
     pub name: str
+    pub raw_name: str
+    pub name_lower: str
+    pub magnet_uri: str
     pub status: leech.core.TransferStatus
     pub blood: leech.core.BloodType
     pub code: str
     pub ratio: str
+    pub ratio_milli: u64
     pub rate: str
+    pub down_bps: u64
+    pub up_bps: u64
+    pub progress_milli: u64
     pub uploading: bool
     pub detail: str
     pub strip: Vec<StripRun>
@@ -40,6 +47,7 @@ pub struct FileRow {
     pub folder: Option<str>
     pub nested: bool
     pub name: str
+    pub raw_path: str
     pub size: str
     pub percent: str
     pub milli: u64
@@ -114,6 +122,8 @@ pub struct Inspector {
     pub buffered: u64
     pub buffered_text: str
     pub save_dir: str
+    pub raw_save_dir: str
+    pub magnet_uri: str
     pub files: Vec<FileRow>
     pub files_summary: str
     priv roster: Roster
@@ -157,8 +167,12 @@ pub struct Deck {
 
 pub struct Model {
     pub host_id: str
+    pub remote_host: bool
     pub seq: u64
     pub preset: leech.core.FlowPreset
+    pub settings: leech.core.EngineSettings
+    pub has_active: bool
+    pub has_downloading: bool
     pub hosts: Vec<HostChoice>
     pub cards: Vec<Card>
     pub filter_counts: Vec<str>
@@ -166,9 +180,28 @@ pub struct Model {
     pub deck: Deck
 }
 
-/// Points available to a queue card's name at 13 pt once the tile, rate and padding are out.
-priv const CARD_NAME_W: f32 = 184.0
-priv const CARD_NAME_ALONE_W: f32 = 262.0
+/// Points available to a queue card's name at 13 pt once the tile, rate, menu button and padding are out.
+priv const CARD_NAME_W: f32 = 156.0
+priv const CARD_NAME_ALONE_W: f32 = 232.0
+
+pub fn ascii_lower_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u8>(raw.len())
+    for b in raw {
+        out.push(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? s.clone()
+}
+
+priv fn fallback_magnet(info_hash: str) -> str {
+    if info_hash.len() == 64u64 { "magnet:?xt=urn:btmh:1220$info_hash" } else { "magnet:?xt=urn:btih:$info_hash" }
+}
+
+priv fn ratio_to_milli(r: f64) -> u64 {
+    if !(r > 0.0) { return 0u64 }
+    if r >= 1_000_000.0 { return 1_000_000_000u64 }
+    (r * 1000.0).to_u64()
+}
 
 priv fn strip_runs(levels: [u8]) -> Vec<StripRun> {
     let out: Vec<StripRun> = []
@@ -202,11 +235,18 @@ priv fn build_card(t: leech.core.TorrentSummary, selected_key: Option<u64>) -> C
         key,
         info_hash: t.info_hash.clone(),
         name: fit_text(t.name, 13.0, if bps == 0u64 { CARD_NAME_ALONE_W } else { CARD_NAME_W }),
+        raw_name: t.name.clone(),
+        name_lower: ascii_lower_str(t.name),
+        magnet_uri: fallback_magnet(t.info_hash),
         status: t.status,
         blood: t.blood_type,
         code: blood_code(t.blood_type),
         ratio: ratio_text(t.ratio),
+        ratio_milli: ratio_to_milli(t.ratio),
         rate: if bps == 0u64 { "" } else { rate_text(bps) },
+        down_bps: t.down_bps,
+        up_bps: t.up_bps,
+        progress_milli: permille(t.done_bytes, t.total_bytes),
         uploading,
         detail: fit_text(card_detail(t), 12.0, 168.0),
         strip: strip_runs(t.micro_strip.view_of()),
@@ -272,6 +312,7 @@ priv fn build_files(files: Vec<leech.core.FileView>) -> Vec<FileRow> {
             folder: if opens { .Some(fit_text(folder, 13.0, 660.0)) } else { .None },
             nested,
             name: fit_text(name, 13.0, 400.0),
+            raw_path: f.path.clone(),
             size: size_text(f.size_bytes),
             percent: permille_text(milli),
             milli,
@@ -394,7 +435,9 @@ priv fn build_inspector(d: leech.core.TorrentDetail, t: leech.core.TorrentSummar
         playhead_text: "Piece ${count_text(playhead)} of ${count_text(pieces)}",
         buffered,
         buffered_text: if sampled { "Sampled map" } else if buffered == 1u64 { "1 piece ready ahead" } else { "${count_text(buffered)} pieces ready ahead" },
-        save_dir: fit_text(d.save_dir, 12.0, 320.0),
+        save_dir: fit_text(d.save_dir, 12.0, 260.0),
+        raw_save_dir: d.save_dir.clone(),
+        magnet_uri: if d.magnet_uri != "" { d.magnet_uri.clone() } else { fallback_magnet(t.info_hash) },
         files: build_files(d.files),
         files_summary: files_summary(d.files),
         tab_counts: ["", "$pieces", "${d.files.len()}", "${d.peers.len()}", "${d.trackers.len()}"],
@@ -527,11 +570,17 @@ pub fn Model.build(snap: leech.core.UiSnapshot) -> Model {
     let selected_key: Option<u64> = if snap.selected is .Some(d) { .Some(torrent_key(d.info_hash)) } else { .None }
     let cards: Vec<Card> = []
     let inspector: Option<Inspector> = .None
+    let has_active = false
+    let has_downloading = false
     for t in snap.torrents {
-        cards.push(build_card(t, selected_key))
-        if snap.selected is .Some(d) {
-            if d.info_hash == t.info_hash { inspector = .Some(build_inspector(d, t)) }
+        if !(t.status is .Paused | .Error) { has_active = true }
+        if t.status is .Downloading | .Streaming | .Metadata { has_downloading = true }
+        let card = build_card(t, selected_key)
+        if snap.selected is .Some(d) && d.info_hash == t.info_hash {
+            if d.magnet_uri != "" { card.magnet_uri = d.magnet_uri.clone() }
+            inspector = .Some(build_inspector(d, t))
         }
+        cards.push(move card)
     }
     let hosts: Vec<HostChoice> = []
     for h in snap.available_hosts {
@@ -544,8 +593,12 @@ pub fn Model.build(snap: leech.core.UiSnapshot) -> Model {
     }
     Model {
         host_id: snap.host.id.clone(),
+        remote_host: snap.host.kind is .RemoteSeedbox,
         seq: snap.seq,
         preset: snap.flow_preset,
+        settings: snap.settings.clone(),
+        has_active,
+        has_downloading,
         hosts: move hosts,
         filter_counts: build_filter_counts(cards),
         cards: move cards,

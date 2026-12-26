@@ -77,6 +77,21 @@ pub struct TrackerView {
     pub last_error: Option<str>
 }
 
+/// Editable runtime settings synced between the engine and the UI.
+@derive(Eq, std.Json)
+pub struct EngineSettings {
+    pub save_dir: str = ""
+    /// 0 inherits the active FlowPreset cap (unlimited under Open Vein).
+    pub down_limit_bps: u64 = 0
+    /// 0 inherits the active FlowPreset cap (unlimited under Open Vein / Donor).
+    pub up_limit_bps: u64 = 0
+    /// 0 inherits the active FlowPreset peer limit.
+    pub max_peers_per_torrent: u32 = 0
+    /// 0 picks an ephemeral OS port on next engine start.
+    pub listen_port: u16 = 0
+    pub default_sequential: bool = false
+}
+
 /// Detailed view sent only for the currently selected torrent to keep WS frames compact.
 @derive(std.Json)
 pub struct TorrentDetail {
@@ -85,6 +100,7 @@ pub struct TorrentDetail {
     pub piece_length: u32
     pub hash_mode: str
     pub save_dir: str
+    pub magnet_uri: str = ""
     /// Packed `PieceState.to_u8()` values (0=Missing..5=Corrupt), capped/downsampled for huge swarms.
     pub piece_states: Vec<u8>
     pub files: Vec<FileView>
@@ -100,6 +116,7 @@ pub struct UiSnapshot {
     pub host: HostTarget
     pub available_hosts: Vec<HostTarget>
     pub flow_preset: FlowPreset
+    pub settings: EngineSettings = EngineSettings {}
     pub global_down_bps: u64
     pub global_up_bps: u64
     pub dht_nodes: u32
@@ -121,12 +138,15 @@ pub enum UiCommand {
     AddTorrentBytes { bencode_base64: str, save_dir: Option<str>, sequential: bool }
     Pause { info_hash: str }
     Resume { info_hash: str }
+    PauseAll
+    ResumeAll
     Remove { info_hash: str, delete_files: bool }
     Reannounce { info_hash: str }
     Recheck { info_hash: str }
     SetSequential { info_hash: str, enabled: bool, playhead_piece: Option<u32> }
     SetFilePriority { info_hash: str, file_index: u32, priority: FilePriority }
     SetFlowPreset { preset: FlowPreset }
+    UpdateSettings { settings: EngineSettings }
     SwitchHost { host_id: str }
     Tick { dt_ms: u32 }
 }

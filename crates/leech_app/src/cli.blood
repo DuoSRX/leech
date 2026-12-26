@@ -3,10 +3,14 @@ namespace leech.app
 /// Install local startup transfers synchronously, so malformed inputs fail before any
 /// listener opens and the very first UI frame includes the selected torrent.
 /// `loading` names the one at work, so that a failure can be explained.
-priv fn start_engine(o: Options, mut loading: str) -> leech.engine.SwarmEngine
+priv fn start_engine(o: Options, mut loading: str, prefs: DesktopPrefs = DesktopPrefs {}) -> leech.engine.SwarmEngine
     needs { std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { leech.engine.EngineError }
 {
     let e = leech.engine.SwarmEngine.new(o.config.save_dir)?
+    if !o.daemon && !o.download {
+        e.allow_root_changes(true)
+        e.configure_settings(prefs.settings)
+    }
     e.start_session(o.config.state_file)
     if o.preset is .Some(preset) { e.apply(.SetFlowPreset { preset })? }
     // The window sends these to the seedbox once its first snapshot arrives.

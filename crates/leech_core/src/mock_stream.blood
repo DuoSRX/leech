@@ -34,6 +34,7 @@ pub struct MockSwarm {
     priv active_host_idx: u64
     priv hosts: Vec<HostTarget>
     priv flow_preset: FlowPreset
+    priv settings: EngineSettings = EngineSettings { save_dir: "/Downloads" }
     priv selected_hash: str
     priv dht_nodes: u32
     priv disk_ring_used: u64
@@ -468,12 +469,14 @@ priv fn summarize(t: MockTorrent) -> TorrentSummary {
 }
 
 priv fn detail_of(t: MockTorrent) -> TorrentDetail {
+    let urn = if t.info_hash.len() == 64u64 { "urn:btmh:1220${t.info_hash}" } else { "urn:btih:${t.info_hash}" }
     TorrentDetail {
         info_hash: t.info_hash.clone(),
         piece_count: t.piece_count,
         piece_length: t.piece_length,
         hash_mode: t.hash_mode.clone(),
         save_dir: t.save_dir.clone(),
+        magnet_uri: "magnet:?xt=$urn",
         piece_states: t.piece_states.clone(),
         files: t.files.clone(),
         peers: t.peers.clone(),
@@ -509,6 +512,7 @@ pub fn MockSwarm.snapshot(s: MockSwarm) -> UiSnapshot {
         host: s.hosts[s.active_host_idx].clone(),
         available_hosts: s.hosts.clone(),
         flow_preset: s.flow_preset,
+        settings: s.settings.clone(),
         global_down_bps: total_down,
         global_up_bps: total_up,
         dht_nodes: s.dht_nodes,
@@ -705,6 +709,47 @@ pub fn MockSwarm.apply(mut s: MockSwarm, move cmd: UiCommand) fails { SessionErr
             s.flow_preset = preset
             apply_preset_rates(mut s.local_torrents, preset)
             apply_preset_rates(mut s.remote_torrents, preset)
+        },
+        .PauseAll => {
+            if s.active_host_idx == 0u64 {
+                for t in mut s.local_torrents {
+                    t.status = TransferStatus.Paused
+                    t.down_bps = 0u64
+                    t.up_bps = 0u64
+                }
+            } else {
+                for t in mut s.remote_torrents {
+                    t.status = TransferStatus.Paused
+                    t.down_bps = 0u64
+                    t.up_bps = 0u64
+                }
+            }
+        },
+        .ResumeAll => {
+            if s.active_host_idx == 0u64 {
+                for t in mut s.local_torrents {
+                    if t.status is .Paused | .Error {
+                        t.status = if t.done_bytes >= t.total_bytes { TransferStatus.Seeding }
+                            else if t.sequential_enabled { TransferStatus.Streaming }
+                            else { TransferStatus.Downloading }
+                    }
+                }
+                apply_preset_rates(mut s.local_torrents, s.flow_preset)
+            } else {
+                for t in mut s.remote_torrents {
+                    if t.status is .Paused | .Error {
+                        t.status = if t.done_bytes >= t.total_bytes { TransferStatus.Seeding }
+                            else if t.sequential_enabled { TransferStatus.Streaming }
+                            else { TransferStatus.Downloading }
+                    }
+                }
+                apply_preset_rates(mut s.remote_torrents, s.flow_preset)
+            }
+        },
+        .UpdateSettings { settings } => {
+            let next = settings.clone()
+            if next.save_dir == "" { next.save_dir = s.settings.save_dir.clone() }
+            s.settings = move next
         },
         .SwitchHost { host_id } => {
             let found: Option<u64> = .None

@@ -1,7 +1,70 @@
 /// Interactive window over the selected session.
 namespace leech.app
 
-priv fn run_window(move state: leech.ui.UiState, o: Options, meter: std.sync.Mutex<leech.engine.Meter>) -> u8
+priv fn run_host_action(mut state: leech.ui.UiState, o: Options, prefs_file: Option<str>, mut quit_now: bool)
+    needs { MacOpen, std.sys.Fs, leech.core.LeechSession }
+{
+    let .Some(action) = state.take_action() else { return }
+    match move action {
+        .OpenTorrentPicker => pick_and_add_torrent(mut state),
+        .PickSaveDir => {
+            let dir = pick_save_dir(state.settings.save_dir)
+            if dir != "" { state.set_settings_save_dir(dir) }
+        },
+        .RevealPath { path } => {
+            if MacOpen.reveal(std.bytes.of_str(path)) != 0 {
+                state.report("Could not open folder in Finder")
+            }
+        },
+        .CopyText { text, label } => {
+            if MacOpen.copy(std.bytes.of_str(text)) == 0 { state.report(label) }
+            else { state.report("Could not write to clipboard") }
+        },
+        .PasteMagnetFromClipboard => {
+            let clip = std.text.trim(read_clipboard())
+            if std.text.starts_with(clip, "magnet:?") {
+                state.open_magnet_with(clip)
+            } else {
+                state.report("Clipboard does not contain a magnet link")
+            }
+        },
+        .SaveRemote { settings, url, token } => {
+            if prefs_file is .Some(path) {
+                let saved = save_prefs(path, DesktopPrefs {
+                    version: 1u32,
+                    settings,
+                    remote_url: url.clone(),
+                    remote_token: token,
+                })
+                if !saved {
+                    state.report("Could not save preferences to disk")
+                } else if url != o.remote {
+                    state.report("Settings saved — reopen Leech to connect the updated seedbox")
+                } else {
+                    state.report("Settings saved")
+                }
+            } else {
+                state.report("Settings applied")
+            }
+        },
+        .ConfirmQuit => { quit_now = true },
+    }
+}
+
+priv fn notify_completions(state: leech.ui.UiState, mut active_downloads: Vec<str>) needs { MacOpen } {
+    let .Some(m) = state.model else { return }
+    let next_active: Vec<str> = []
+    for c in m.cards {
+        if c.status is .Downloading | .Streaming {
+            next_active.push(c.info_hash.clone())
+        } else if c.status is .Seeding && active_downloads.contains(c.info_hash) {
+            MacOpen.notify(std.bytes.of_str("Download Complete"), std.bytes.of_str(c.raw_name))
+        }
+    }
+    active_downloads = move next_active
+}
+
+priv fn run_window(move state: leech.ui.UiState, o: Options, meter: std.sync.Mutex<leech.engine.Meter>, prefs_file: Option<str>) -> u8
     needs { ui.WindowHost, MacOpen, leech.core.LeechSession, std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio, std.sys.Fs }
 {
     let spec = ui.app.WindowSpec {
@@ -11,10 +74,12 @@ priv fn run_window(move state: leech.ui.UiState, o: Options, meter: std.sync.Mut
         }
     }
     let waiting = o.host == "remote" && !o.mock
+    let quit_now = false
+    let active_downloads: Vec<str> = []
     MacOpen.install()
     let r = ui.app.Runner.open<ui.app.Main, leech.ui.UiMsg>()
     defer r.close()
-    while (r.next(
+    while (!quit_now && r.next(
         mut state,
         |_s, mut sh| {
             sh.window_with(ui.app.MAIN, "Leech", spec)
@@ -22,10 +87,14 @@ priv fn run_window(move state: leech.ui.UiState, o: Options, meter: std.sync.Mut
         },
         |_id, s, mut v| { leech.ui.draw(s, mut v) },
         |mut s, move msg, mut cmds| {
-            if !waiting && msg is .Tick { .. } { take_opens(mut s, o, mut waiting) }
-            if leech.ui.update(mut s, move msg, mut cmds) is .Some(cmd) { dispatch(mut s, cmd.clone()) }
+            if !waiting && msg is .Tick { .. } { take_opens_and_events(mut s, o, mut waiting, mut quit_now) }
+            if leech.ui.update(mut s, move msg, mut cmds) is .Some(cmd) {
+                dispatch(mut s, cmd.clone())
+            }
+            run_host_action(mut s, o, prefs_file, mut quit_now)
+            notify_completions(s, mut active_downloads)
             // A refresh can activate the seedbox. Deliver its launch items before the next host switch.
-            if waiting { take_opens(mut s, o, mut waiting) }
+            if waiting { take_opens_and_events(mut s, o, mut waiting, mut quit_now) }
         },
     )) {
         // The runner waits for a first window before it honors a close, so one that never opens would hang here.

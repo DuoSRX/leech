@@ -1,4 +1,4 @@
-// Only macOS sends open events. Elsewhere nothing ever waits.
+// Only macOS sends open events and native desktop actions. Elsewhere these are no-ops.
 #include <stddef.h>
 #include <stdint.h>
 
@@ -14,6 +14,45 @@ uint64_t leech_macos_open_poll(uint8_t *out, size_t cap) {
     (void)out;
     (void)cap;
     return 0;
+}
+
+uint64_t leech_macos_open_pick_torrent(uint8_t *out, size_t cap) {
+    (void)out;
+    (void)cap;
+    return 0;
+}
+
+uint64_t leech_macos_open_pick_dir(const uint8_t *initial, size_t init_len, uint8_t *out, size_t cap) {
+    (void)initial;
+    (void)init_len;
+    (void)out;
+    (void)cap;
+    return 0;
+}
+
+int32_t leech_macos_open_reveal(const uint8_t *path, size_t len) {
+    (void)path;
+    (void)len;
+    return -1;
+}
+
+int32_t leech_macos_open_copy(const uint8_t *text, size_t len) {
+    (void)text;
+    (void)len;
+    return -1;
+}
+
+uint64_t leech_macos_open_paste(uint8_t *out, size_t cap) {
+    (void)out;
+    (void)cap;
+    return 0;
+}
+
+void leech_macos_open_notify(const uint8_t *title, size_t tlen, const uint8_t *body, size_t blen) {
+    (void)title;
+    (void)tlen;
+    (void)body;
+    (void)blen;
 }
 
 int32_t leech_macos_open_test_send(uint32_t kind, const uint8_t *items, size_t len) {
