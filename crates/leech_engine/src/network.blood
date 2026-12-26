@@ -260,8 +260,9 @@ priv fn tcp_io(mut link: Link, mut poll: std.sys.Poller, events: [std.sys.PollEv
     let ready = false
     for ev in events {
         if ev.token.raw != link.peer.id.to_u64() { continue }
-        if ev.error { fail .Closed }
-        // A hangup can arrive along with the last data. Read to the end.
+        // Linux can report EPOLLERR with EPOLLIN if the peer closed with
+        // unread replies. Consume its last block before handling the reset.
+        if ev.error && !ev.readable { fail .Closed }
         ready = true
     }
     if link.connecting {

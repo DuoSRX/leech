@@ -7,9 +7,16 @@ APP := dist/Leech.app
 BIN := $(APP)/Contents/MacOS
 SOURCES := $(shell find crates -name '*.blood') workspace.blood package.lock
 
-.PHONY: FORCE all build package run demo check test lint wasm verify-offline media clean
+.PHONY: FORCE all build daemon package run demo check test lint wasm verify-offline media clean
 all: build
 build: $(APP)/Contents/_CodeSignature/CodeResources
+
+daemon: .build/leech-daemon
+
+.build/leech-daemon: $(SOURCES)
+	mkdir -p .build
+	$(BLOOD) build leech.daemon.main --release -o $@
+	@touch -c $@
 
 .build/Leech: $(SOURCES)
 	mkdir -p .build
@@ -72,7 +79,7 @@ check:
 	$(BLOOD) check
 
 lint: check
-	$(BLOOD) lint crates/leech_core crates/leech_proto crates/leech_engine crates/leech_ui crates/leech_preview crates/leech_app crates/leech_wasm
+	$(BLOOD) lint crates/leech_core crates/leech_proto crates/leech_engine crates/leech_ui crates/leech_preview crates/leech_app crates/leech_wasm crates/leech_daemon
 
 test: check
 	$(BLOOD) test --release

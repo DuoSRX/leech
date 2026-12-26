@@ -10,16 +10,13 @@ test "native seedbox client authenticates and changes a running swarm over HTTP 
         let port = std.sys.Net.local_port(listener)?
         let c = RemoteWsClient.new("ws://127.0.0.1:$port/ws", o.config.auth_token)?
         let handle = leech.engine.EngineHandle.new()
-        let meter = std.sync.Mutex.new(Meter { rss: 4096, tenths: 12 })
+        let meter = std.sync.Mutex.new(leech.engine.Meter { rss: 4096, tenths: 12 })
         defer { let _ = meter.into_inner() }
         defer handle.close()
-        let stop = std.tasks.CancelSource.new()
-        defer stop.close()
         scope {
-            let srv = fork { serve_daemon(stop, listener, handle, o.config, meter)? }
-            let worker = fork { swarm(configured(o)?, o.config, handle)? }
+            let srv = fork { leech.engine.serve_metered(listener, handle, o.config, meter)? }
+            let worker = fork { leech.engine.run_swarm(configured(o)?, o.config, handle)? }
             defer {
-                stop.cancel()
                 handle.shutdown()
                 let _ = srv.join()
                 let _ = worker.join()
@@ -87,7 +84,7 @@ test "headless live engine frame decodes as a full PNG" {
     }
 }
 
-priv fn exercise_switch(local: leech.engine.EngineHandle, bridge: std.sync.Mutex<Bridge>, meter: std.sync.Mutex<Meter>,
+priv fn exercise_switch(local: leech.engine.EngineHandle, bridge: std.sync.Mutex<Bridge>, meter: std.sync.Mutex<leech.engine.Meter>,
     outgoing: std.sync.Channel<leech.core.UiCommand>) -> bool needs { std.sys.Clock }
 {
     let stop = std.tasks.CancelSource.new()
@@ -124,17 +121,15 @@ test "desktop switches between local and live remote without crossing command qu
         defer local.close()
         let remote = leech.engine.EngineHandle.new()
         defer remote.close()
-        let stop = std.tasks.CancelSource.new()
-        defer stop.close()
         let outgoing = std.sync.Channel.new<leech.core.UiCommand>(8)
         defer outgoing.release()
-        let meter = std.sync.Mutex.new(Meter {})
+        let meter = std.sync.Mutex.new(leech.engine.Meter {})
         defer { let _ = meter.into_inner() }
         let bridge = std.sync.Mutex.new(Bridge {})
         defer { let _ = bridge.into_inner() }
         scope {
-            let server = fork { serve_daemon(stop, listener, remote, o.config, meter)? }
-            let worker = fork { swarm(configured(o)?, o.config, remote)? }
+            let server = fork { leech.engine.serve_metered(listener, remote, o.config, meter)? }
+            let worker = fork { leech.engine.run_swarm(configured(o)?, o.config, remote)? }
             let client = fork { remote_worker(c, bridge, outgoing) }
             let ok = exercise_switch(local, bridge, meter, outgoing)
             // Closing the window right after a click must not lose the click.
@@ -144,7 +139,6 @@ test "desktop switches between local and live remote without crossing command qu
             let deadline = std.sys.Clock.now() + 2000000000
             while !(remote.snapshot().flow_preset is .Donor) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(10)) }
             ok = ok && remote.snapshot().flow_preset is .Donor
-            stop.cancel()
             remote.shutdown()
             let a = server.join()
             let b = worker.join()
@@ -176,14 +170,12 @@ test "a daemon without a token obeys only its own page" {
         let port = std.sys.Net.local_port(listener)?
         let handle = leech.engine.EngineHandle.new()
         defer handle.close()
-        let meter = std.sync.Mutex.new(Meter {})
+        let meter = std.sync.Mutex.new(leech.engine.Meter {})
         defer { let _ = meter.into_inner() }
-        let stop = std.tasks.CancelSource.new()
-        defer stop.close()
         scope {
-            let srv = fork { serve_daemon(stop, listener, handle, o.config, meter)? }
+            let srv = fork { leech.engine.serve_metered(listener, handle, o.config, meter)? }
             defer {
-                stop.cancel()
+                handle.shutdown()
                 let _ = srv.join()
             }
             let post = "POST /api/v1/command"
@@ -205,15 +197,6 @@ test "a daemon without a token obeys only its own page" {
             assert std.text.contains(page, "x-frame-options: deny") && std.text.contains(page, "x-content-type-options: nosniff")
         }
     }
-}
-
-test "a token admits any host name but still no foreign origin" {
-    let config = leech.engine.DaemonConfig { auth_token: .Some("secret") }
-    assert !is_direct_host("box.example.com") && !is_direct_host("") && !is_direct_host("127.0.0.1.example.com")
-    assert is_direct_host("192.168.1.4:7878") && is_direct_host("[fe80::1]:7878")
-    assert config.auth_token.is_some()
-    assert is_loopback(std.sys.IpAddr.parse("127.0.0.53")?) && is_loopback(std.sys.IpAddr.parse("::1")?)
-    assert !is_loopback(std.sys.IpAddr.parse("0.0.0.0")?) && !is_loopback(std.sys.IpAddr.parse("10.0.0.1")?)
 }
 
 test "seedbox URLs keep their scheme's security and refuse credentials and paths" {
@@ -261,7 +244,7 @@ test "the deck says when its engine or seedbox is gone and when the seedbox retu
         defer handle.close()
         let stop = std.tasks.CancelSource.new()
         defer stop.close()
-        let meter = std.sync.Mutex.new(Meter {})
+        let meter = std.sync.Mutex.new(leech.engine.Meter {})
         defer { let _ = meter.into_inner() }
         let outgoing = std.sync.Channel.new<leech.core.UiCommand>(1)
         defer outgoing.release()
@@ -271,7 +254,7 @@ test "the deck says when its engine or seedbox is gone and when the seedbox retu
     }
 }
 
-priv fn exercise_notices(handle: leech.engine.EngineHandle, stop: std.tasks.CancelSource, meter: std.sync.Mutex<Meter>,
+priv fn exercise_notices(handle: leech.engine.EngineHandle, stop: std.tasks.CancelSource, meter: std.sync.Mutex<leech.engine.Meter>,
     bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<leech.core.UiCommand>)
 {
     provide { Desktop(handle, "http://127.0.0.1", stop, meter, bridge, outgoing) } {
@@ -300,13 +283,6 @@ priv fn exercise_notices(handle: leech.engine.EngineHandle, stop: std.tasks.Canc
     }
 }
 
-test "CPU use is in tenths of a percent of one core" {
-    assert cpu_tenths(0, 0) == 0
-    assert cpu_tenths(25000000, 1000000000) == 25
-    assert cpu_tenths(8000000000, 1000000000) == 8000
-    assert cpu_tenths(18446744073709551615, 1) == 65535
-}
-
 test "session flags apply only to live desktop and daemon modes" {
     assert parse_options([])?.config.state_file == .Some(std.path.join("Downloads", ".leech-session.json"))
     assert parse_options(["--daemon", "--save-dir", "here"])?.config.state_file == .Some(std.path.join("here", ".leech-session.json"))
@@ -329,7 +305,7 @@ test "session shutdown drains commands and startup keeps restored duplicates" {
         defer handle.close()
         handle.dispatch(.SetFlowPreset { preset: .Stealth })?
         handle.shutdown()
-        swarm(configured(o)?, o.config, handle)?
+        leech.engine.run_swarm(configured(o)?, o.config, handle)?
         let again = parse_options(["--save-dir", dir.path(), "--torrent", leech.ui.SAMPLE_MAGNET])?
         let engine = configured(again)?
         let snap = engine.snapshot(1)
@@ -351,7 +327,7 @@ test "session startup warns and preserves a truncated file through shutdown" {
         let handle = leech.engine.EngineHandle.new()
         defer handle.close()
         handle.shutdown()
-        swarm(move engine, o.config, handle)?
+        leech.engine.run_swarm(move engine, o.config, handle)?
         assert std.sys.Fs.read_text(path)? == "{\"version\":"
     }
 }

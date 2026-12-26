@@ -3,6 +3,7 @@ Workspace {
         "crates/leech_core",
         "crates/leech_proto",
         "crates/leech_engine",
+        "crates/leech_daemon",
         "crates/leech_ui",
         "crates/leech_preview",
         "crates/leech_app",

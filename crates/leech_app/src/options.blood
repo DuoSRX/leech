@@ -30,7 +30,7 @@ pub struct Options {
     pub source: str = ""
     pub stats: str = ""
     pub timeout: u64 = 120
-    pub config: leech.engine.DaemonConfig = leech.engine.DaemonConfig { port: 7878, peer_port: 0, web_dir: .Some("./web") }
+    pub config: leech.engine.DaemonConfig = leech.engine.DaemonConfig { public_deck: true, port: 7878, peer_port: 0, web_dir: .Some("./web") }
     /// Where to write the frame; empty opens a window instead.
     pub out: str = ""
     pub record_demo: str = ""

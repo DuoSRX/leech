@@ -1,0 +1,12 @@
+Package {
+    name: "leech_daemon"
+    entry: "leech.daemon.main"
+    // Blood requires this empty declaration for std.sys.HostTelemetry.Live. No foreign symbols or libraries.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "leech_core" }
+        Dep { name: "leech_proto" }
+        Dep { name: "leech_engine", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

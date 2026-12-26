@@ -19,23 +19,6 @@ priv fn configured(o: Options) -> leech.engine.SwarmEngine
     e
 }
 
-priv fn swarm(move engine: leech.engine.SwarmEngine, config: leech.engine.DaemonConfig, handle: leech.engine.EngineHandle)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random,
-        std.sys.TlsRoots, std.tasks.Tasks } fails { leech.engine.EngineError }
-{
-    defer handle.shutdown()
-    for host in config.bootstrap {
-        let url = http.parse_url("http://${host}") ?? fail leech.engine.EngineError.Protocol
-        let ips = std.sys.Dns.resolve(bare_host(url.host)) ?? continue
-        for ip in ips {
-            let value = std.sys.IpAddr.parse(ip) ?? continue
-            engine.bootstrap(std.sys.SocketAddr.from_ip(value, url.port))
-            break
-        }
-    }
-    engine.run(std.sys.SocketAddr.from_ip(config.peer_ip, config.peer_port), handle)?
-}
-
 /// One `--stats-json` record. `cpu_pct` covers the time since the last report and
 /// `avg_cpu_pct` the whole run; 100 is one core in full use.
 @derive(std.Json)

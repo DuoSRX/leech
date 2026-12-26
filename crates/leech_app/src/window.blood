@@ -1,7 +1,7 @@
 /// Interactive window over the selected session.
 namespace leech.app
 
-priv fn run_window(move state: leech.ui.UiState, o: Options, meter: std.sync.Mutex<Meter>) -> u8
+priv fn run_window(move state: leech.ui.UiState, o: Options, meter: std.sync.Mutex<leech.engine.Meter>) -> u8
     needs { ui.WindowHost, leech.core.LeechSession, std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio }
 {
     let spec = ui.app.WindowSpec {

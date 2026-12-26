@@ -1,0 +1,8 @@
+**
+!workspace.blood
+!package.lock
+!scripts/install-blood.sh
+!crates/**
+!web/build-wasm.sh
+!web/index.html
+!web/deck.js

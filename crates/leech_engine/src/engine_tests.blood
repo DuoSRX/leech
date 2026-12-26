@@ -377,7 +377,7 @@ test "daemon HTTP auth, static WASM, command and WS snapshot loopback with live 
             provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
                 assert http.Client.get("${base}/api/v1/snapshot")?.status == 401
                 let health = http.Client.execute(http.ClientRequest.get("${base}/api/v1/health").with_bearer("secret")?)?
-                assert health.body == bytes(b"{\"ok\":true,\"version\":\"0.1.0\"}")
+                assert health.body == bytes(b"{\"ok\":true,\"version\":\"0.2.0\"}")
                 let wasm = http.Client.execute(http.ClientRequest.get("${base}/leech.wasm").with_bearer("secret")?)?
                 assert wasm.body == bytes(b"wasm")
                 assert wasm.headers.get("content-type") == .Some("application/wasm")
@@ -539,4 +539,20 @@ test "uTP header, wrapping sequence numbers and LEDBAT congestion response" {
         assert mux.streams[0].read() == bytes(b"*")
         assert mux.streams[0].ack == 0
     }
+}
+
+test "a token admits any host name but still no foreign origin" {
+    let config = leech.engine.DaemonConfig { auth_token: .Some("secret") }
+    assert !is_direct_host("box.example.com") && !is_direct_host("") && !is_direct_host("127.0.0.1.example.com")
+    assert is_direct_host("192.168.1.4:7878") && is_direct_host("[fe80::1]:7878")
+    assert config.auth_token.is_some()
+    assert is_loopback(std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("127.0.0.53")?, 0)) && is_loopback(std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("::1")?, 0))
+    assert !is_loopback(std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("0.0.0.0")?, 0)) && !is_loopback(std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("10.0.0.1")?, 0))
+}
+
+test "CPU use is in tenths of a percent of one core" {
+    assert cpu_tenths(0, 0) == 0
+    assert cpu_tenths(25000000, 1000000000) == 25
+    assert cpu_tenths(8000000000, 1000000000) == 8000
+    assert cpu_tenths(18446744073709551615, 1) == 65535
 }

@@ -1,0 +1,12 @@
+services:
+  leech:
+    build: .
+    restart: unless-stopped
+    environment:
+      LEECH_AUTH_TOKEN: ${LEECH_AUTH_TOKEN:?Set LEECH_AUTH_TOKEN before starting Leech}
+    ports:
+      - "127.0.0.1:7878:7878"
+      - "6881:6881/tcp"
+      - "6881:6881/udp"
+    volumes:
+      - ./downloads:/data

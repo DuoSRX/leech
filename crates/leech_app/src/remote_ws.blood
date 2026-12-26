@@ -80,7 +80,7 @@ priv fn remote_host(url: str, connected: bool, rtt: u32) -> leech.core.HostTarge
 }
 
 // Only bounded queue operations and memory copies occur on the window thread.
-priv layer Desktop(handle: leech.engine.EngineHandle, url: str, stop: std.tasks.CancelSource, meter: std.sync.Mutex<Meter>,
+priv layer Desktop(handle: leech.engine.EngineHandle, url: str, stop: std.tasks.CancelSource, meter: std.sync.Mutex<leech.engine.Meter>,
     bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<leech.core.UiCommand>): leech.core.LeechSession {
     fn poll_snapshot() -> Option<leech.core.UiSnapshot> fails { leech.core.SessionError } {
         let snap = handle.snapshot()

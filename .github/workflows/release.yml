@@ -16,12 +16,15 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   package:
     name: Build & package macOS arm64
     runs-on: macos-26
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      notarize: ${{ steps.meta.outputs.notarize }}
     steps:
       - uses: actions/checkout@v4
 
@@ -176,15 +179,85 @@ jobs:
           path: |
             dist/Leech-macOS-arm64.dmg
             dist/Leech-macOS-arm64.zip
-            dist/SHA256SUMS
           if-no-files-found: error
 
+  package-linux:
+    name: Build & package linux-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM for native and Wasm builds
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 libclang-rt-19-dev-wasm32
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood
+            ~/.cache/blood/pkgs
+          key: blood-linux-${{ matrix.arch }}-v0.0.19-${{ hashFiles('package.lock') }}
+
+      - name: Install Blood
+        run: |
+          scripts/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify headless packages
+        run: |
+          blood pkg fetch
+          blood check
+          blood test --release crates/leech_core crates/leech_proto crates/leech_engine crates/leech_daemon
+
+      - name: Build daemon and bundle web deck
+        run: |
+          make daemon wasm
+          .build/leech-daemon --version
+          mkdir -p dist/web
+          cp .build/leech-daemon dist/
+          cp web/{index.html,deck.js,leech.wasm} dist/web/
+          tar -C dist -czf dist/Leech-daemon-linux-${{ matrix.arch }}.tar.gz leech-daemon web
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Leech-daemon-linux-${{ matrix.arch }}
+          path: dist/Leech-daemon-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [package, package-linux]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksum all four packages
+        working-directory: dist
+        run: |
+          sha256sum Leech-macOS-arm64.{dmg,zip} Leech-daemon-linux-{x86_64,arm64}.tar.gz > SHA256SUMS
+          sha256sum --check SHA256SUMS
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.meta.outputs.tag }}
-          NOTARIZED: ${{ steps.meta.outputs.notarize }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.package.outputs.tag }}
+          NOTARIZED: ${{ needs.package.outputs.notarize }}
         run: |
           set -eu
           notes="$RUNNER_TEMP/release-notes.md"
@@ -211,16 +284,26 @@ jobs:
           EOF
           fi
 
+          cat >> "$notes" <<'EOF'
+
+          ## Linux seedbox (x86_64 or arm64)
+
+          Extract the matching tarball and run `./leech-daemon --save-dir ./downloads` from the extracted directory.
+          Open `http://127.0.0.1:7878`. Set `LEECH_AUTH_TOKEN` and use a TLS proxy for remote access.
+          EOF
+
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
               dist/Leech-macOS-arm64.dmg \
               dist/Leech-macOS-arm64.zip \
+              dist/Leech-daemon-linux-{x86_64,arm64}.tar.gz \
               dist/SHA256SUMS \
               --clobber
           else
             gh release create "$TAG" \
               dist/Leech-macOS-arm64.dmg \
               dist/Leech-macOS-arm64.zip \
+              dist/Leech-daemon-linux-{x86_64,arm64}.tar.gz \
               dist/SHA256SUMS \
               --target "$GITHUB_SHA" \
               --title "Leech $TAG" \
