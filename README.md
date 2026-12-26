@@ -24,7 +24,7 @@
 
 ## Try it
 
-**Download:** Grab `Leech-macOS-arm64.dmg` from [GitHub Releases](https://github.com/DuoSRX/leech/releases), drag **Leech** into **Applications**, and launch it (macOS 14+ on Apple silicon).
+**Download:** Grab `Leech-macOS-arm64.dmg` (macOS 14+ on Apple silicon) or the headless `leech-daemon` binary for Linux (`x86_64` / `arm64`) from [GitHub Releases](https://github.com/DuoSRX/leech/releases). Double-clicking `.torrent` files or opening `magnet:` links routes directly into the running macOS app.
 
 **Or build from source:** Apple silicon · [Blood](https://blood-lang.org/) `0.0.19` (`export PATH="$HOME/.blood/bin:$PATH"`).
 
@@ -41,13 +41,17 @@ CLI download mode:
 .build/Leech --download file.torrent --out ~/Downloads --sequential
 ```
 
-**Remote seedbox & browser deck:** build the 1.3 MiB WebAssembly UI (`make wasm`, needs `wasm-ld`) and start the daemon:
+**Remote seedbox & Docker:** run the 2.4 MiB headless daemon (`crates/leech_daemon`, includes the 1.3 MiB WebAssembly UI) on Linux or macOS, or boot it in Docker:
 
 ```sh
-.build/Leech --daemon --bind 127.0.0.1:7878 --web-dir ./web --save-dir ~/seedbox --auth-token "$LEECH_TOKEN"
+# Local or headless server (also supports LEECH_AUTH_TOKEN env var)
+leech-daemon --bind 127.0.0.1:7878 --web-dir ./web --save-dir ~/seedbox --auth-token "$LEECH_TOKEN"
+
+# Or via Docker Compose (create ./downloads first)
+mkdir -p downloads && LEECH_AUTH_TOKEN="$LEECH_TOKEN" docker compose up -d
 ```
 
-Open `http://127.0.0.1:7878` in any browser to control the daemon over WebSockets, or connect the desktop app with `--seedbox <url> --auth-token "$LEECH_TOKEN"`.
+Open `http://127.0.0.1:7878` in any browser to control the daemon over WebSockets, or connect the desktop app with `--seedbox <url> --auth-token "$LEECH_TOKEN"`. Active torrents, piece bitfields, and file priorities persist atomically across restarts for instant fast-resume.
 
 ## What it does
 
@@ -55,7 +59,7 @@ Open `http://127.0.0.1:7878` in any browser to control the daemon over WebSocket
 | --- | --- |
 | Live pulsing **TCP / µTP** peer-swarm visualizer with arterial download and venous upload vessels. | **Local ↔ Remote Seedbox** switcher inside the desktop app, plus a 1.3 MiB browser Wasm deck served directly by `--daemon`. |
 | Dual-axis **ECG throughput monitor** where verified pieces beat in real time. | **Flow presets** (*Stealth* µTP-only 4 MiB/s cap, *Open Vein* uncapped, *Donor* upload-first). |
-| **SHA-1 & BEP 52 SHA-256** piece verification matrix with **Sequential Stream** playback priority. | **Selective file tree** (`Skip`, `Low`, `Normal`, `High`, `Immediate`) and **Blood-Type ratio badges** (`O-` universal donor to `AB+` leecher). |
+| **SHA-1 & BEP 52 SHA-256** piece verification matrix with pure-v2 `btmh` magnet support and **Sequential Stream** playback priority. | **Selective file tree** (`Skip`, `Low`, `Normal`, `High`, `Immediate`), **fast-resume persistence**, and **Blood-Type ratio badges** (`O-` to `AB+`). |
 | Mainline **DHT**, **PEX**, HTTP/HTTPS & UDP trackers, and a bounded **64 MiB** disk ring buffer. | Strict **BEP 27 private-torrent** isolation, path-clash protection, and Bearer-authenticated daemon API. |
 
 <table>
