@@ -18,6 +18,8 @@ pub struct PersistedTorrent {
     pub save_dir: str
     pub magnet_uri: Option<str>
     pub raw_torrent_b64: Option<str>
+    // Only the incomplete file. Completed layers live in raw_torrent_b64.
+    pub partial_hashes_b64: Vec<str> = []
     pub paused: bool
     pub sequential: bool
     pub playhead: u32
@@ -58,6 +60,31 @@ priv fn Torrent.saved_metadata(t: Torrent) -> Option<str> {
     .Some(std.enc.base64_str(doc, .Standard))
 }
 
+priv fn saved_hashes(d: DiskRing) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..d.fetch.chunks.len() {
+        if d.fetch.chunks[i].is_empty() { continue }
+        let .Some(r) = hash_range(d.fetch, d.meta.piece_length, i) else { continue }
+        let frame = leech.proto.encode_message(hash_reply(r, d.fetch.chunks[i].clone())) ?? continue
+        out.push(std.enc.base64_str(frame, .Standard))
+    }
+    out
+}
+
+priv fn restore_hashes(mut d: DiskRing, chunks: [str]) fails { EngineError } {
+    if chunks.is_empty() { return }
+    if chunks.len() >= d.fetch.chunks.len() { fail .Corrupt }
+    for encoded in chunks {
+        // Four length bytes plus the frame, rounded up to base64 triples.
+        if encoded.len() > (4 + leech.proto.MAX_HASH_FRAME_LEN + 2) / 3 * 4 { fail .Corrupt }
+        let raw = std.enc.base64_decode_vec(encoded, .Standard) ?? fail EngineError.Corrupt
+        let msg = leech.proto.decode_message(raw) ?? fail EngineError.Corrupt
+        let .Hashes { pieces_root, base_layer, index, length, proof_layers, hashes } = msg else { fail .Corrupt }
+        let r = HashRange { root: pieces_root, base: base_layer, index: index, length: length, proof: proof_layers }
+        accept_hashes(mut d, r, hashes) ?? fail EngineError.Corrupt
+    }
+}
+
 pub fn SwarmEngine.export_session(e: SwarmEngine) -> SessionState {
     let state = SessionState { flow_preset: e.preset, selected: .None, torrents: [] }
     if e.selected != "" { state.selected = .Some(e.selected.clone()) }
@@ -67,6 +94,7 @@ pub fn SwarmEngine.export_session(e: SwarmEngine) -> SessionState {
         state.torrents.push(PersistedTorrent {
             info_hash: t.key.clone(), name: t.disk.meta.name.clone(), save_dir: t.disk.root.clone(),
             magnet_uri: t.magnet_uri.clone(), raw_torrent_b64: t.saved_metadata(),
+            partial_hashes_b64: saved_hashes(t.disk),
             paused: t.paused, sequential: t.sequential, playhead: t.playhead, priorities: t.priorities.clone(),
             verified_bitfield_b64: std.enc.base64_str(t.disk.have.to_wire(), .Standard),
             uploaded_bytes: t.uploaded, done_bytes: t.done, trackers: move urls,
@@ -144,6 +172,7 @@ priv fn DiskRing.intact(d: DiskRing, have: leech.proto.Bitfield) -> bool needs {
 priv fn Torrent.resume_state(mut t: Torrent, saved: PersistedTorrent) needs { std.sys.Fs } fails { EngineError } {
     if saved.info_hash != t.key || saved.name != t.disk.meta.name ||
         saved.priorities.len() != t.priorities.len() || saved.trackers.len() > 32 { fail .Corrupt }
+    restore_hashes(mut t.disk, saved.partial_hashes_b64)?
     t.paused = saved.paused
     t.playhead = saved.playhead
     t.uploaded = saved.uploaded_bytes
@@ -169,6 +198,10 @@ priv fn Torrent.resume_state(mut t: Torrent, saved: PersistedTorrent) needs { st
         stop_with_error(mut t, "Another transfer already uses these files")
         return
     }
+    if !t.disk.fetch.files.is_empty() {
+        if have.count_have() != 0 || saved.done_bytes != 0 { fail .Corrupt }
+        return
+    }
     if saved.checking || !t.disk.intact(have) { return }
     t.disk.have = move have
     for i in 0u32..t.disk.have.piece_count() {
@@ -187,7 +220,7 @@ priv fn SwarmEngine.restore_one(mut e: SwarmEngine, saved: PersistedTorrent)
         let _ = e.add_magnet(uri, saved.save_dir, saved.sequential)?
         if saved.raw_torrent_b64 is .Some(encoded) {
             let raw = std.enc.base64_decode_vec(encoded, .Standard) ?? fail EngineError.Corrupt
-            let meta = leech.proto.parse_torrent(raw) ?? fail EngineError.Corrupt
+            let meta = leech.proto.parse_magnet_metadata(raw) ?? fail EngineError.Corrupt
             let (start, end) = leech.proto.extract_info_span(raw) ?? fail EngineError.Corrupt
             e.torrents[i].install(move meta, raw.view_of()[start..end])?
             if !saved.disputed && files_clash(e, e.torrents[i]) { fail .BadPath }

@@ -71,6 +71,7 @@ pub struct DiskRing {
     pub meta: leech.proto.Metainfo
     pub root: str
     pub have: leech.proto.Bitfield
+    priv fetch: LayerFetch
     priv lengths: Vec<u32>
     priv slots: Vec<Slot>
     priv cursor: u64 = 0
@@ -106,7 +107,8 @@ pub fn DiskRing.new(move meta: leech.proto.Metainfo, root: str, cap_bytes: u64 =
         if paths[i] == paths[i - 1] { fail .BadPath }
     }
     let have = leech.proto.Bitfield.new(lengths.len().to_u32())
-    DiskRing { meta: move meta, root: root.clone(), have: move have,
+    let fetch = new_layer_fetch(meta)?
+    DiskRing { fetch: move fetch, meta: move meta, root: root.clone(), have: move have,
         lengths: move lengths, slots: [], cap: cap_bytes }
 }
 
@@ -145,11 +147,10 @@ priv fn DiskRing.matches(d: DiskRing, piece: u32, data: [u8]) -> bool {
     if file.length <= size.to_u64() {
         return leech.proto.verify_piece_v2(data[0..n], n.to_u32(), root)
     }
-    for layer in d.meta.piece_layers {
-        if layer.root == root {
-            let k = (start - file.offset) / size.to_u64()
-            return k < layer.hashes.len() && leech.proto.verify_piece_v2(data[0..n], size, layer.hashes[k])
-        }
+    if leech.proto.find_piece_layer(d.meta.piece_layers, root) is .Some(j) {
+        let k = (start - file.offset) / size.to_u64()
+        let hashes = d.meta.piece_layers[j].hashes
+        return k < hashes.len() && leech.proto.verify_piece_v2(data[0..n], size, hashes[k])
     }
     // A hybrid fetched through a magnet has no layers at all. Its v1 piece
     // hash, checked above, is then the only one and is sufficient.
