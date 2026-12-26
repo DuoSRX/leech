@@ -24,19 +24,27 @@
 
 ## Try it
 
-Requires Apple silicon (macOS) and [Blood](https://blood-lang.org/) `0.0.19` (`export PATH="$HOME/.blood/bin:$PATH"`).
+**Download:** Grab `Leech-macOS-arm64.dmg` from [GitHub Releases](https://github.com/DuoSRX/leech/releases), drag **Leech** into **Applications**, and launch it (macOS 14+ on Apple silicon).
+
+**Or build from source:** Apple silicon · [Blood](https://blood-lang.org/) `0.0.19` (`export PATH="$HOME/.blood/bin:$PATH"`).
 
 ```sh
-blood build leech.app.main --release -o ./leech
-./leech --mock                         # Interactive tour with simulated transfers (no network)
-./leech --save-dir ~/Downloads         # Live desktop client
-./leech --download file.torrent --out ~/Downloads --sequential
+make demo       # Interactive tour with simulated transfers (no network)
+make run        # Build and launch Leech.app
+make package    # Build and verify dist/Leech-macOS-arm64.dmg and ZIP
+make test       # Typecheck and run release tests
 ```
 
-**Remote seedbox & browser deck:** build the 1.3 MiB WebAssembly UI (`./web/build-wasm.sh`, needs `wasm-ld`) and start the daemon:
+CLI download mode:
 
 ```sh
-./leech --daemon --bind 127.0.0.1:7878 --web-dir ./web --save-dir ~/seedbox --auth-token "$LEECH_TOKEN"
+.build/Leech --download file.torrent --out ~/Downloads --sequential
+```
+
+**Remote seedbox & browser deck:** build the 1.3 MiB WebAssembly UI (`make wasm`, needs `wasm-ld`) and start the daemon:
+
+```sh
+.build/Leech --daemon --bind 127.0.0.1:7878 --web-dir ./web --save-dir ~/seedbox --auth-token "$LEECH_TOKEN"
 ```
 
 Open `http://127.0.0.1:7878` in any browser to control the daemon over WebSockets, or connect the desktop app with `--seedbox <url> --auth-token "$LEECH_TOKEN"`.

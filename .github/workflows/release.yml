@@ -1,0 +1,213 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Bundle version override (e.g. 0.1.0; defaults to Info.plist)"
+        required: false
+        default: ""
+      publish:
+        description: "Publish a GitHub Release (requires a version input or v* tag)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Build & package macOS arm64
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood/toolchains/v0.0.19
+          key: blood-macos-arm64-v0.0.19
+
+      - name: Install Blood
+        run: |
+          scripts/install-blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Run release tests
+        run: make test
+
+      - name: Build Wasm seedbox deck (if wasm-ld available)
+        run: |
+          if command -v wasm-ld >/dev/null 2>&1 || [ -x "$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld" ]; then
+            ./web/build-wasm.sh
+          else
+            brew install lld
+            BLOOD_WASM_LD="$(brew --prefix lld)/bin/wasm-ld" ./web/build-wasm.sh
+          fi
+
+      - name: Install dmgbuild
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dmg-venv"
+          "$RUNNER_TEMP/dmg-venv/bin/pip" install --quiet dmgbuild
+          echo "$RUNNER_TEMP/dmg-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Determine release version and signing mode
+        id: meta
+        env:
+          HAS_CERT: ${{ secrets.MACOS_CERTIFICATE_P12 != '' && secrets.MACOS_CERTIFICATE_PASSWORD != '' && secrets.MACOS_SIGN_IDENTITY != '' }}
+          HAS_NOTARY: ${{ secrets.NOTARY_KEY_ID != '' && secrets.NOTARY_ISSUER_ID != '' && secrets.NOTARY_PRIVATE_KEY != '' }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+          elif [ -n "$INPUT_VERSION" ]; then
+            version="${INPUT_VERSION#v}"
+            tag="v${version}"
+          else
+            version=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" resources/Info.plist)
+            tag="v${version}"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          if [ "$HAS_CERT" = "true" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            if [ "$HAS_NOTARY" = "true" ]; then
+              echo "notarize=1" >> "$GITHUB_OUTPUT"
+              echo "Mode: Developer ID signed + notarized"
+            else
+              echo "notarize=0" >> "$GITHUB_OUTPUT"
+              echo "::warning::Signing secrets are set, but notarization secrets (NOTARY_KEY_ID, NOTARY_ISSUER_ID, NOTARY_PRIVATE_KEY) are missing. Building signed without notarization."
+            fi
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "notarize=0" >> "$GITHUB_OUTPUT"
+            echo "Mode: Ad-hoc signed (add Apple Developer secrets to enable Developer ID signing and notarization)"
+          fi
+
+      - name: Import Developer ID certificate
+        if: steps.meta.outputs.signed == 'true'
+        env:
+          P12_B64: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.NOTARY_PRIVATE_KEY }}
+        run: |
+          set -eu
+          kc_path="$RUNNER_TEMP/leech-signing.keychain-db"
+          kc_pass=$(openssl rand -hex 24)
+          p12_path="$RUNNER_TEMP/certificate.p12"
+
+          printf '%s' "$P12_B64" | base64 --decode > "$p12_path"
+          chmod 600 "$p12_path"
+
+          security create-keychain -p "$kc_pass" "$kc_path"
+          security set-keychain-settings -lut 21600 "$kc_path"
+          security unlock-keychain -p "$kc_pass" "$kc_path"
+          security import "$p12_path" -k "$kc_path" -P "$P12_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$kc_path"
+
+          existing_file="$RUNNER_TEMP/keychains.txt"
+          security list-keychains -d user | sed 's/^[[:space:]]*"//;s/"$//' > "$existing_file"
+          set -- "$kc_path"
+          while IFS= read -r k; do
+            [ -n "$k" ] && set -- "$@" "$k"
+          done < "$existing_file"
+          rm -f "$existing_file"
+          security list-keychains -d user -s "$@"
+          security find-identity -v -p codesigning "$kc_path"
+          rm -f "$p12_path"
+
+          if [ "${{ steps.meta.outputs.notarize }}" = "1" ]; then
+            key_path="$RUNNER_TEMP/notary.p8"
+            if printf '%s' "$NOTARY_KEY" | grep -q "BEGIN PRIVATE KEY"; then
+              printf '%s\n' "$NOTARY_KEY" > "$key_path"
+            else
+              printf '%s' "$NOTARY_KEY" | base64 --decode > "$key_path"
+            fi
+            chmod 600 "$key_path"
+            echo "NOTARY_KEY_PATH=$key_path" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build, sign, verify, and package DMG & ZIP
+        env:
+          SIGN_IDENTITY: ${{ steps.meta.outputs.signed == 'true' && secrets.MACOS_SIGN_IDENTITY || '-' }}
+          NOTARIZE: ${{ steps.meta.outputs.notarize }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          make \
+            APP_VERSION="${{ steps.meta.outputs.version }}" \
+            APP_BUILD="${{ github.run_number }}" \
+            SIGN_IDENTITY="$SIGN_IDENTITY" \
+            NOTARIZE="$NOTARIZE" \
+            package
+
+      - name: Clean up signing keychain and credentials
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/leech-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Leech-${{ steps.meta.outputs.tag }}-macOS-arm64
+          path: |
+            dist/Leech-macOS-arm64.dmg
+            dist/Leech-macOS-arm64.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          NOTARIZED: ${{ steps.meta.outputs.notarize }}
+        run: |
+          set -eu
+          notes="$RUNNER_TEMP/release-notes.md"
+          if [ "$NOTARIZED" = "1" ]; then
+            cat > "$notes" <<'EOF'
+          ## Install (macOS 14+ · Apple silicon)
+
+          1. Download **`Leech-macOS-arm64.dmg`** (or **`Leech-macOS-arm64.zip`**) below.
+          2. Open the disk image and drag **Leech** into **Applications**.
+          3. Launch **Leech** (Developer ID signed and notarized by Apple).
+
+          Includes the bundled WebAssembly remote seedbox deck (`Leech.app/Contents/Resources/web`).
+          EOF
+          else
+            cat > "$notes" <<'EOF'
+          ## Install (macOS 14+ · Apple silicon)
+
+          1. Download **`Leech-macOS-arm64.dmg`** (or **`Leech-macOS-arm64.zip`**) below.
+          2. Open the disk image and drag **Leech** into **Applications**.
+          3. Because this release is **ad-hoc signed** (not notarized), clear the macOS download quarantine before launching:
+             ```sh
+             xattr -dr com.apple.quarantine /Applications/Leech.app
+             ```
+          EOF
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/Leech-macOS-arm64.dmg \
+              dist/Leech-macOS-arm64.zip \
+              dist/SHA256SUMS \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist/Leech-macOS-arm64.dmg \
+              dist/Leech-macOS-arm64.zip \
+              dist/SHA256SUMS \
+              --target "$GITHUB_SHA" \
+              --title "Leech $TAG" \
+              --notes-file "$notes" \
+              --generate-notes
+          fi

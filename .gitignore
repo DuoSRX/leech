@@ -1,5 +1,7 @@
 # Blood compiler cache & build artifacts
 .blood/
+.build/
+dist/
 blood-out/
 *.wasm
 *.dylib
