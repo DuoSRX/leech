@@ -299,6 +299,9 @@ pub struct SwarmEngine {
     priv hashing: bool = false
     priv dirty: bool = false
     priv state_file: Option<str> = .None
+    // Every spelling of the session file that a transfer could claim.
+    priv reserved: Vec<str> = []
+    priv save_failed: bool = false
     priv autosave: bool = false
 }
 
@@ -313,9 +316,16 @@ pub fn SwarmEngine.new(root: str) -> SwarmEngine needs { std.sys.Random } fails 
 /// Contacted whenever the routing table is empty.
 pub fn SwarmEngine.bootstrap(mut e: SwarmEngine, addr: std.sys.SocketAddr) { e.bootstrap_nodes.push(addr) }
 
+// BEP 52: a hybrid torrent belongs to two swarms. A peer that only knows the
+// v2 hash, such as a `btmh` magnet, opens with that one cut to 20 bytes.
+priv fn answers_to(t: Torrent, hash: [u8; 20]) -> bool {
+    if t.hash.announce_hash() == hash { return true }
+    if t.hash is .Hybrid { v2, .. } { leech.core.InfoHash.V2(v2).announce_hash() == hash } else { false }
+}
+
 pub fn SwarmEngine.find(e: SwarmEngine, hash: [u8; 20]) -> Option<u64> {
     for i in 0u64..e.torrents.len() {
-        if e.torrents[i].hash.announce_hash() == hash { return .Some(i) }
+        if answers_to(e.torrents[i], hash) { return .Some(i) }
     }
     .None
 }
@@ -326,6 +336,8 @@ pub fn SwarmEngine.add_peer(mut e: SwarmEngine, hash: leech.core.InfoHash, peer:
 
 priv fn claimed_paths(t: Torrent) -> Vec<str> {
     let root = std.path.normalize(t.disk.root)
+    // Joined to ".", a path would keep a "./" that normalized names lack.
+    if root == "." { root = "" }
     let out = Vec.new<str>()
     for f in t.disk.meta.files {
         if !f.is_padding { out.push(file_key(std.path.join(root, f.path))) }
@@ -337,7 +349,10 @@ priv fn claimed_paths(t: Torrent) -> Vec<str> {
 // data, and a hostile torrent could do so on purpose.
 priv fn files_clash(e: SwarmEngine, t: Torrent) -> bool {
     let mine = claimed_paths(t)
-    if e.state_file is .Some(path) && mine.contains(file_key(std.path.normalize(path))) { return true }
+    // A directory in its place would block the session file just as well.
+    for name in e.reserved {
+        if mine.any({ path => path == name || std.path.is_under_in(.Posix, path, name) }) { return true }
+    }
     mine.sort_unstable()
     for other in e.torrents {
         if other.key == t.key || other.disputed { continue }
@@ -649,7 +664,7 @@ priv fn schedule_announces(mut e: SwarmEngine, jobs: std.sync.Channel<TrackerJob
 
 priv fn SwarmEngine.reactor(mut e: SwarmEngine, mut net: Network, handle: EngineHandle,
     jobs: std.sync.Channel<TrackerJob>, results: std.sync.Channel<TrackerResult>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
     fails { EngineError }
 {
     let publish = 0u64
@@ -664,6 +679,10 @@ priv fn SwarmEngine.reactor(mut e: SwarmEngine, mut net: Network, handle: Engine
         let now = std.sys.Clock.now() / 1000000
         schedule_announces(mut e, jobs, results, net.port(), now)
         save_if_due(mut e, now, mut save_at)
+        // Peers wait meanwhile. On a slow disk or with a long queue, save
+        // less often, so that it never takes more than a tenth of the time.
+        let spent = std.sys.Clock.now() / 1000000 - now
+        save_at = larger(save_at, now + spent * 10)
         if now >= publish {
             let snapshot = e.snapshot(now)
             std.sync.Shared.with_mutex(handle.latest) { mut frame => frame = move snapshot }
@@ -677,7 +696,7 @@ priv fn SwarmEngine.reactor(mut e: SwarmEngine, mut net: Network, handle: Engine
 
 pub fn SwarmEngine.run(mut e: SwarmEngine, addr: std.sys.SocketAddr, handle: EngineHandle)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Fs, std.sys.Clock, std.sys.Dns,
-        std.sys.TlsRoots, std.tasks.Tasks } fails { EngineError }
+        std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { EngineError }
 {
     let net = Network.bind(addr)?
     defer net.close()

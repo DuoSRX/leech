@@ -398,6 +398,7 @@ priv fn check_torrents(mut e: SwarmEngine, budget: u64) -> bool needs { std.sys.
         if piece == 0 || valid[j] { e.dirty = true }
         if valid[j] {
             e.torrents[i].disk.have.set(piece)
+            stamp_piece(mut e.torrents[i].disk, piece)
             e.torrents[i].verified(piece)
         }
     }
@@ -454,7 +455,7 @@ pub fn SwarmEngine.step(mut e: SwarmEngine, mut net: Network, wait_ms: u64 = 5)
         if e.torrents[i].checking > 0 || e.torrents[i].candidates.is_empty() ||
             net.links.len() >= net.capacity(e) { continue }
         let count = 0u32
-        for link in net.links { if link.peer.target == .Some(hash) { count += 1 } }
+        for link in net.links { if link.peer.target is .Some(h) && answers_to(e.torrents[i], h) { count += 1 } }
         if count >= e.rates.limits.max_peers_per_torrent { continue }
         let endpoint = e.torrents[i].candidates.pop() ?? continue
         if e.rates.limits.utp_only { endpoint.transport = .Utp }

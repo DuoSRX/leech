@@ -25,6 +25,9 @@ pub struct PersistedTorrent {
     pub playhead: u32
     pub priorities: Vec<leech.core.FilePriority>
     pub verified_bitfield_b64: str
+    // Length and modification time of each file, 16 bytes per file. Without
+    // them, as in sessions of older builds, all data is checked again.
+    pub file_stamps_b64: str = ""
     pub uploaded_bytes: u64
     pub done_bytes: u64
     pub trackers: Vec<str>
@@ -71,6 +74,27 @@ priv fn saved_hashes(d: DiskRing) -> Vec<str> {
     out
 }
 
+priv fn pack_stamps(d: DiskRing) -> str {
+    if d.have.count_have() == 0 { return "" }
+    let out = Vec.with_capacity<u8>(d.stamps.len() * 16)
+    for s in d.stamps {
+        out.push_u64_be(s.len)
+        out.push_u64_be(s.modified)
+    }
+    std.enc.base64_str(out, .Standard)
+}
+
+priv fn unpack_stamps(encoded: str, files: u64) -> Vec<FileStamp> fails { EngineError } {
+    let out = Vec.filled(files, FileStamp {})
+    if encoded == "" { return out }
+    let raw = std.enc.base64_decode_vec(encoded, .Standard) ?? fail EngineError.Corrupt
+    if raw.len() != files * 16 { fail .Corrupt }
+    for i in 0u64..files {
+        out[i] = FileStamp { len: std.bytes.load_u64_be(raw, i * 16), modified: std.bytes.load_u64_be(raw, i * 16 + 8) }
+    }
+    out
+}
+
 priv fn restore_hashes(mut d: DiskRing, chunks: [str]) fails { EngineError } {
     if chunks.is_empty() { return }
     if chunks.len() >= d.fetch.chunks.len() { fail .Corrupt }
@@ -97,7 +121,7 @@ pub fn SwarmEngine.export_session(e: SwarmEngine) -> SessionState {
             partial_hashes_b64: saved_hashes(t.disk),
             paused: t.paused, sequential: t.sequential, playhead: t.playhead, priorities: t.priorities.clone(),
             verified_bitfield_b64: std.enc.base64_str(t.disk.have.to_wire(), .Standard),
-            uploaded_bytes: t.uploaded, done_bytes: t.done, trackers: move urls,
+            file_stamps_b64: pack_stamps(t.disk), uploaded_bytes: t.uploaded, done_bytes: t.done, trackers: move urls,
             checking: t.checking > 0, disputed: t.disputed })
     }
     state
@@ -116,7 +140,9 @@ pub fn SwarmEngine.save_session(e: SwarmEngine, path: str) needs { std.sys.Fs } 
         file.abort()
         fail EngineError.Io
     }
-    file.commit() ?? fail EngineError.Io
+    // A rename can reach the disk before the data does. A power cut would then
+    // leave an empty session, which start_session refuses to replace.
+    file.commit_with(.Some(.Ordered)) ?? fail EngineError.Io
 }
 
 priv fn read_session(path: str) -> Option<SessionState> needs { std.sys.Fs } fails { EngineError } {
@@ -135,34 +161,45 @@ priv fn read_session(path: str) -> Option<SessionState> needs { std.sys.Fs } fai
 }
 
 // A session in Downloads cannot grant itself access to arbitrary host paths.
-priv fn validate_save_dir(root: str, path: str) needs { std.sys.Fs } fails { EngineError } {
-    if path == "" || std.path.is_abs(root) != std.path.is_abs(path) { fail .BadPath }
-    for part in std.text.split(path, "/") { if part == ".." { fail .BadPath } }
-    let base = std.path.normalize(root)
-    let dir = std.path.normalize(path)
-    if base != dir {
-        let relative = std.path.relative(base, dir)
-        if std.path.normalize(checked_path(base, relative)?) != dir { fail .BadPath }
-    }
-    try {
-        let st = std.sys.Fs.lstat(base)?
-        if !(st.kind is .Dir) { fail EngineError.BadPath }
-    } catch {
-        std.sys.IoError { kind: .NotFound, .. } => return,
+// The operator chose the root, so links and `..` in that are fine, and so is
+// another spelling of it. Below the root, only plain directories are.
+priv fn restored_dir(root: str, path: str) -> str needs { std.sys.Fs } fails { EngineError } {
+    if path == "" { fail .BadPath }
+    let base = std.sys.Fs.resolve(root) ?? fail EngineError.Io
+    let dir = std.sys.Fs.resolve(path) ?? fail EngineError.BadPath
+    // The first download creates a missing root.
+    let usable = try { std.sys.Fs.lstat(base)?.kind is .Dir } catch {
+        std.sys.IoError { kind: .NotFound, .. } => true,
         std.sys.IoError { .. } => fail EngineError.Io,
-        _ => ?,
     }
+    if !usable { fail .BadPath }
+    if dir == base { return root.clone() }
+    checked_path(root, std.path.relative(base, dir))?
 }
 
-priv fn DiskRing.intact(d: DiskRing, have: leech.proto.Bitfield) -> bool needs { std.sys.Fs } {
+// The session file by its own name, and as seen from the download directory
+// in case one of the two is relative or reached through a link.
+priv fn session_names(root: str, file: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = [file_key(std.path.normalize(file))]
+    let base = std.sys.Fs.resolve(root) ?? return names
+    let path = std.sys.Fs.resolve(file) ?? return names
+    if std.path.is_under_in(.Posix, path, base) {
+        names.push(file_key(std.path.normalize(std.path.join(root, std.path.relative(base, path)))))
+    }
+    names
+}
+
+priv fn DiskRing.intact(d: DiskRing, have: leech.proto.Bitfield, stamps: [FileStamp]) -> bool needs { std.sys.Fs } {
     let size = d.meta.piece_length.to_u64()
-    for f in d.meta.files {
+    for k in 0u64..d.meta.files.len() {
+        let f = d.meta.files[k]
         if f.is_padding || f.length == 0 { continue }
         for i in (f.offset / size)..((f.offset + f.length + size - 1) / size) {
             if !have.has(i.to_u32()) { continue }
             let path = checked_path(d.root, f.path) ?? return false
-            let st = std.sys.Fs.lstat(path) ?? return false
-            if !(st.kind is .File) || st.len < f.length { return false }
+            let now = file_stamp(path)
+            // The tail of a partial file may still be missing.
+            if now.len == 0 || now != stamps[k] { return false }
             break
         }
     }
@@ -202,8 +239,10 @@ priv fn Torrent.resume_state(mut t: Torrent, saved: PersistedTorrent) needs { st
         if have.count_have() != 0 || saved.done_bytes != 0 { fail .Corrupt }
         return
     }
-    if saved.checking || !t.disk.intact(have) { return }
+    let stamps = unpack_stamps(saved.file_stamps_b64, t.disk.stamps.len())?
+    if saved.checking || !t.disk.intact(have, stamps) { return }
     t.disk.have = move have
+    t.disk.stamps = move stamps
     for i in 0u32..t.disk.have.piece_count() {
         if t.disk.have.has(i) { t.verified(i) }
     }
@@ -214,10 +253,10 @@ priv fn Torrent.resume_state(mut t: Torrent, saved: PersistedTorrent) needs { st
 priv fn SwarmEngine.restore_one(mut e: SwarmEngine, saved: PersistedTorrent)
     needs { std.sys.Fs } fails { EngineError }
 {
-    validate_save_dir(e.root, saved.save_dir)?
+    let dir = restored_dir(e.root, saved.save_dir)?
     let i = e.torrents.len()
     if saved.magnet_uri is .Some(uri) {
-        let _ = e.add_magnet(uri, saved.save_dir, saved.sequential)?
+        let _ = e.add_magnet(uri, dir, saved.sequential)?
         if saved.raw_torrent_b64 is .Some(encoded) {
             let raw = std.enc.base64_decode_vec(encoded, .Standard) ?? fail EngineError.Corrupt
             let meta = leech.proto.parse_magnet_metadata(raw) ?? fail EngineError.Corrupt
@@ -228,7 +267,7 @@ priv fn SwarmEngine.restore_one(mut e: SwarmEngine, saved: PersistedTorrent)
     } else {
         let .Some(encoded) = saved.raw_torrent_b64 else { fail .Corrupt }
         let raw = std.enc.base64_decode_vec(encoded, .Standard) ?? fail EngineError.Corrupt
-        let _ = e.add_torrent(raw, saved.save_dir, saved.sequential)?
+        let _ = e.add_torrent(raw, dir, saved.sequential)?
     }
     e.torrents[i].resume_state(saved)?
 }
@@ -241,7 +280,7 @@ pub fn SwarmEngine.restore_session(mut e: SwarmEngine, path: str) -> u64
     let .Some(state) = read_session(path)? else { return 0 }
     if !e.torrents.is_empty() { fail .Protocol }
     let next = SwarmEngine { root: e.root.clone(), peer_id: e.peer_id, dht: e.dht.clone(),
-        rates: traffic(state.flow_preset), epoch: e.epoch, state_file: .Some(path.clone()) }
+        rates: traffic(state.flow_preset), epoch: e.epoch, reserved: session_names(e.root, path) }
     for saved in state.torrents { next.restore_one(saved)? }
     let selected = state.selected.unwrap_or("")
     if selected != "" && !next.torrents.any({ t => t.key == selected }) { fail .Corrupt }
@@ -257,7 +296,9 @@ pub fn SwarmEngine.restore_session(mut e: SwarmEngine, path: str) -> u64
 pub fn SwarmEngine.start_session(mut e: SwarmEngine, path: Option<str>) needs { std.sys.Fs, std.sys.Stdio } {
     e.autosave = false
     e.state_file = path.clone()
+    e.reserved.clear()
     let .Some(file) = path else { return }
+    e.reserved = session_names(e.root, file)
     let _ = e.restore_session(file) ?? {
         std.sys.Stdio.eprintln("leech: warning: cannot restore $file, session saving disabled")
         return
@@ -271,9 +312,16 @@ priv fn flush_session(mut e: SwarmEngine) needs { std.sys.Fs } fails { EngineErr
     e.dirty = false
 }
 
-priv fn save_if_due(mut e: SwarmEngine, now: u64, mut deadline: u64) needs { std.sys.Fs } {
+priv fn save_if_due(mut e: SwarmEngine, now: u64, mut deadline: u64) needs { std.sys.Fs, std.sys.Stdio } {
     if now < deadline { return }
     deadline = now + SAVE_INTERVAL_MS
+    if !e.dirty { return }
     // A transient write error leaves the session dirty for the next attempt.
-    if e.dirty { flush_session(mut e) ?? return }
+    // A lasting one, such as a read-only directory, loses the whole queue.
+    flush_session(mut e) ?? {
+        if !e.save_failed { std.sys.Stdio.eprintln("leech: warning: cannot save the session to ${e.state_file ?? ""}, trying again") }
+        e.save_failed = true
+        return
+    }
+    e.save_failed = false
 }

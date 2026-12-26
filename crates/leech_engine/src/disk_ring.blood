@@ -65,6 +65,20 @@ priv struct Slot {
     count: u64 = 0
 }
 
+// A file as its last verified piece left it. The time alone betrays a change
+// that keeps the length. A missing or replaced file has neither.
+@derive(Copy, Eq)
+priv struct FileStamp {
+    len: u64 = 0
+    modified: u64 = 0
+}
+
+priv fn file_stamp(path: str) -> FileStamp needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return FileStamp {}
+    if !(st.kind is .File) { return FileStamp {} }
+    FileStamp { len: st.len, modified: std.num.max<i64>(st.modified.ns, 0).to_u64() }
+}
+
 /// Each unfinished piece reserves its entire payload before the first block.
 /// Completing a slot verifies and flushes it immediately, in any order.
 pub struct DiskRing {
@@ -72,6 +86,8 @@ pub struct DiskRing {
     pub root: str
     pub have: leech.proto.Bitfield
     priv fetch: LayerFetch
+    // Indexed by file.
+    priv stamps: Vec<FileStamp>
     priv lengths: Vec<u32>
     priv slots: Vec<Slot>
     priv cursor: u64 = 0
@@ -108,7 +124,7 @@ pub fn DiskRing.new(move meta: leech.proto.Metainfo, root: str, cap_bytes: u64 =
     }
     let have = leech.proto.Bitfield.new(lengths.len().to_u32())
     let fetch = new_layer_fetch(meta)?
-    DiskRing { fetch: move fetch, meta: move meta, root: root.clone(), have: move have,
+    DiskRing { fetch: move fetch, stamps: Vec.filled(meta.files.len(), FileStamp {}), meta: move meta, root: root.clone(), have: move have,
         lengths: move lengths, slots: [], cap: cap_bytes }
 }
 
@@ -224,7 +240,20 @@ pub fn DiskRing.recheck(mut d: DiskRing, piece: u32) -> bool needs { std.sys.Fs 
     d.have.clear(piece)
     if !check_piece(d, piece) { return false }
     d.have.set(piece)
+    stamp_piece(mut d, piece)
     true
+}
+
+// Call for each piece that was just written or read back intact.
+priv fn stamp_piece(mut d: DiskRing, piece: u32) needs { std.sys.Fs } {
+    let start = piece.to_u64() * d.meta.piece_length.to_u64()
+    let end = start + d.length(piece).to_u64()
+    for i in d.first_file(start)..d.meta.files.len() {
+        let f = d.meta.files[i]
+        if f.offset >= end { break }
+        if f.is_padding || f.length == 0 { continue }
+        d.stamps[i] = file_stamp(std.path.join(d.root, f.path))
+    }
 }
 
 priv fn check_piece(d: DiskRing, piece: u32) -> bool needs { std.sys.Fs } {
@@ -304,6 +333,7 @@ pub fn DiskRing.write_block(mut d: DiskRing, b: leech.core.BlockSpec, data: [u8]
     if !d.padding_is_zero(b.piece, done.data) { fail .Protocol }
     d.transfer(b.piece, 0, mut done.data, true)?
     d.have.set(b.piece)
+    stamp_piece(mut d, b.piece)
     true
 }
 

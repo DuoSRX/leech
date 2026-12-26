@@ -192,10 +192,10 @@ test "session timer coalesces mutations and retries failed saves" {
         e.apply(.Resume { info_hash: hash.to_hex() })?
         std.sys.Fs.make_dir_all(path)?
         save_if_due(mut e, 15000, mut deadline)
-        assert e.dirty
+        assert e.dirty && e.save_failed
         std.sys.Fs.remove_tree(path)?
         save_if_due(mut e, 20000, mut deadline)
-        assert !e.dirty && std.sys.Fs.exists(path)?
+        assert !e.dirty && !e.save_failed && std.sys.Fs.exists(path)?
         e.apply(.Remove { info_hash: hash.to_hex(), delete_files: false })?
         assert e.dirty
     }
@@ -226,5 +226,131 @@ test "session reserves the state file and isolates disputed magnet paths" {
         assert fresh.torrents.len() == 1 && fresh.torrents[0].disputed
         fresh.apply(.Remove { info_hash: hash.to_hex(), delete_files: true })?
         assert std.sys.Fs.exists(path)?
+    }
+}
+
+priv fn refuses(mut e: SwarmEngine, doc: [u8], root: str) -> bool fails { EngineError } {
+    try {
+        let _ = e.add_torrent(doc, root, false)?
+        false
+    } catch { EngineError.BadPath => true, _ => ? }
+}
+
+test "session follows a linked, dotted or respelled download directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        for name in ["a", "real/sub"] { std.sys.Fs.make_dir_all(dir.join(name)?)? }
+        let real = dir.join("real")?
+        let link = dir.join("link")?
+        std.sys.Fs.symlink(real, link)?
+        let dotted = "${dir.path()}/a/../real"
+        let here = std.sys.Fs.resolve(".")?
+        let path = dir.join("state.json")?
+        for (old, new) in [(link.clone(), link.clone()), (dotted.clone(), dotted.clone()), (link.clone(), real.clone()),
+            (real.clone(), dotted.clone()), (".", here.clone()), (here.clone(), ".")] {
+            let e = SwarmEngine.new(old)?
+            let _ = e.add_magnet(QUEUED_MAGNET, old, false)?
+            e.save_session(path)?
+            let fresh = SwarmEngine.new(new)?
+            assert fresh.restore_session(path)? == 1 && fresh.torrents[0].disk.root == new
+        }
+        let e = SwarmEngine.new(link)?
+        let _ = e.add_magnet(QUEUED_MAGNET, "${real}/sub", false)?
+        e.save_session(path)?
+        let fresh = SwarmEngine.new(link)?
+        assert fresh.restore_session(path)? == 1 && fresh.torrents[0].disk.root == "${link}/sub"
+    }
+}
+
+test "no torrent claims the session file under any spelling" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let real = dir.join("real")?
+        std.sys.Fs.make_dir_all(real)?
+        let link = dir.join("link")?
+        std.sys.Fs.symlink(real, link)?
+        // The first is how leech-daemon starts by default.
+        for (root, file) in [(".", "./test.bin"), (".", "${std.sys.Fs.resolve(".")?}/test.bin"),
+            (link.clone(), "${real}/test.bin"), (real.clone(), "${link}/test.bin")] {
+            let e = SwarmEngine.new(root)?
+            e.start_session(.Some(file.clone()))
+            assert e.autosave && refuses(mut e, sample_doc(b"abc", 3), root)?
+            // Its folder would stand where the session file has to go.
+            assert refuses(mut e, path_doc(["a"], "test.bin"), root)?
+            assert !refuses(mut e, path_doc(["test.bin"], "ok"), root)?
+        }
+    }
+}
+
+test "session rechecks data that changed without growing and trusts a partial file" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("state.json")?
+        let file = dir.join("test.bin")?
+        let e = SwarmEngine.new(dir.path())?
+        let _ = e.add_torrent(sample_doc(b"abcdef", 3), dir.path(), false)?
+        // The second piece has not arrived yet, so the file is still short.
+        std.sys.Fs.write(file, b"abc")?
+        for _ in 0u64..2u64 { assert check_torrents(mut e, 6) }
+        e.save_session(path)?
+        let partial = SwarmEngine.new(dir.path())?
+        assert partial.restore_session(path)? == 1
+        assert partial.torrents[0].checking == 0 && partial.torrents[0].done == 3
+        // Restoring must not lose what the next save needs.
+        partial.save_session(path)?
+        let again = SwarmEngine.new(dir.path())?
+        assert again.restore_session(path)? == 1 && again.torrents[0].checking == 0
+
+        let state = again.export_session()
+        state.torrents[0].file_stamps_b64 = ""
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(state)))?
+        let old = SwarmEngine.new(dir.path())?
+        assert old.restore_session(path)? == 1 && old.torrents[0].checking == 2
+        state.torrents[0].file_stamps_b64 = "AAAA"
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(state)))?
+        let bad = SwarmEngine.new(dir.path())?
+        assert (bad.restore_session(path) ?? 99) == 99
+
+        again.save_session(path)?
+        let before = file_stamp(file)
+        // Some file systems only keep time in ticks of a few milliseconds.
+        while file_stamp(file) == before { std.sys.Fs.write(file, b"abX")? }
+        let fresh = SwarmEngine.new(dir.path())?
+        assert fresh.restore_session(path)? == 1
+        assert fresh.torrents[0].checking == 2 && fresh.torrents[0].disk.have.count_have() == 0
+        for _ in 0u64..2u64 { assert check_torrents(mut fresh, 6) }
+        assert fresh.torrents[0].done == 0
+    }
+}
+
+test "a private swarm stays private after a restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let path = dir.join("state.json")?
+        let doc = private_doc(b"secret", 16384)
+        let info = info_of(doc)?
+        for from_magnet in [false, true] {
+            let e = if from_magnet { magnet(dir.path(), info)? } else { SwarmEngine.new(dir.path())? }
+            if from_magnet {
+                let p = join(mut e, 1, true, 1000)?
+                let _ = poke(mut p, mut e, wire([offer_metadata(info.len())]), 1000)?
+                let _ = poke(mut p, mut e, wire([metadata_part(info, 0)]), 1001)?
+            } else { let _ = e.add_torrent(doc, dir.path(), false)? }
+            assert e.torrents[0].private_swarm
+            // Twice, because the second session is written from the first.
+            for _ in 0u64..2u64 {
+                e.save_session(path)?
+                e = SwarmEngine.new(dir.path())?
+                assert e.restore_session(path)? == 1
+                assert e.torrents[0].private_swarm && e.torrents[0].disk.meta.is_private
+            }
+            let q = join(mut e, 2, true, 2000)?
+            let _ = poke(mut q, mut e, wire([gossip_of([host(9, 1)])]), 2000)?
+            assert e.torrents[0].candidates.is_empty()
+        }
     }
 }

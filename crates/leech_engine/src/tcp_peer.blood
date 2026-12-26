@@ -301,11 +301,16 @@ priv fn TcpPeerConn.serve_hashes(mut p: TcpPeerConn, d: DiskRing, mut rates: Tra
         let r = p.hash_wanted[0]
         let layer = leech.proto.find_piece_layer(d.meta.piece_layers, r.root)
         if layer is .Some(i) && leech.proto.piece_layer_index(d.meta.piece_length) == .Some(r.base) {
-            if d.meta.piece_layers[i].response(d.meta.piece_length, r.index, r.length, r.proof) is .Some(hashes) {
-                if !rates.upload.allow_n(now * 1000000, hashes.len() * 32) { break }
-                p.queue(hash_reply(r, move hashes))?
-                p.hash_wanted.drop_front(1)
-                continue
+            if d.meta.piece_layers[i].response_len(r.index, r.length, r.proof) is .Some(n) {
+                // Ask first. A small request can take a thousand hashes to
+                // answer, and a full limiter would repeat them every turn.
+                // Never ask for more than a block, or uploads always win.
+                if !rates.upload.allow_n(now * 1000000, smaller(n * 32, 16384)) { break }
+                if d.meta.piece_layers[i].response(d.meta.piece_length, r.index, r.length, r.proof) is .Some(hashes) {
+                    p.queue(hash_reply(r, move hashes))?
+                    p.hash_wanted.drop_front(1)
+                    continue
+                }
             }
         }
         p.queue(hash_reject(r))?

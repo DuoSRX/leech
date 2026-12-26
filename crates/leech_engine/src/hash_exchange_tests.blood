@@ -237,3 +237,74 @@ test "BEP 52 shared roots fetch once and a session between files keeps its compl
         assert again.restore_session(path)? == 1 && again.torrents[0].disk.fetch.files.is_empty()
     }
 }
+
+test "a btmh magnet downloads a hybrid torrent from a seed that joined with both hashes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let source = std.r#test.TempDir.new()?
+        defer source.close_quiet()
+        let dest = std.r#test.TempDir.new()?
+        defer dest.close_quiet()
+        let data = pattern(32769)
+        let doc = bytes(b"d4:infod9:file treed8:test.bind0:d6:lengthi32769e11:pieces root32:")
+        doc.push_bytes(leech.proto.compute_merkle_root_v2(data, 65536))
+        doc.push_bytes(b"eee6:lengthi32769e12:meta versioni2e4:name8:test.bin12:piece lengthi32768e6:pieces40:")
+        doc.push_bytes(std.crypto.sha1(data.view_of()[0..32768]))
+        doc.push_bytes(std.crypto.sha1(data.view_of()[32768..32769]))
+        doc.push_bytes(b"ee")
+        std.sys.Fs.write(source.join("test.bin")?, data)?
+        let seed = SwarmEngine.new(source.path())?
+        let a = Network.bind(std.sys.SocketAddr.localhost(0))?
+        defer a.close()
+        let b = Network.bind(std.sys.SocketAddr.localhost(0))?
+        defer b.close()
+        let both = seed.add_torrent(doc, source.path(), false)?
+        assert both is .Hybrid { .. }
+        for _ in 0u64..3u64 { seed.step(mut a, 0)? }
+        let client = v2_magnet(dest.path(), info_of(doc)?)?
+        let hash = client.torrents[0].hash
+        assert hash is .V2 { .. } && hash.announce_hash() != both.announce_hash()
+        assert seed.find(hash.announce_hash()) == .Some(0) && seed.find(both.announce_hash()) == .Some(0)
+        assert seed.find([0u8; 20]).is_none()
+        client.add_peer(hash, leech.core.PeerEndpoint { addr: std.sys.SocketAddr.localhost(a.port()) })
+        for _ in 0u64..1200u64 {
+            seed.step(mut a, 1)?
+            client.step(mut b, 1)?
+            if client.torrents[0].disk.have.is_complete() && client.torrents[0].total > 0 { break }
+        }
+        // The v1 piece hashes in the authenticated info need no hash exchange.
+        assert client.torrents[0].done == data.len() && client.torrents[0].disk.meta.piece_layers.is_empty()
+        assert std.sys.Fs.read(dest.join("test.bin")?)? == data
+        // The seed releases the connection under the same hash.
+        client.apply(.Pause { info_hash: hash.to_hex() })?
+        for _ in 0u64..200u64 {
+            client.step(mut b, 1)?
+            seed.step(mut a, 1)?
+            if a.links.is_empty() { break }
+        }
+        assert a.links.is_empty() && is_idle(seed.torrents[0])
+    }
+}
+
+test "hash replies wait for the upload limit without asking for more than a block" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let doc = two_file_v2(pattern(512 * 32768 + 1), b"last")
+        let seed = SwarmEngine.new(dir.path())?
+        let _ = seed.add_torrent(doc, dir.path(), false)?
+        let p = join(mut seed, 1, true, 1000)?
+        let root = seed.torrents[0].disk.meta.piece_layers[0].root
+        // 513 hashes, or 32 bytes more than a block.
+        let big = leech.proto.WireMessage.HashRequest { pieces_root: root, base_layer: 1, index: 0, length: 512, proof_layers: 9 }
+        let unknown = leech.proto.WireMessage.HashRequest { pieces_root: [0u8; 32], base_layer: 1, index: 0, length: 2, proof_layers: 0 }
+        seed.rates = traffic(.Stealth)
+        assert seed.rates.upload.allow_n(2000000000, seed.rates.limits.up_limit_bps)
+        assert poke(mut p, mut seed, wire([big.clone(), unknown]), 2000)?.is_empty() && p.hash_wanted.len() == 2
+        assert poke(mut p, mut seed, b"", 2010)?.is_empty() && p.hash_wanted.len() == 2
+        assert seed.rates.upload.allow_n(2020000000, seed.rates.upload.available_tokens(2020000000) - 16384)
+        let out = poke(mut p, mut seed, b"", 2020)?
+        assert out.len() == 2 && out[0] is .Hashes { hashes, .. } && hashes.len() == 513
+        assert out[1] is .HashReject { .. } && p.hash_wanted.is_empty()
+        assert seed.rates.upload.available_tokens(2020000000) == 0
+    }
+}
