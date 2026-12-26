@@ -9,11 +9,12 @@
     <key>CFBundleIconFile</key><string>Leech.icns</string>
     <key>CFBundleIdentifier</key><string>com.duosrx.leech</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleVersion</key><string>1</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
+    <key>CFBundleVersion</key><string>2</string>
+    <key>CFBundleShortVersionString</key><string>0.2.0</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSDownloadsFolderUsageDescription</key><string>Leech saves downloaded torrents and session state in your Downloads folder.</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

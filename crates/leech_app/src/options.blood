@@ -120,9 +120,9 @@ priv fn finder_psn(flag: str) -> bool {
     true
 }
 
-/// LaunchServices starts an app in `/`, where its owner cannot write.
-priv fn downloads_dir(cwd: str, home: str) -> str needs { MacOpen } {
-    if cwd != "/" { return "Downloads" }
+/// Desktop sessions always default to `~/Downloads` unless `--save-dir` is given,
+/// because LaunchServices (and mounted DMGs / `/Applications`) start in read-only directories.
+priv fn downloads_dir(home: str) -> str needs { MacOpen } {
     if std.path.is_abs(home) { return std.path.join(home, "Downloads") }
     let buf = [0u8; 4096]
     let len = MacOpen.home(mut buf)
@@ -301,14 +301,13 @@ test "opened transfers do not combine with modes that would ignore them" {
     assert complaint(["a.torrent", "b.torrent", "--select", "0"]) == "--select does not accept '0'"
 }
 
-test "an app that Finder started saves to the Downloads folder of its owner" {
+test "a desktop app saves to the Downloads folder of its owner" {
     provide { MacOpen } {
-        assert downloads_dir("/", "/Users/me") == "/Users/me/Downloads"
-        assert downloads_dir("/Users/me/src", "/Users/me") == "Downloads"
+        assert downloads_dir("/Users/me") == "/Users/me/Downloads"
         if std.os.target() is .MacOs {
-            let fallback = downloads_dir("/", "")
+            let fallback = downloads_dir("")
             assert std.path.is_abs(fallback) && fallback != "/Downloads"
-            assert downloads_dir("/", "relative") == fallback
+            assert downloads_dir("relative") == fallback
         }
     }
     let o = parse_options([], "/Users/me/Downloads")?
