@@ -124,4 +124,4 @@ Transfuse is written in [Blood](https://blood-lang.org/) with zero `unsafe` and 
 
 See [Inside Transfuse](docs/architecture.md) for the workspace architecture, protocol verification notes, and roadmap, or [CONVENTIONS.md](CONVENTIONS.md) for build and test commands.
 
-[MIT License](LICENSE)
+[Changelog](CHANGELOG.md) · [MIT License](LICENSE)

@@ -40,7 +40,7 @@ pub fn DaemonConfig.parse(args: [str]) -> DaemonConfig fails { EngineError } {
 priv fn any_ip() -> std.sys.IpAddr { std.sys.SocketAddr.unspecified(0).ip() }
 priv fn loopback_ip() -> std.sys.IpAddr { std.sys.SocketAddr.localhost(0).ip() }
 
-pub const DAEMON_VERSION: str = "0.3.0"
+pub const DAEMON_VERSION: str = "0.4.0"
 
 priv fn authorized(config: DaemonConfig, req: http.Request) -> bool {
     if config.public_deck && req.route_id() >= 5 && req.route_id() <= 8 { return true }

@@ -14,7 +14,7 @@ pub enum InfoHash {
     Hybrid { v1: [u8; 20], v2: [u8; 32] }
 }
 
-/// 20-byte BitTorrent peer identifier (`-TF0030-...`).
+/// 20-byte BitTorrent peer identifier (`-TF0040-...`).
 @derive(Copy, Eq, Hash)
 pub struct PeerId {
     pub bytes: [u8; 20]
@@ -93,10 +93,10 @@ pub fn InfoHash.from_hex(s: str) -> InfoHash fails { std.Malformed } {
     }
 }
 
-/// Construct a deterministic or random Transfuse peer ID with prefix `-TF0030-`.
+/// Construct a deterministic or random Transfuse peer ID with prefix `-TF0040-`.
 pub fn PeerId.generate(seed_bytes: [u8; 12]) -> PeerId {
     let out: [u8; 20] = [0u8; 20]
-    let prefix = b"-TF0030-"
+    let prefix = b"-TF0040-"
     for i in 0u64..8u64 {
         out[i] = prefix[i]
     }

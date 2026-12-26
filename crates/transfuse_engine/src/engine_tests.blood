@@ -301,7 +301,7 @@ priv fn http_mock(listener: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Cloc
             }
             let request = std.text.from_utf8_slice(rx.view_of()) ?? return false
             if !std.text.contains(request, "\r\n\r\n") { continue }
-            if !std.text.contains(request, "info_hash=%FF") || !std.text.contains(request, "peer_id=-TF0030-%00") ||
+            if !std.text.contains(request, "info_hash=%FF") || !std.text.contains(request, "peer_id=-TF0040-%00") ||
                 !std.text.contains(request, "&port=3456&uploaded=0&downloaded=0&left=100&compact=1&event=started") {
                 return false
             }
@@ -377,7 +377,7 @@ test "daemon HTTP auth, static WASM, command and WS snapshot loopback with live 
             provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
                 assert http.Client.get("${base}/api/v1/snapshot")?.status == 401
                 let health = http.Client.execute(http.ClientRequest.get("${base}/api/v1/health").with_bearer("secret")?)?
-                assert health.body == bytes(b"{\"ok\":true,\"version\":\"0.3.0\"}")
+                assert health.body == bytes(b"{\"ok\":true,\"version\":\"0.4.0\"}")
                 let wasm = http.Client.execute(http.ClientRequest.get("${base}/transfuse.wasm").with_bearer("secret")?)?
                 assert wasm.body == bytes(b"wasm")
                 assert wasm.headers.get("content-type") == .Some("application/wasm")
