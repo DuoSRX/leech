@@ -1,7 +1,0 @@
-Package {
-    name: "leech_core"
-    deps: []
-    test_deps: [
-        Dep { name: "verify", source: .Blood }
-    ]
-}

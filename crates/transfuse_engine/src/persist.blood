@@ -1,0 +1,334 @@
+namespace transfuse.engine
+
+priv const SESSION_LIMIT: u64 = 67108864
+priv const SAVE_INTERVAL_MS: u64 = 5000
+
+@derive(std.Json)
+pub struct SessionState {
+    pub version: u32 = 1
+    pub flow_preset: transfuse.core.FlowPreset
+    pub settings: transfuse.core.EngineSettings = transfuse.core.EngineSettings {}
+    pub selected: Option<str>
+    pub torrents: Vec<PersistedTorrent>
+}
+
+@derive(std.Json)
+pub struct PersistedTorrent {
+    pub info_hash: str
+    pub name: str
+    pub save_dir: str
+    pub magnet_uri: Option<str>
+    pub raw_torrent_b64: Option<str>
+    // Only the incomplete file. Completed layers live in raw_torrent_b64.
+    pub partial_hashes_b64: Vec<str> = []
+    pub paused: bool
+    pub sequential: bool
+    pub playhead: u32
+    pub priorities: Vec<transfuse.core.FilePriority>
+    pub verified_bitfield_b64: str
+    // Length and modification time of each file, 16 bytes per file. Without
+    // them, as in sessions of older builds, all data is checked again.
+    pub file_stamps_b64: str = ""
+    pub uploaded_bytes: u64
+    pub done_bytes: u64
+    pub trackers: Vec<str>
+    // A shutdown during the initial scan must not turn unchecked data into holes.
+    pub checking: bool = false
+    pub disputed: bool = false
+}
+
+// BEP 9 supplies the exact info dictionary. Keep its original encoding and
+// include any out-of-band BEP 52 layers without changing the info hash.
+priv fn Torrent.saved_metadata(t: Torrent) -> Option<str> {
+    if t.info.is_empty() { return .None }
+    if !t.torrent_prefix.is_empty() {
+        let raw = t.torrent_prefix.clone()
+        raw.push_bytes(t.info)
+        raw.push_bytes(t.torrent_suffix)
+        return .Some(std.enc.base64_str(raw, .Standard))
+    }
+    let doc = bytes(b"d4:info")
+    doc.push_bytes(t.info)
+    if !t.disk.meta.piece_layers.is_empty() {
+        doc.push_bytes(b"12:piece layersd")
+        for layer in t.disk.meta.piece_layers {
+            doc.push_bytes(b"32:")
+            doc.push_bytes(layer.root)
+            doc.push_u64(layer.hashes.len() * 32)
+            doc.push(':')
+            for hash in layer.hashes { doc.push_bytes(hash) }
+        }
+        doc.push('e')
+    }
+    doc.push('e')
+    .Some(std.enc.base64_str(doc, .Standard))
+}
+
+priv fn saved_hashes(d: DiskRing) -> Vec<str> {
+    let out = Vec.new<str>()
+    for i in 0u64..d.fetch.chunks.len() {
+        if d.fetch.chunks[i].is_empty() { continue }
+        let .Some(r) = hash_range(d.fetch, d.meta.piece_length, i) else { continue }
+        let frame = transfuse.proto.encode_message(hash_reply(r, d.fetch.chunks[i].clone())) ?? continue
+        out.push(std.enc.base64_str(frame, .Standard))
+    }
+    out
+}
+
+priv fn pack_stamps(d: DiskRing) -> str {
+    if d.have.count_have() == 0 { return "" }
+    let out = Vec.with_capacity<u8>(d.stamps.len() * 16)
+    for s in d.stamps {
+        out.push_u64_be(s.len)
+        out.push_u64_be(s.modified)
+    }
+    std.enc.base64_str(out, .Standard)
+}
+
+priv fn unpack_stamps(encoded: str, files: u64) -> Vec<FileStamp> fails { EngineError } {
+    let out = Vec.filled(files, FileStamp {})
+    if encoded == "" { return out }
+    let raw = std.enc.base64_decode_vec(encoded, .Standard) ?? fail EngineError.Corrupt
+    if raw.len() != files * 16 { fail .Corrupt }
+    for i in 0u64..files {
+        out[i] = FileStamp { len: std.bytes.load_u64_be(raw, i * 16), modified: std.bytes.load_u64_be(raw, i * 16 + 8) }
+    }
+    out
+}
+
+priv fn restore_hashes(mut d: DiskRing, chunks: [str]) fails { EngineError } {
+    if chunks.is_empty() { return }
+    if chunks.len() >= d.fetch.chunks.len() { fail .Corrupt }
+    for encoded in chunks {
+        // Four length bytes plus the frame, rounded up to base64 triples.
+        if encoded.len() > (4 + transfuse.proto.MAX_HASH_FRAME_LEN + 2) / 3 * 4 { fail .Corrupt }
+        let raw = std.enc.base64_decode_vec(encoded, .Standard) ?? fail EngineError.Corrupt
+        let msg = transfuse.proto.decode_message(raw) ?? fail EngineError.Corrupt
+        let .Hashes { pieces_root, base_layer, index, length, proof_layers, hashes } = msg else { fail .Corrupt }
+        let r = HashRange { root: pieces_root, base: base_layer, index: index, length: length, proof: proof_layers }
+        accept_hashes(mut d, r, hashes) ?? fail EngineError.Corrupt
+    }
+}
+
+pub fn SwarmEngine.export_session(e: SwarmEngine) -> SessionState {
+    let settings = e.settings.clone()
+    settings.save_dir = e.root.clone()
+    let state = SessionState { flow_preset: e.preset, settings: move settings, selected: .None, torrents: [] }
+    if e.selected != "" { state.selected = .Some(e.selected.clone()) }
+    for t in e.torrents {
+        let urls = Vec.new<str>()
+        for tr in t.trackers { urls.push(tr.view_data.url.clone()) }
+        state.torrents.push(PersistedTorrent {
+            info_hash: t.key.clone(), name: t.disk.meta.name.clone(), save_dir: t.disk.root.clone(),
+            magnet_uri: t.magnet_uri.clone(), raw_torrent_b64: t.saved_metadata(),
+            partial_hashes_b64: saved_hashes(t.disk),
+            paused: t.paused, sequential: t.sequential, playhead: t.playhead, priorities: t.priorities.clone(),
+            verified_bitfield_b64: std.enc.base64_str(t.disk.have.to_wire(), .Standard),
+            file_stamps_b64: pack_stamps(t.disk), uploaded_bytes: t.uploaded, done_bytes: t.done, trackers: move urls,
+            checking: t.checking > 0, disputed: t.disputed })
+    }
+    state
+}
+
+pub fn SwarmEngine.save_session(e: SwarmEngine, path: str) needs { std.sys.Fs } fails { EngineError } {
+    let json = std.json.encode(e.export_session())
+    if json.len() > SESSION_LIMIT { fail .Range }
+    if std.path.parent_view(path) is .Some(dir) && dir != "" {
+        std.sys.Fs.make_dir_all(dir) ?? fail EngineError.Io
+    }
+    // Blood 0.0.19's Fs.write_atomic uses 0644. Use its mode-aware staging
+    // primitive so private tracker credentials are never visible in a temp file.
+    let file = std.sys.AtomicFile.create(path, 384) ?? fail EngineError.Io
+    file.write_all(std.bytes.of_str(json)) ?? {
+        file.abort()
+        fail EngineError.Io
+    }
+    // A rename can reach the disk before the data does. A power cut would then
+    // leave an empty session, which start_session refuses to replace.
+    file.commit_with(.Some(.Ordered)) ?? fail EngineError.Io
+}
+
+priv fn read_session(path: str) -> Option<SessionState> needs { std.sys.Fs } fails { EngineError } {
+    let fd = try { std.sys.Fs.open(path, .ReadNonBlockNoFollow)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None,
+        _ => fail EngineError.Io,
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? fail EngineError.Io
+    if !(st.kind is .File) || st.len > SESSION_LIMIT { fail .Range }
+    let raw = std.sys.Fs.read_exact_at(fd, 0, st.len) ?? fail EngineError.Io
+    let json = std.text.from_utf8_slice(raw) ?? fail EngineError.Corrupt
+    let state = std.json.decode<SessionState>(json) ?? fail EngineError.Corrupt
+    if state.version != 1 { fail .Protocol }
+    .Some(move state)
+}
+
+// A session in Downloads cannot grant itself access to arbitrary host paths.
+// The operator chose the root, so links and `..` in that are fine, and so is
+// another spelling of it. Below the root, only plain directories are.
+priv fn restored_dir(root: str, path: str) -> str needs { std.sys.Fs } fails { EngineError } {
+    if path == "" { fail .BadPath }
+    let base = std.sys.Fs.resolve(root) ?? fail EngineError.Io
+    let dir = std.sys.Fs.resolve(path) ?? fail EngineError.BadPath
+    // The first download creates a missing root.
+    let usable = try { std.sys.Fs.lstat(base)?.kind is .Dir } catch {
+        std.sys.IoError { kind: .NotFound, .. } => true,
+        std.sys.IoError { .. } => fail EngineError.Io,
+    }
+    if !usable { fail .BadPath }
+    if dir == base { return root.clone() }
+    checked_path(root, std.path.relative(base, dir))?
+}
+
+// The session file by its own name, and as seen from the download directory
+// in case one of the two is relative or reached through a link.
+priv fn session_names(root: str, file: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = [file_key(std.path.normalize(file))]
+    let base = std.sys.Fs.resolve(root) ?? return names
+    let path = std.sys.Fs.resolve(file) ?? return names
+    if std.path.is_under_in(.Posix, path, base) {
+        names.push(file_key(std.path.normalize(std.path.join(root, std.path.relative(base, path)))))
+    }
+    names
+}
+
+priv fn DiskRing.intact(d: DiskRing, have: transfuse.proto.Bitfield, stamps: [FileStamp]) -> bool needs { std.sys.Fs } {
+    let size = d.meta.piece_length.to_u64()
+    for k in 0u64..d.meta.files.len() {
+        let f = d.meta.files[k]
+        if f.is_padding || f.length == 0 { continue }
+        for i in (f.offset / size)..((f.offset + f.length + size - 1) / size) {
+            if !have.has(i.to_u32()) { continue }
+            let path = checked_path(d.root, f.path) ?? return false
+            let now = file_stamp(path)
+            // The tail of a partial file may still be missing.
+            if now.len == 0 || now != stamps[k] { return false }
+            break
+        }
+    }
+    true
+}
+
+priv fn Torrent.resume_state(mut t: Torrent, saved: PersistedTorrent) needs { std.sys.Fs } fails { EngineError } {
+    if saved.info_hash != t.key || saved.name != t.disk.meta.name ||
+        saved.priorities.len() != t.priorities.len() || saved.trackers.len() > 32 { fail .Corrupt }
+    restore_hashes(mut t.disk, saved.partial_hashes_b64)?
+    t.paused = saved.paused
+    t.playhead = saved.playhead
+    t.uploaded = saved.uploaded_bytes
+    t.prev_up = t.uploaded
+    t.trackers.clear()
+    for url in saved.trackers { add_tracker(mut t, url) }
+    for i in 0u64..saved.priorities.len() {
+        let priority = saved.priorities[i]
+        if priority == t.priorities[i] { continue }
+        if t.disk.meta.files[i].is_padding { fail .Corrupt }
+        t.priorities[i] = priority
+        let _ = t.picker.set_file_priority(i.to_u32(), priority)
+    }
+    let wire = std.enc.base64_decode_vec(saved.verified_bitfield_b64, .Standard) ?? fail EngineError.Corrupt
+    let have = transfuse.proto.Bitfield.from_wire(wire, t.disk.have.piece_count()) ?? fail EngineError.Corrupt
+    // install() already scheduled a full scan. Publish no bits until every
+    // backing file has passed validation, including files shared by pieces.
+    // A conflicted magnet must remain unable to read or remove another
+    // torrent's files, even when it appeared earlier in the original queue.
+    if saved.disputed {
+        if t.magnet_uri.is_none() || !saved.paused { fail .Corrupt }
+        t.disputed = true
+        stop_with_error(mut t, "Another transfer already uses these files")
+        return
+    }
+    if !t.disk.fetch.files.is_empty() {
+        if have.count_have() != 0 || saved.done_bytes != 0 { fail .Corrupt }
+        return
+    }
+    let stamps = unpack_stamps(saved.file_stamps_b64, t.disk.stamps.len())?
+    if saved.checking || !t.disk.intact(have, stamps) { return }
+    t.disk.have = move have
+    t.disk.stamps = move stamps
+    for i in 0u32..t.disk.have.piece_count() {
+        if t.disk.have.has(i) { t.verified(i) }
+    }
+    if t.done != saved.done_bytes { fail .Corrupt }
+    t.checking = 0
+}
+
+priv fn SwarmEngine.restore_one(mut e: SwarmEngine, saved: PersistedTorrent)
+    needs { std.sys.Fs } fails { EngineError }
+{
+    let dir = restored_dir(e.root, saved.save_dir)?
+    let i = e.torrents.len()
+    if saved.magnet_uri is .Some(uri) {
+        let _ = e.add_magnet(uri, dir, saved.sequential)?
+        if saved.raw_torrent_b64 is .Some(encoded) {
+            let raw = std.enc.base64_decode_vec(encoded, .Standard) ?? fail EngineError.Corrupt
+            let meta = transfuse.proto.parse_magnet_metadata(raw) ?? fail EngineError.Corrupt
+            let (start, end) = transfuse.proto.extract_info_span(raw) ?? fail EngineError.Corrupt
+            e.torrents[i].install(move meta, raw.view_of()[start..end])?
+            if !saved.disputed && files_clash(e, e.torrents[i]) { fail .BadPath }
+        }
+    } else {
+        let .Some(encoded) = saved.raw_torrent_b64 else { fail .Corrupt }
+        let raw = std.enc.base64_decode_vec(encoded, .Standard) ?? fail EngineError.Corrupt
+        let _ = e.add_torrent(raw, dir, saved.sequential)?
+    }
+    e.torrents[i].resume_state(saved)?
+}
+
+/// Restore into an idle engine. Commit the queue only after validating the
+/// entire session, so a bad entry cannot leave a partially installed queue.
+pub fn SwarmEngine.restore_session(mut e: SwarmEngine, path: str) -> u64
+    needs { std.sys.Fs } fails { EngineError }
+{
+    let .Some(state) = read_session(path)? else { return 0 }
+    if !e.torrents.is_empty() { fail .Protocol }
+    let restored = state.settings.clone()
+    restored.save_dir = e.root.clone()
+    let next = SwarmEngine { root: e.root.clone(), peer_id: e.peer_id, dht: e.dht.clone(),
+        settings: restored.clone(), allow_root_change: e.allow_root_change,
+        rates: traffic_with(state.flow_preset, restored), epoch: e.epoch, reserved: session_names(e.root, path) }
+    for saved in state.torrents { next.restore_one(saved)? }
+    let selected = state.selected.unwrap_or("")
+    if selected != "" && !next.torrents.any({ t => t.key == selected }) { fail .Corrupt }
+    e.torrents = move next.torrents
+    e.epoch = next.epoch
+    e.selected = move selected
+    e.preset = state.flow_preset
+    e.settings = move next.settings
+    e.rates = move next.rates
+    e.torrents.len()
+}
+
+/// Leave unreadable and newer sessions untouched, including on shutdown.
+pub fn SwarmEngine.start_session(mut e: SwarmEngine, path: Option<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    e.autosave = false
+    e.state_file = path.clone()
+    e.reserved.clear()
+    let .Some(file) = path else { return }
+    e.reserved = session_names(e.root, file)
+    let _ = e.restore_session(file) ?? {
+        std.sys.Stdio.eprintln("transfuse: warning: cannot restore $file, session saving disabled")
+        return
+    }
+    e.autosave = true
+}
+
+priv fn flush_session(mut e: SwarmEngine) needs { std.sys.Fs } fails { EngineError } {
+    if !e.autosave { return }
+    if e.state_file is .Some(file) { e.save_session(file)? }
+    e.dirty = false
+}
+
+priv fn save_if_due(mut e: SwarmEngine, now: u64, mut deadline: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    if now < deadline { return }
+    deadline = now + SAVE_INTERVAL_MS
+    if !e.dirty { return }
+    // A transient write error leaves the session dirty for the next attempt.
+    // A lasting one, such as a read-only directory, loses the whole queue.
+    flush_session(mut e) ?? {
+        if !e.save_failed { std.sys.Stdio.eprintln("transfuse: warning: cannot save the session to ${e.state_file ?? ""}, trying again") }
+        e.save_failed = true
+        return
+    }
+    e.save_failed = false
+}

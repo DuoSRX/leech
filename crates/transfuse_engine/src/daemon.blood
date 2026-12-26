@@ -1,0 +1,456 @@
+namespace transfuse.engine
+
+pub struct DaemonConfig {
+    pub auth_token: Option<str> = .None
+    // Browser clients need the static deck before they can enter a token.
+    pub public_deck: bool = false
+    pub web_dir: Option<str> = .None
+    pub state_file: Option<str> = .None
+    pub save_dir: str = "Downloads"
+    pub listen_ip: std.sys.IpAddr = loopback_ip()
+    pub port: u16 = 8080
+    pub peer_port: u16 = 6881
+    pub peer_ip: std.sys.IpAddr = any_ip()
+    pub bootstrap: Vec<str> = []
+}
+
+pub fn DaemonConfig.parse(args: [str]) -> DaemonConfig fails { EngineError } {
+    let config = DaemonConfig {}
+    let i = 0u64
+    while i < args.len() {
+        if i + 1 >= args.len() || args[i + 1] == "" { fail .Range }
+        let value = args[i + 1]
+        match args[i] {
+            "--web-dir" => config.web_dir = .Some(value.clone()),
+            "--auth-token" => config.auth_token = .Some(value.clone()),
+            "--state-file" => config.state_file = .Some(value.clone()),
+            "--save-dir" => config.save_dir = value.clone(),
+            "--bind" => config.listen_ip = std.sys.IpAddr.parse(value) ?? fail EngineError.Range,
+            "--peer-bind" => config.peer_ip = std.sys.IpAddr.parse(value) ?? fail EngineError.Range,
+            "--port" => config.port = std.num.parse_u16(value) ?? fail EngineError.Range,
+            "--peer-port" => config.peer_port = std.num.parse_u16(value) ?? fail EngineError.Range,
+            "--bootstrap" => config.bootstrap.push(value.clone()),
+            _ => fail EngineError.Range,
+        }
+        i += 2
+    }
+    config
+}
+
+priv fn any_ip() -> std.sys.IpAddr { std.sys.SocketAddr.unspecified(0).ip() }
+priv fn loopback_ip() -> std.sys.IpAddr { std.sys.SocketAddr.localhost(0).ip() }
+
+pub const DAEMON_VERSION: str = "0.2.0"
+
+priv fn authorized(config: DaemonConfig, req: http.Request) -> bool {
+    if config.public_deck && req.route_id() >= 5 && req.route_id() <= 8 { return true }
+    let .Some(token) = config.auth_token else { return true }
+    if token == "" { return false }
+    if req.bearer() is .Some(value) { return std.crypto.ct_eq(token, value) }
+    // Browsers cannot set Authorization on a WS upgrade. Offer transfuse.v1 and a
+    // second protocol carrying the UTF-8 token in hex. Never echo that token.
+    if req.route_id() != 4 { return false }
+    let .Some(protocols) = req.header("Sec-WebSocket-Protocol") else { return false }
+    let pair = std.text.split_once(protocols, ",") ?? return false
+    pair.before == "transfuse.v1" && std.crypto.ct_eq(std.text.trim(pair.after), "bearer.${std.enc.hex_str(token)}")
+}
+
+// Any page that the operator's browser has open can send requests to this
+// server. WebSockets and plain POSTs need no CORS approval, so a request that
+// names an origin must name ours.
+//
+// Without a token, the Host must also be one that a stranger's DNS record
+// cannot take over by pointing at this machine (DNS rebinding).
+priv fn is_trusted_site(config: DaemonConfig, req: http.Request) -> bool {
+    let host = std.text.lower(req.header("Host") ?? "")
+    if req.header("Origin") is .Some(origin) {
+        let site = std.text.lower(origin)
+        if host == "" || (site != "http://$host" && site != "https://$host") { return false }
+    }
+    config.auth_token.is_some() || is_direct_host(host)
+}
+
+priv fn is_direct_host(host: str) -> bool {
+    let url = http.parse_url("http://$host") ?? return false
+    if host != url.host && host != "${url.host}:${url.port}" { return false }
+    if url.host == "localhost" { return true }
+    let _ = std.sys.IpAddr.parse(bare_host(url.host)) ?? return false
+    true
+}
+
+/// No page may frame the deck, and no browser may guess another type for a reply.
+priv fn hardened(move r: http.Response) -> http.Response {
+    r.with_header("X-Content-Type-Options", "nosniff").with_header("X-Frame-Options", "DENY")
+        .with_header("Cache-Control", "no-cache")
+}
+
+/// This process's memory and CPU use, sampled at most once a second. The engine
+/// cannot know them, so it leaves both snapshot fields at zero. The host's CPU
+/// counters may only be read on the main thread, never inside a `fork`.
+@derive(Copy)
+pub struct Meter {
+    at: u64 = 0
+    cpu_ns: u64 = 0
+    pub rss: u64 = 0
+    pub tenths: u16 = 0
+}
+
+pub fn Meter.sample(mut m: Meter) needs { std.sys.Clock, std.sys.HostTelemetry } {
+    let now = std.sys.Clock.now()
+    let elapsed = now.saturating_sub(m.at)
+    if m.at != 0 && elapsed < 1000000000 { return }
+    let cpu_ns = std.sys.HostTelemetry.sample().proc_cpu_ns
+    // The first sample has no interval behind it.
+    if m.at != 0 { m.tenths = cpu_tenths(cpu_ns.saturating_sub(m.cpu_ns), elapsed) }
+    m.at = now
+    m.cpu_ns = cpu_ns
+    m.rss = std.perf.rss_bytes() ?? 0
+}
+
+pub fn Meter.stamp(m: Meter, mut snap: transfuse.core.UiSnapshot) {
+    snap.rss_bytes = m.rss
+    snap.cpu_pct_tenths = m.tenths
+}
+
+/// Tenths of a percent of one core.
+priv fn cpu_tenths(cpu_ns: u64, elapsed_ns: u64) -> u16 {
+    let share = cpu_ns.to_f64() * 1000.0 / std.num.max<u64>(elapsed_ns, 1).to_f64()
+    std.num.min<u64>(share.to_u64(), 65535).to_u16()
+}
+
+priv fn submit(handle: EngineHandle, data: [u8]) -> u16 {
+    let text = std.text.from_utf8_slice(data) ?? return 400
+    let cmd = transfuse.core.decode_command_json(text) ?? return 400
+    // The daemon uses the operator's configured download directory.
+    // Never let an HTTP client select an arbitrary path on the host.
+    match cmd {
+        .AddTorrentBytes { save_dir, .. } | .AddMagnet { save_dir, .. } => {
+            if save_dir.is_some() { return 403 }
+        },
+        _ => {},
+    }
+    handle.dispatch(move cmd) ?? return 503
+    200
+}
+
+priv fn json_response(code: u16, move text: str) -> http.Response {
+    http.Response.text(code, move text).with_content_type("application/json")
+}
+
+priv fn asset(config: DaemonConfig, route: u32) -> http.Response needs { std.sys.Fs } {
+    let .Some(root) = config.web_dir else { return http.Response.status(404) }
+    let name = match route { 7 => "transfuse.wasm", 8 => "deck.js", _ => "index.html" }
+    let mime = match route { 7 => "application/wasm", 8 => "text/javascript; charset=utf-8", _ => "text/html; charset=utf-8" }
+    let path = checked_path(root, name) ?? return http.Response.status(403)
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return http.Response.status(404)
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd) ?? return http.Response.status(404)
+    if size > 134217728 { return http.Response.status(413) }
+    let body = std.sys.Fs.read_exact_at(fd, 0, size) ?? return http.Response.status(404)
+    http.Response.bytes(200, move body).with_content_type(mime)
+}
+
+priv fn upgrade(req: http.Request, date: [u8], mut tx: std.bytes.Bytes) -> bool {
+    if !req.head.is_upgrade() || req.method() != .Get { return false }
+    let .Some(protocol) = req.header("Upgrade") else { return false }
+    if std.text.lower(protocol) != "websocket" || req.header("Sec-WebSocket-Version") != .Some("13") { return false }
+    let .Some(key) = req.header("Sec-WebSocket-Key") else { return false }
+    let nonce = std.enc.base64_decode_vec(key, .Standard) ?? return false
+    let extra = if req.header("Sec-WebSocket-Protocol") is .Some(protocols) && std.text.starts_with(protocols, "transfuse.v1,") {
+        "Sec-WebSocket-Protocol: transfuse.v1\r\n"
+    } else { "" }
+    nonce.len() == 16 && http.write_websocket_upgrade(mut tx, key, extra, date)
+}
+
+priv layer Seedbox(handle: EngineHandle, config: DaemonConfig,
+    upgrades: std.sync.Mutex<Vec<http.DetachedConn>>, meter: std.sync.Mutex<Meter>): http.StreamApp
+    needs { std.sys.Fs }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/v1/health", 1)?
+        b.add(.Get, "/api/v1/snapshot", 2)?
+        b.add(.Post, "/api/v1/command", 3)?
+        b.add(.Get, "/ws", 4, http.RoutePolicy { route_kind: .Upgrade })?
+        b.add(.Get, "/", 5)?
+        b.add(.Get, "/index.html", 6)?
+        b.add(.Get, "/transfuse.wasm", 7)?
+        b.add(.Get, "/deck.js", 8)?
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        if !authorized(config, req) {
+            return .Reply(hardened(http.Response.status(401).with_header("WWW-Authenticate", "Bearer")))
+        }
+        if !is_trusted_site(config, req) {
+            return .Reply(hardened(http.Response.text(403,
+                "Open this deck by IP address or as localhost, or start the daemon with --auth-token.\n")))
+        }
+        .Proceed
+    }
+
+    fn handle(_id: http.ConnId, mut req: http.Request, date: [u8], close: bool,
+        mut tx: std.bytes.Bytes) -> http.StreamAction
+    {
+        let response = match req.route_id() {
+            1 => json_response(200, "{\"ok\":true,\"version\":\"$DAEMON_VERSION\"}"),
+            2 => {
+                let snap = handle.snapshot()
+                meter.with { m => m.stamp(mut snap) }
+                json_response(200, transfuse.core.encode_snapshot_json(snap))
+            },
+            3 => {
+                let code = submit(handle, req.body_bytes())
+                json_response(code, if code == 200 { "{\"ok\":true}" } else { "{\"ok\":false}" })
+            },
+            4 => {
+                if upgrade(req, date, mut tx) { return .UpgradeDetach }
+                http.Response.status(400)
+            },
+            5 | 6 | 7 | 8 => asset(config, req.route_id()),
+            _ => http.Response.status(404),
+        }
+        http.write_response(mut tx, hardened(move response), date, close, .Full)
+        .Respond
+    }
+
+    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) {
+        upgrades.with { mut list => list.push(move detached) }
+    }
+}
+
+priv linear struct WebPeer {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    last: Option<u64> = .None
+    fragments: Vec<u8> = []
+    partial: bool = false
+    closing: bool = false
+    progress: u64
+}
+
+priv fn close_web(move p: WebPeer) needs { std.sys.Net } {
+    let WebPeer { fd, .. } = move p
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn WebPeer.decode_frames(mut p: WebPeer, handle: EngineHandle) -> bool {
+    while p.rx.len() > 0 {
+        let decoded = http.ws_decode_frame(p.rx.view_of(), 4194304)
+        if decoded is .Incomplete { break }
+        let .Frame { frame, consumed } = decoded else { return false }
+        if !frame.masked || p.tx.len() > 8388608 { return false }
+        p.rx.consume(consumed)
+        match frame.opcode {
+            8 => {
+                http.ws_encode_frame_into(mut p.tx, true, 8, frame.payload, .None)
+                p.closing = true
+                break
+            },
+            9 => http.ws_encode_frame_into(mut p.tx, true, 10, frame.payload, .None),
+            10 => {},
+            0 | 1 => {
+                if (frame.opcode == 0) != p.partial || p.fragments.len() + frame.payload.len() > 4194304 {
+                    return false
+                }
+                p.fragments.push_bytes(frame.payload)
+                p.partial = !frame.fin
+                if !p.partial {
+                    if submit(handle, p.fragments) != 200 {
+                        let error = transfuse.core.encode_daemon_event_json(.CommandError { message: "Command rejected" })
+                        http.ws_encode_frame_into(mut p.tx, true, 1, error, .None)
+                    }
+                    p.fragments.clear()
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn WebPeer.service(mut p: WebPeer, handle: EngineHandle, now: u64, snap: transfuse.core.UiSnapshot) -> bool needs { std.sys.Net } {
+    if !p.closing {
+        let n = try { std.sys.Net.recv_upto(p.fd, mut p.rx, 65536)? }
+            catch { std.sys.IoError { kind: .WouldBlock, .. } => 1u64, std.sys.IoError { .. } => return false }
+        if n == 0 || !p.decode_frames(handle) { return false }
+        let seq = snap.seq
+        if p.tx.len() == 0 && p.last != .Some(seq) {
+            let event = transfuse.core.encode_daemon_event_json(.Snapshot { snapshot: snap.clone() })
+            http.ws_encode_frame_into(mut p.tx, true, 1, event, .None)
+            p.last = .Some(seq)
+        }
+    }
+    if p.tx.len() > 0 {
+        let sent = try { std.sys.Net.send_from(p.fd, p.tx, 0)? }
+            catch { std.sys.IoError { kind: .WouldBlock, .. } => 0u64, std.sys.IoError { .. } => return false }
+        p.tx.consume(sent)
+        if sent > 0 { p.progress = now }
+        if now - p.progress > 30000 { return false }
+    } else { p.progress = now }
+    !p.closing || p.tx.len() != 0
+}
+
+priv fn cleanup_web(move pending: std.sync.Mutex<Vec<http.DetachedConn>>, move peers: Vec<WebPeer>)
+    needs { std.sys.Net }
+{
+    for d in move pending.into_inner() { d.close() }
+    for p in move peers { close_web(move p) }
+}
+
+/// StreamApp uses the HTTP reactor directly so upgraded sockets can be
+/// serviced alongside new HTTP requests until the shared handle stops.
+pub fn serve_metered(listener: std.os.Fd, handle: EngineHandle, config: DaemonConfig,
+    meter: std.sync.Mutex<Meter>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { EngineError }
+{
+    std.sys.Net.set_nonblocking(listener, true) ?? fail EngineError.Io
+    let transport = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    // A request that stalls gives its connection slot back after ten seconds, not a minute.
+    let limits = http.Config { max_body: 4194304, read_progress_ms: 10000 }
+    let reactor = http.Reactor.open(limits, transport.listener, 128) ?? fail EngineError.Io
+    defer reactor.close_sockets(transport)
+    let peers = Vec.new<WebPeer>()
+    let pending = std.sync.Mutex.new(Vec.new<http.DetachedConn>())
+    defer cleanup_web(move pending, move peers)
+    serve_loop(mut reactor, transport, handle, config, pending, meter, mut peers)?
+}
+
+priv fn serve_loop(mut reactor: http.Reactor, transport: http.SocketTransport, handle: EngineHandle,
+    config: DaemonConfig, pending: std.sync.Mutex<Vec<http.DetachedConn>>, meter: std.sync.Mutex<Meter>,
+    mut peers: Vec<WebPeer>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { EngineError }
+{
+    let dates = http.DateCache.new()
+    provide { Seedbox(handle, config, pending, meter) } {
+        let router = http.compile_stream_app() ?? fail EngineError.Protocol
+        let snap = handle.snapshot()
+        let refresh_at = 0u64
+        while !handle.stop.is_cancelled() {
+            reactor.wait_capped(dates.now().ms, 10) ?? fail EngineError.Io
+            let now = dates.now()
+            reactor.dispatch_stream_service_sockets(transport, router, now) ?? fail EngineError.Io
+            while true {
+                let incoming = pending.with { mut list =>
+                    Option.Some(list.pop() ?? return Option<http.DetachedConn>.None)
+                }
+                let .Some(d) = move incoming else { break }
+                let (fd, rx) = d.into_fd()
+                if peers.len() < 64 {
+                    peers.push(WebPeer { fd: move fd, rx: move rx, tx: std.bytes.Bytes.new(), progress: now.ms })
+                } else { std.sys.Net.close_quiet(move fd) }
+            }
+            if !peers.is_empty() && now.ms >= refresh_at {
+                snap = handle.snapshot()
+                meter.with { m => m.stamp(mut snap) }
+                refresh_at = now.ms + 50
+            }
+            let i = 0u64
+            while i < peers.len() {
+                if peers[i].service(handle, now.ms, snap) { i += 1 }
+                else { close_web(peers.swap_remove(i) ?? break) }
+            }
+        }
+    }
+}
+
+pub fn run_configured_daemon(config: DaemonConfig, move engine: SwarmEngine)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio, std.sys.Dns,
+        std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.tasks.Tasks } fails { EngineError }
+{
+    if config.auth_token.is_none() && !is_loopback(std.sys.SocketAddr.from_ip(config.listen_ip, config.port)) {
+        std.sys.Stdio.eprintln("transfuse: warning: anyone who can reach ${config.listen_ip.text()} controls this daemon. Set --auth-token.")
+    }
+    let signals = std.sys.Signals.open([.Int, .Term]) ?? fail EngineError.Io
+    defer { signals.close() ?? () }
+    let addr = std.sys.SocketAddr.from_ip(config.listen_ip, config.port)
+    let listener = try { std.sys.Net.listen(addr, std.sys.ListenOptions {})? } catch {
+        e => {
+            std.sys.Stdio.eprintln("transfuse: cannot listen on ${config.listen_ip.text()} port ${config.port}: ${e}")
+            fail EngineError.Io
+        }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let handle = EngineHandle.new()
+    defer handle.close()
+    // Move the engine into the worker without copying its piece metadata.
+    let startup = std.sync.Mutex.new(Option.Some(move engine))
+    defer { let _ = startup.into_inner() }
+    let initial = Meter {}
+    initial.sample()
+    let meter = std.sync.Mutex.new(move initial)
+    defer { let _ = meter.into_inner() }
+    scope {
+        let worker = fork {
+            let .Some(e) = move startup.with({ mut slot => std.mem.replace(mut slot, .None) }) else { fail EngineError.Closed }
+            run_swarm(move e, config, handle)?
+        }
+        let http_task = fork {
+            defer handle.shutdown()
+            serve_metered(listener, handle, config, meter)?
+        }
+        let failed = false
+        while !handle.stop.is_cancelled() {
+            meter.with { mut m => m.sample() }
+            let sig = std.sys.Signals.wait(signals, .Some(100000000)) ?? {
+                failed = true
+                break
+            }
+            if sig.is_some() { break }
+        }
+        handle.shutdown()
+        let a = worker.join()
+        let b = http_task.join()
+        if failed || a is .Err(_) || b is .Err(_) { fail EngineError.Io }
+    }
+}
+
+pub fn serve_daemon(listener: std.os.Fd, handle: EngineHandle, config: DaemonConfig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { EngineError }
+{
+    let meter = std.sync.Mutex.new(Meter {})
+    defer { let _ = meter.into_inner() }
+    serve_metered(listener, handle, config, meter)?
+}
+
+pub const DEFAULT_DHT_BOOTSTRAP: [str; 4] = [
+    "router.bittorrent.com:6881",
+    "dht.transmissionbt.com:6881",
+    "router.utorrent.com:6881",
+    "dht.libtorrent.org:25401",
+]
+
+pub fn run_swarm(move engine: SwarmEngine, config: DaemonConfig, handle: EngineHandle)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } fails { EngineError }
+{
+    defer handle.shutdown()
+    if !config.bootstrap.is_empty() {
+        for host in config.bootstrap {
+            let url = http.parse_url("http://${host}") ?? fail EngineError.Protocol
+            let v4s = resolve_addrs_v4(url.host, url.port)
+            if !v4s.is_empty() {
+                for addr in v4s { engine.bootstrap(addr) }
+            } else {
+                engine.bootstrap(resolve_addr(url.host, url.port) ?? continue)
+            }
+        }
+    } else if !is_loopback(std.sys.SocketAddr.from_ip(config.peer_ip, 1)) {
+        for host in DEFAULT_DHT_BOOTSTRAP {
+            let url = http.parse_url("http://${host}") ?? continue
+            for addr in resolve_addrs_v4(url.host, url.port) { engine.bootstrap(addr) }
+        }
+    }
+    engine.run(std.sys.SocketAddr.from_ip(config.peer_ip, config.peer_port), handle)?
+}
+
+pub fn run_daemon(config: DaemonConfig)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Random,
+        std.sys.TlsRoots, std.sys.Stdio, std.sys.HostTelemetry, std.sys.Signals, std.tasks.Tasks } fails { EngineError }
+{
+    let engine = SwarmEngine.new(config.save_dir)?
+    engine.start_session(config.state_file)
+    run_configured_daemon(config, move engine)?
+}

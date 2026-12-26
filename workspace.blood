@@ -1,13 +1,13 @@
 Workspace {
     members: [
-        "crates/leech_core",
-        "crates/leech_proto",
-        "crates/leech_engine",
-        "crates/leech_daemon",
-        "crates/leech_ui",
-        "crates/leech_preview",
-        "crates/leech_app",
-        "crates/leech_wasm"
+        "crates/transfuse_core",
+        "crates/transfuse_proto",
+        "crates/transfuse_engine",
+        "crates/transfuse_daemon",
+        "crates/transfuse_ui",
+        "crates/transfuse_preview",
+        "crates/transfuse_app",
+        "crates/transfuse_wasm"
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] },

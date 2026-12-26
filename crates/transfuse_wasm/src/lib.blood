@@ -1,0 +1,328 @@
+namespace transfuse.wasm
+
+extern service Slot {
+    fn get() -> u64 = "transfuse_wasm_slot";
+    fn set(id: u64) = "transfuse_wasm_store";
+}
+
+@derive(std.Json)
+priv struct WebAction {
+    kind: str
+    text: str = ""
+}
+
+priv struct App {
+    state: transfuse.ui.UiState = transfuse.ui.UiState.new()
+    pending: Vec<str> = []
+    actions: Vec<str> = []
+}
+
+priv struct Deck {
+    surface: ui.web.Surface<transfuse.ui.UiMsg>
+    app: App = App {}
+    header: [u32; 32] = [0u32; 32]
+}
+
+// Every export but this one answers 0 (or false) until `init` has made a deck.
+// Opening an empty slot would trap, and a trap ends the whole instance.
+@export("transfuse_wasm_init")
+pub fn init(width: f32, height: f32) {
+    provide { Slot } {
+        let old = Slot.get()
+        Slot.set(0)
+        if old != 0 { std.hot.box_drop<Deck>(old) }
+        let surface = ui.web.Surface.open_with_capacity<transfuse.ui.UiMsg>(1024, points(width), points(height), false)
+        Slot.set(std.hot.box_new(Deck { surface }))
+    }
+}
+
+/// A size layout can work with, whatever the host measured. NaN fails both comparisons.
+priv fn points(v: f32) -> f32 { if v >= 1.0 && v <= 16384.0 { v } else if v > 16384.0 { 16384.0 } else { 1.0 } }
+
+priv fn nanos(now_ms: u64) -> u64 { std.num.min<u64>(now_ms, 18000000000000) * 1000000 }
+
+priv fn draw(app: App, mut v: ui.View<transfuse.ui.UiMsg>) { transfuse.ui.draw(app.state, mut v) }
+
+priv fn update(mut app: App, move msg: transfuse.ui.UiMsg, move cmds: ui.Cmds<transfuse.ui.UiMsg>) -> ui.Cmds<transfuse.ui.UiMsg> {
+    if transfuse.ui.update(mut app.state, move msg, mut cmds) is .Some(cmd) {
+        if !(cmd is .Tick { .. }) {
+            app.pending.push(transfuse.core.encode_command_json(cmd))
+            // The last refusal says nothing about this command.
+            app.state.report("")
+        }
+    }
+    if app.state.take_action() is .Some(action) {
+        match move action {
+            .CopyText { text, label } => {
+                app.actions.push(std.json.encode(WebAction { kind: "copy", text }))
+                app.state.report(label)
+            },
+            .OpenTorrentPicker => {
+                app.actions.push(std.json.encode(WebAction { kind: "open_torrent" }))
+            },
+            .PasteMagnetFromClipboard => {
+                app.actions.push(std.json.encode(WebAction { kind: "paste_magnet" }))
+            },
+            _ => {},
+        }
+    }
+    cmds
+}
+
+@export("transfuse_wasm_step")
+pub fn step(now_ms: u64, kind: u32, mods: u32, a: i32, b: i32) -> i32 {
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        std.hot.with_box_mut<Deck, i32>(Slot.get()) { mut d =>
+            let h = d.surface.step_with(mut d.app, nanos(now_ms), kind, mods, a, b, draw, update)
+            // This host draws all text fields on the canvas rather than using a DOM overlay.
+            h.runs = d.surface.shell.core.fb.runs.len().to_u32()
+            ui.web.write_header(h, mut d.header).to_i32()
+        }
+    }
+}
+
+/// Takes one daemon message: an event envelope, or the bare snapshot of the HTTP API.
+/// 1 if the deck understood it, 0 if it is no message of this protocol.
+@export("transfuse_wasm_push_snapshot_json")
+pub fn push_snapshot_json(data: [u8]) -> i32 {
+    let text = std.text.from_utf8_slice(data) ?? return 0
+    let event = transfuse.core.decode_daemon_event_json(text) ?? {
+        let snapshot = transfuse.core.decode_snapshot_json(text) ?? return 0
+        transfuse.core.DaemonEvent.Snapshot { snapshot }
+    }
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        std.hot.with_box_mut<Deck, i32>(Slot.get()) { mut d =>
+            match move event {
+                .Snapshot { snapshot } => {
+                    snapshot.host.kind = .RemoteSeedbox
+                    snapshot.host.label = "Seedbox"
+                    snapshot.available_hosts = [snapshot.host.clone()]
+                    d.app.state.ingest(snapshot)
+                },
+                .CommandError { message } | .Notice { message, .. } => d.app.state.report(message),
+            }
+            d.surface.win.invalidate()
+            1
+        }
+    }
+}
+
+// A short destination reports the required byte count without consuming the command.
+@export("transfuse_wasm_take_command_json")
+pub fn take_command_json(mut out: [u8]) -> u32 {
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        let d = std.hot.box_take<Deck>(Slot.get())
+        defer std.hot.box_put(Slot.get(), move d)
+        if d.app.pending.is_empty() { return 0u32 }
+        let n = std.text.len(d.app.pending[0])
+        if out.len() >= n {
+            let _ = std.slice.copy_from<u8>(mut out, d.app.pending[0])
+            d.app.pending.drop_front(1)
+        }
+        n.to_u32()
+    }
+}
+
+@export("transfuse_wasm_take_action_json")
+pub fn take_action_json(mut out: [u8]) -> u32 {
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        let d = std.hot.box_take<Deck>(Slot.get())
+        defer std.hot.box_put(Slot.get(), move d)
+        if d.app.actions.is_empty() { return 0u32 }
+        let n = std.text.len(d.app.actions[0])
+        if out.len() >= n {
+            let _ = std.slice.copy_from<u8>(mut out, d.app.actions[0])
+            d.app.actions.drop_front(1)
+        }
+        n.to_u32()
+    }
+}
+
+@export("transfuse_wasm_open_magnet_text")
+pub fn open_magnet_text(data: [u8]) -> i32 {
+    let text = std.text.from_utf8_slice(data) ?? return 0
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        std.hot.with_box_mut<Deck, i32>(Slot.get()) { mut d =>
+            d.app.state.open_magnet_with(std.text.trim(text))
+            d.surface.win.invalidate()
+            1
+        }
+    }
+}
+
+@export("transfuse_wasm_frame_header")
+pub fn frame_header(mut out: [u32]) -> u32 {
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        let d = std.hot.box_take<Deck>(Slot.get())
+        defer std.hot.box_put(Slot.get(), move d)
+        std.slice.copy_from(mut out, d.header).to_u32()
+    }
+}
+
+@export("transfuse_wasm_copy_quads")
+pub fn copy_quads(mut out: [ui.engine.QuadInst]) -> u32 {
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        let d = std.hot.box_take<Deck>(Slot.get())
+        defer std.hot.box_put(Slot.get(), move d)
+        d.surface.copy_quads(mut out)
+    }
+}
+
+@export("transfuse_wasm_copy_tris")
+pub fn copy_tris(mut out: [ui.engine.TriInst]) -> u32 {
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        let d = std.hot.box_take<Deck>(Slot.get())
+        defer std.hot.box_put(Slot.get(), move d)
+        d.surface.copy_tris(mut out)
+    }
+}
+
+@export("transfuse_wasm_copy_icons")
+pub fn copy_icons(mut out: [ui.engine.IconRun]) -> u32 {
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        let d = std.hot.box_take<Deck>(Slot.get())
+        defer std.hot.box_put(Slot.get(), move d)
+        d.surface.copy_icons(mut out)
+    }
+}
+
+@export("transfuse_wasm_copy_runs")
+pub fn copy_runs(mut out: [ui.engine.TextRun]) -> u32 {
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        let d = std.hot.box_take<Deck>(Slot.get())
+        defer std.hot.box_put(Slot.get(), move d)
+        let runs = d.surface.shell.core.fb.runs.view_of()
+        if out.len() >= runs.len() { let _ = std.slice.copy_from(mut out, runs) }
+        runs.len().to_u32()
+    }
+}
+
+@export("transfuse_wasm_copy_strokes")
+pub fn copy_strokes(mut out: [ui.engine.StrokeInst]) -> u32 {
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        let d = std.hot.box_take<Deck>(Slot.get())
+        defer std.hot.box_put(Slot.get(), move d)
+        d.surface.copy_strokes(mut out)
+    }
+}
+
+@export("transfuse_wasm_copy_clips")
+pub fn copy_clips(mut out: [ui.engine.ClipRect]) -> u32 {
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        let d = std.hot.box_take<Deck>(Slot.get())
+        defer std.hot.box_put(Slot.get(), move d)
+        d.surface.copy_clips(mut out)
+    }
+}
+
+@export("transfuse_wasm_copy_glyphs")
+pub fn copy_glyphs(mut out: [ui.engine.GlyphInst]) -> u32 {
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        let d = std.hot.box_take<Deck>(Slot.get())
+        defer std.hot.box_put(Slot.get(), move d)
+        d.surface.copy_glyphs(mut out)
+    }
+}
+
+@export("transfuse_wasm_text_bytes")
+pub fn text_bytes(mut out: [u8]) -> u32 {
+    provide { Slot } {
+        if Slot.get() == 0 { return 0 }
+        let d = std.hot.box_take<Deck>(Slot.get())
+        defer std.hot.box_put(Slot.get(), move d)
+        d.surface.copy_text(mut out)
+    }
+}
+
+test "Wasm deck keeps frame state and drains commands once" {
+    let json = transfuse.core.encode_snapshot_json(transfuse.core.MockSwarm.new().snapshot())
+    let words = [0u32; 32]
+    let bytes = [0u8; 16]
+    let quads: Vec<ui.engine.QuadInst> = []
+    let tris: Vec<ui.engine.TriInst> = []
+    let icons: Vec<ui.engine.IconRun> = []
+    let runs: Vec<ui.engine.TextRun> = []
+    let strokes: Vec<ui.engine.StrokeInst> = []
+    let clips: Vec<ui.engine.ClipRect> = []
+    let glyphs: Vec<ui.engine.GlyphInst> = []
+    // Calls before `init` find an empty slot, and must not trap on it.
+    assert step(1, 1, 0, 0, 0) == 0 && push_snapshot_json(json) == 0 && !edit(1, ui.web.EDIT_PASTE, "x")
+    assert take_command_json(mut bytes) == 0 && frame_header(mut words) == 0 && text_bytes(mut bytes) == 0
+    assert copy_quads(mut quads.view_of_mut()) == 0 && copy_tris(mut tris.view_of_mut()) == 0
+    assert copy_icons(mut icons.view_of_mut()) == 0 && copy_runs(mut runs.view_of_mut()) == 0
+    assert copy_strokes(mut strokes.view_of_mut()) == 0 && copy_clips(mut clips.view_of_mut()) == 0
+    assert copy_glyphs(mut glyphs.view_of_mut()) == 0
+    // A host that measures nonsense still gets a deck.
+    init(1.0 / 0.0, -5.0)
+    assert step(18446744073709551615, 1, 0, 0, 0) == 1
+    init(1440.0, 900.0)
+    assert push_snapshot_json(b"bad") == 0 && push_snapshot_json([0xffu8, 0xfeu8]) == 0 && push_snapshot_json([]) == 0
+    let swarm = transfuse.core.MockSwarm.new()
+    assert push_snapshot_json(json) == 1
+    let event = transfuse.core.encode_daemon_event_json(.Snapshot { snapshot: swarm.snapshot() })
+    assert push_snapshot_json(event) == 1
+    assert step(1, 1, 0, 0, 0) == 1
+    let h = [0u32; 32]
+    assert frame_header(mut h) == 32 && h[0] == 2 && h[2] > 0 && h[5] > 0 && h[7] > 0
+    // Donor preset in the top bar (shifted left by Settings button). HostEvent positions are sixteenths of a point.
+    assert step(2, 4, 0, 17824, 384) == 1
+    assert step(3, 5, 0, 17824, 384) == 1
+    let buf = [0u8; 256]
+    let required = take_command_json(mut buf[0..1])
+    let n = take_command_json(mut buf)
+    assert required == n && n > 0
+    let cmd = transfuse.core.decode_command_json(std.text.from_utf8_slice(buf[0..n.to_u64()])?)?
+    assert cmd is .SetFlowPreset { preset: .Donor }
+    assert take_command_json(mut buf) == 0
+
+    // Paste through ui.web's revision-checked editor and submit with Enter.
+    assert step(4, 4, 0, 21600, 384) == 1
+    assert step(5, 5, 0, 21600, 384) == 1
+    assert edit(6, ui.web.EDIT_PASTE, transfuse.ui.SAMPLE_MAGNET)
+    assert step(7, 1, 0, 0, 0) == 1
+    assert step(8, 7, 0, 13, 0) == 1
+    let size = take_command_json(mut buf)
+    let add = transfuse.core.decode_command_json(std.text.from_utf8_slice(buf[0..size.to_u64()])?)?
+    assert add is .AddMagnet { uri, .. } && uri == transfuse.ui.SAMPLE_MAGNET
+
+    // A daemon that refuses a command says so in the deck's own footer.
+    assert push_snapshot_json(transfuse.core.encode_daemon_event_json(.CommandError { message: "<b>Command rejected" })) == 1
+    provide { Slot } {
+        let notice = std.hot.with_box_mut<Deck, str>(Slot.get()) { mut d => d.app.state.notice.clone() }
+        assert notice == "<b>Command rejected"
+    }
+    assert push_snapshot_json(transfuse.core.encode_daemon_event_json(.CommandError { message: "" })) == 1
+    assert step(9, 1, 0, 0, 0) == 1
+
+    provide { Slot } {
+        std.hot.box_drop<Deck>(Slot.get())
+        Slot.set(0)
+    }
+    assert step(10, 1, 0, 0, 0) == 0 && push_snapshot_json(json) == 0 && take_command_json(mut buf) == 0
+}
+
+@export("transfuse_wasm_edit")
+pub fn edit(now_ms: u64, command: u32, data: [u8]) -> bool {
+    provide { Slot } {
+        if Slot.get() == 0 { return false }
+        std.hot.with_box_mut<Deck, bool>(Slot.get()) { mut d =>
+            let id = d.header[14].to_u64() | (d.header[15].to_u64() << 32u64)
+            let rev = d.header[22].to_u64() | (d.header[23].to_u64() << 32u64)
+            d.surface.edit_with(mut d.app, id, nanos(now_ms), rev, command,
+                d.header[18], d.header[19], data, draw, update)
+        }
+    }
+}

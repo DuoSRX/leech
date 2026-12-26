@@ -1,11 +1,11 @@
 #!/bin/sh
-# Package, verify, and optionally notarize dist/Leech.app into ZIP, styled Retina DMG, and SHA256SUMS.
+# Package, verify, and optionally notarize dist/Transfuse.app into ZIP, styled Retina DMG, and SHA256SUMS.
 set -eu
 
-APP="${APP:-dist/Leech.app}"
+APP="${APP:-dist/Transfuse.app}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 NOTARIZE="${NOTARIZE:-0}"
-BASE="${BASE:-Leech-macOS-arm64}"
+BASE="${BASE:-Transfuse-macOS-arm64}"
 OUT_DIR="${OUT_DIR:-dist}"
 DMG_BG_2X="${DMG_BG_2X:-resources/dmg-background@2x.png}"
 
@@ -43,17 +43,17 @@ trap 'rm -rf "$tmp"' EXIT
 ditto -c -k --norsrc --noextattr --noacl --keepParent "$APP" "$tmp/$BASE.zip"
 ditto -x -k "$tmp/$BASE.zip" "$tmp/image"
 
-app="$tmp/image/Leech.app"
+app="$tmp/image/Transfuse.app"
 bin="$app/Contents/MacOS"
 src_bin="$APP/Contents/MacOS"
 
 plutil -lint "$app/Contents/Info.plist"
 codesign --verify --deep --strict "$app"
-test "$(lipo -archs "$bin/Leech")" = arm64
-cmp "$src_bin/Leech" "$bin/Leech"
-"$bin/Leech" --help >/dev/null 2>&1
+test "$(lipo -archs "$bin/Transfuse")" = arm64
+cmp "$src_bin/Transfuse" "$bin/Transfuse"
+"$bin/Transfuse" --help >/dev/null 2>&1
 
-# When notarizing, submit the app archive first, staple the ticket onto Leech.app,
+# When notarizing, submit the app archive first, staple the ticket onto Transfuse.app,
 # and rebuild the ZIP so ZIP downloads also carry the stapled ticket.
 if [ "$NOTARIZE" = "1" ]; then
     echo "Submitting $BASE.zip for notarization..."
@@ -75,30 +75,30 @@ if [ -f "$DMG_SETTINGS" ] && [ -f "$DMG_BG_2X" ] && (command -v dmgbuild >/dev/n
     if command -v dmgbuild >/dev/null 2>&1; then
         dmgbuild -s "$DMG_SETTINGS" \
             -D "app=$app" \
-            -D "icon=$app/Contents/Resources/Leech.icns" \
+            -D "icon=$app/Contents/Resources/Transfuse.icns" \
             -D "background=$tmp/background.tiff" \
-            "Leech" "$tmp/$BASE.dmg"
+            "Transfuse" "$tmp/$BASE.dmg"
     else
         uvx --from dmgbuild dmgbuild -s "$DMG_SETTINGS" \
             -D "app=$app" \
-            -D "icon=$app/Contents/Resources/Leech.icns" \
+            -D "icon=$app/Contents/Resources/Transfuse.icns" \
             -D "background=$tmp/background.tiff" \
-            "Leech" "$tmp/$BASE.dmg"
+            "Transfuse" "$tmp/$BASE.dmg"
     fi
 else
     echo "Warning: dmgbuild or background missing; building plain DMG (install with 'pip install dmgbuild')." >&2
     ln -s /Applications "$tmp/image/Applications"
     if diskutil image create from --help >/dev/null 2>&1; then
-        diskutil image create from --format UDZO --volumeName Leech "$tmp/image" "$tmp/$BASE.dmg"
+        diskutil image create from --format UDZO --volumeName Transfuse "$tmp/image" "$tmp/$BASE.dmg"
     else
-        hdiutil create -quiet -srcfolder "$tmp/image" -volname Leech -format UDZO "$tmp/$BASE.dmg"
+        hdiutil create -quiet -srcfolder "$tmp/image" -volname Transfuse -format UDZO "$tmp/$BASE.dmg"
     fi
 fi
 
 if [ "$SIGN_IDENTITY" = "-" ]; then
-    codesign --force --sign - --identifier com.duosrx.leech.disk "$tmp/$BASE.dmg"
+    codesign --force --sign - --identifier com.duosrx.transfuse.disk "$tmp/$BASE.dmg"
 else
-    codesign --force --timestamp --sign "$SIGN_IDENTITY" --identifier com.duosrx.leech.disk "$tmp/$BASE.dmg"
+    codesign --force --timestamp --sign "$SIGN_IDENTITY" --identifier com.duosrx.transfuse.disk "$tmp/$BASE.dmg"
 fi
 codesign --verify --strict "$tmp/$BASE.dmg"
 hdiutil verify -quiet "$tmp/$BASE.dmg"

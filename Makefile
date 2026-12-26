@@ -3,7 +3,7 @@ SIGN_IDENTITY ?= -
 NOTARIZE ?= 0
 APP_VERSION ?=
 APP_BUILD ?=
-APP := dist/Leech.app
+APP := dist/Transfuse.app
 BIN := $(APP)/Contents/MacOS
 SOURCES := $(shell find crates -name '*.blood' -o -name '*.c' -o -name '*.m') workspace.blood package.lock
 
@@ -11,46 +11,46 @@ SOURCES := $(shell find crates -name '*.blood' -o -name '*.c' -o -name '*.m') wo
 all: build
 build: $(APP)/Contents/_CodeSignature/CodeResources
 
-daemon: .build/leech-daemon
+daemon: .build/transfuse-daemon
 
-.build/leech-daemon: $(SOURCES)
+.build/transfuse-daemon: $(SOURCES)
 	mkdir -p .build
-	$(BLOOD) build leech.daemon.main --release -o $@
+	$(BLOOD) build transfuse.daemon.main --release -o $@
 	@touch -c $@
 
-.build/Leech: $(SOURCES)
+.build/Transfuse: $(SOURCES)
 	mkdir -p .build
-	$(BLOOD) build leech.app.main --release -o $@
+	$(BLOOD) build transfuse.app.main --release -o $@
 	@touch -c $@
 
-.build/Leech.icns: resources/icon-1024.png Makefile
-	rm -rf .build/Leech.iconset
-	mkdir -p .build/Leech.iconset
+.build/Transfuse.icns: resources/icon-1024.png Makefile
+	rm -rf .build/Transfuse.iconset
+	mkdir -p .build/Transfuse.iconset
 	@set -e; for n in 16 32 128 256 512; do \
-		sips -z $$n $$n resources/icon-1024.png --out .build/Leech.iconset/icon_$${n}x$${n}.png >/dev/null; \
+		sips -z $$n $$n resources/icon-1024.png --out .build/Transfuse.iconset/icon_$${n}x$${n}.png >/dev/null; \
 		double=$$((n*2)); \
-		sips -z $$double $$double resources/icon-1024.png --out .build/Leech.iconset/icon_$${n}x$${n}@2x.png >/dev/null; \
+		sips -z $$double $$double resources/icon-1024.png --out .build/Transfuse.iconset/icon_$${n}x$${n}@2x.png >/dev/null; \
 	done
-	iconutil -c icns .build/Leech.iconset -o $@
+	iconutil -c icns .build/Transfuse.iconset -o $@
 
 .build/sign-identity: FORCE
 	@mkdir -p .build
 	@printf '%s\n%s\n%s\n' "$(SIGN_IDENTITY)" "$(APP_VERSION)" "$(APP_BUILD)" > "$@.tmp"; \
 	if cmp -s "$@.tmp" "$@"; then rm "$@.tmp"; else mv "$@.tmp" "$@"; fi
 
-$(APP)/Contents/_CodeSignature/CodeResources: .build/Leech .build/Leech.icns resources/Info.plist web/index.html web/deck.js Makefile .build/sign-identity
-	@set -eu; mkdir -p "$(dir $(APP))"; stage=$$(mktemp -d "$(dir $(APP)).leech.XXXXXX"); \
+$(APP)/Contents/_CodeSignature/CodeResources: .build/Transfuse .build/Transfuse.icns resources/Info.plist web/index.html web/deck.js Makefile .build/sign-identity
+	@set -eu; mkdir -p "$(dir $(APP))"; stage=$$(mktemp -d "$(dir $(APP)).transfuse.XXXXXX"); \
 	trap 'rm -rf "$$stage"' EXIT; \
-	app="$$stage/Leech.app"; bin="$$app/Contents/MacOS"; \
+	app="$$stage/Transfuse.app"; bin="$$app/Contents/MacOS"; \
 	mkdir -p "$$bin" "$$app/Contents/Resources/web"; \
 	cp resources/Info.plist "$$app/Contents/Info.plist"; \
 	if test -n "$(APP_VERSION)"; then /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $(APP_VERSION)" "$$app/Contents/Info.plist"; fi; \
 	if test -n "$(APP_BUILD)"; then /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(APP_BUILD)" "$$app/Contents/Info.plist"; fi; \
 	plutil -lint "$$app/Contents/Info.plist"; \
-	cp .build/Leech.icns "$$app/Contents/Resources/Leech.icns"; \
+	cp .build/Transfuse.icns "$$app/Contents/Resources/Transfuse.icns"; \
 	cp web/index.html web/deck.js "$$app/Contents/Resources/web/"; \
-	if test -f web/leech.wasm; then cp web/leech.wasm "$$app/Contents/Resources/web/"; fi; \
-	install -m 755 .build/Leech "$$bin/Leech"; \
+	if test -f web/transfuse.wasm; then cp web/transfuse.wasm "$$app/Contents/Resources/web/"; fi; \
+	install -m 755 .build/Transfuse "$$bin/Transfuse"; \
 	if test "$(SIGN_IDENTITY)" = "-"; then \
 		codesign --force --sign - "$$app"; \
 	else \
@@ -79,7 +79,7 @@ check:
 	$(BLOOD) check
 
 lint: check
-	$(BLOOD) lint crates/leech_core crates/leech_proto crates/leech_engine crates/leech_ui crates/leech_preview crates/leech_app crates/leech_wasm crates/leech_daemon
+	$(BLOOD) lint crates/transfuse_core crates/transfuse_proto crates/transfuse_engine crates/transfuse_ui crates/transfuse_preview crates/transfuse_app crates/transfuse_wasm crates/transfuse_daemon
 
 test: check
 	$(BLOOD) test --release
@@ -87,18 +87,18 @@ test: check
 verify-offline: lint
 	$(BLOOD) test
 	$(BLOOD) test --release
-	$(BLOOD) test --release --asan crates/leech_engine crates/leech_app
+	$(BLOOD) test --release --asan crates/transfuse_engine crates/transfuse_app
 
-media: .build/Leech
+media: .build/Transfuse
 	@command -v ffmpeg >/dev/null || { echo "Install FFmpeg to encode docs media."; exit 1; }
 	@set -eu; frames=$$(mktemp -d .build/demo-frames.XXXXXX); \
 	trap 'rm -rf "$$frames"' EXIT; \
-	.build/Leech --record-demo "$$frames" --width 1440 --height 900 --scale 1; \
+	.build/Transfuse --record-demo "$$frames" --width 1440 --height 900 --scale 1; \
 	ffmpeg -nostdin -v error -y -framerate 24 -i "$$frames/frame-%03d.png" \
 		-an -c:v libx264 -pix_fmt yuv420p -crf 20 -movflags +faststart \
-		-metadata title="Leech — BitTorrent client & Wasm seedbox deck in Blood" docs/leech-demo.mp4; \
-	ffmpeg -nostdin -v error -y -i docs/leech-demo.mp4 -an \
+		-metadata title="Transfuse — BitTorrent client & Wasm seedbox deck in Blood" docs/transfuse-demo.mp4; \
+	ffmpeg -nostdin -v error -y -i docs/transfuse-demo.mp4 -an \
 		-vf 'fps=12,scale=1024:640:flags=lanczos' -c:v libwebp -loop 0 -lossless 0 -q:v 62 -compression_level 6 docs/preview.webp
 
 clean:
-	rm -rf .build dist/Leech.app dist/Leech-macOS-arm64.zip dist/Leech-macOS-arm64.dmg dist/SHA256SUMS
+	rm -rf .build dist/Transfuse.app dist/Transfuse-macOS-arm64.zip dist/Transfuse-macOS-arm64.dmg dist/SHA256SUMS

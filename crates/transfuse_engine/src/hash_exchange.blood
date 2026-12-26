@@ -1,0 +1,126 @@
+namespace transfuse.engine
+
+@derive(Copy, Eq)
+priv struct HashRange {
+    root: [u8; 32]
+    base: u32
+    index: u32
+    length: u32
+    proof: u32
+}
+
+priv fn hash_reply(r: HashRange, move hashes: Vec<[u8; 32]>) -> transfuse.proto.WireMessage {
+    .Hashes { pieces_root: r.root, base_layer: r.base, index: r.index, length: r.length,
+        proof_layers: r.proof, hashes: move hashes }
+}
+
+priv fn hash_reject(r: HashRange) -> transfuse.proto.WireMessage {
+    .HashReject { pieces_root: r.root, base_layer: r.base, index: r.index, length: r.length, proof_layers: r.proof }
+}
+
+@derive(Copy)
+priv struct HashFlight {
+    range: HashRange
+    peer: u32
+    at: u64
+}
+
+@derive(Copy)
+priv struct LayerFile {
+    root: [u8; 32]
+    length: u64
+    count: u32
+}
+
+// Work on one distinct root at a time, in bencode key order. Chunks of
+// that file can arrive in any order. Keep their proofs until the layer is
+// complete so a saved session can independently authenticate each chunk.
+priv struct LayerFetch {
+    files: Vec<LayerFile> = []
+    chunks: Vec<Vec<[u8; 32]>> = []
+    received: u64 = 0
+    next: u64 = 0
+    flights: Vec<HashFlight> = []
+}
+
+priv fn new_layer_fetch(meta: transfuse.proto.Metainfo) -> LayerFetch fails { EngineError } {
+    let fetch = LayerFetch {}
+    if !(meta.info_hash is .V2 { .. }) { return fetch }
+    let files = Vec.new<LayerFile>()
+    for f in meta.files {
+        if f.length <= meta.piece_length.to_u64() { continue }
+        if f.index.to_u64() >= meta.file_roots.len() { fail .Protocol }
+        let .Some(root) = meta.file_roots[f.index.to_u64()] else { fail .Protocol }
+        if transfuse.proto.find_piece_layer(meta.piece_layers, root).is_some() { continue }
+        files.push(LayerFile { root: root, length: f.length,
+            count: transfuse.proto.piece_layer_count(f.length, meta.piece_length) })
+    }
+    files.sort_by { a, b => std.bytes.cmp(b.root, a.root) }
+    for file in files {
+        let n = fetch.files.len()
+        if n > 0 && fetch.files[n - 1].root == file.root {
+            if fetch.files[n - 1].count != file.count { fail .Protocol }
+            continue
+        }
+        fetch.files.push(file)
+    }
+    // Completed layers form a sorted prefix of the saved magnet.
+    if !fetch.files.is_empty() && !meta.piece_layers.is_empty() &&
+        std.bytes.cmp(meta.piece_layers[meta.piece_layers.len() - 1].root,
+            fetch.files[fetch.files.len() - 1].root) != .Less { fail .Protocol }
+    fetch.begin_file()
+    fetch
+}
+
+priv fn LayerFetch.begin_file(mut f: LayerFetch) {
+    f.next = 0
+    f.received = 0
+    if f.files.is_empty() { return }
+    let file = f.files[f.files.len() - 1]
+    f.chunks = Vec.filled((file.count.to_u64() + 511) / 512, Vec.new<[u8; 32]>())
+}
+
+priv fn hash_range(f: LayerFetch, size: u32, slot: u64) -> Option<HashRange> {
+    if slot >= f.chunks.len() || f.files.is_empty() { return .None }
+    let file = f.files[f.files.len() - 1]
+    let .Some(base) = transfuse.proto.piece_layer_index(size) else { return .None }
+    let index = (slot * 512).to_u32()
+    let length = 2u32
+    while length < 512 && length < file.count - index { length *= 2 }
+    .Some(HashRange { root: file.root, base: base, index: index, length: length,
+        proof: transfuse.proto.piece_proof_layers(file.count) })
+}
+
+priv fn release_hash_request(mut f: LayerFetch, peer: u32) {
+    for a in f.flights {
+        if a.peer == peer { f.next = smaller(f.next, a.range.index.to_u64() / 512) }
+    }
+    f.flights.retain { a => a.peer != peer }
+}
+
+// The same validation is used for network and fast-resume data.
+priv fn accept_hashes(mut d: DiskRing, r: HashRange, hashes: Vec<[u8; 32]>) fails { EngineError } {
+    let slot = r.index.to_u64() / 512
+    let size = d.meta.piece_length
+    if hash_range(d.fetch, size, slot) != .Some(r) || !d.fetch.chunks[slot].is_empty() { fail .Protocol }
+    let file = d.fetch.files[d.fetch.files.len() - 1]
+    let .Some(verified) = transfuse.proto.verify_piece_layer_response(r.root, file.length, size,
+        r.base, r.index, r.length, r.proof, hashes) else { fail .Corrupt }
+    d.fetch.received += 1
+    if d.fetch.received < d.fetch.chunks.len() {
+        d.fetch.chunks[slot] = hashes.clone()
+        return
+    }
+    d.fetch.chunks[slot] = move verified
+    let pieces = Vec.with_capacity<[u8; 32]>(file.count.to_u64())
+    let chunks = move d.fetch.chunks
+    d.fetch.chunks = []
+    for chunk in move chunks {
+        chunk.truncate(smaller(chunk.len(), smaller(512, file.count.to_u64() - pieces.len())))
+        pieces.append_move(move chunk)
+    }
+    let .Some(layer) = transfuse.proto.PieceLayer.checked(file.root, move pieces, size) else { fail .Corrupt }
+    d.meta.piece_layers.push(move layer)
+    let _ = d.fetch.files.pop() ?? fail EngineError.Protocol
+    d.fetch.begin_file()
+}

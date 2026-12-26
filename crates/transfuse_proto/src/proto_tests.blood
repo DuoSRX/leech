@@ -1,0 +1,525 @@
+namespace transfuse.proto
+
+test "bencode canonical round trip and info span" {
+    let raw = b"d4:infod1:ali-9223372036854775808e0:eee"
+    let v = bdecode(raw)?
+    assert bencode(v)? == copy_bytes(raw)
+    assert extract_info_span(raw)? == (7u64, raw.len() - 1)
+}
+
+priv fn malformed(raw: [u8]) -> bool {
+    let _ = bdecode(raw) ?? return true
+    false
+}
+
+test "reject noncanonical scalars keys depth and trailing bytes" {
+    for s in ["", "i-0e", "i+2e", "ie", "i03e", "i-02e", "i9223372036854775808e",
+        "i-9223372036854775809e", "01:a", "9:ab", "0:x", "d1:bi0e1:ai0ee", "d1:a0:1:a0:e", "di0e0:e", "l"] {
+        assert malformed(std.bytes.of_str(s))
+    }
+    let data = Vec.filled(64u64, 108u8)
+    for _ in 0u64..64u64 { data.push('e') }
+    assert !malformed(data)
+    data.push('e')
+    data[64] = 'l'
+    data.push('e')
+    assert malformed(data)
+}
+
+test "property canonical dictionaries sort binary keys and reject truncation" {
+    verify.property(seed: 11, trials: 160) { mut t =>
+        let value = t.uint_span(0, 999999).to_i64() - 500000
+        let bytes = Vec.filled(t.uint_span(0, 128), t.uint_span(0, 255).to_u8())
+        let dict = BVal.Dict([([255u8], .List([.Int(value)])), ([0u8], .Bytes(move bytes))])
+        let raw = bencode(dict) ?? return false
+        let decoded = bdecode(raw) ?? return false
+        let again = bencode(decoded) ?? return false
+        again == raw && raw[3] == 0 && malformed(raw.view_of()[0..raw.len() - 1])
+    }
+}
+
+test "v1 single and multi file metadata and exact raw hash" {
+    let info = b"d6:lengthi5e4:name1:x12:piece lengthi5e6:pieces20:12345678901234567890e"
+    let doc = copy_bytes(b"d8:announce3:url4:info")
+    doc.push_bytes(info)
+    doc.push_bytes(b"8:url-listl1:a1:bee")
+    let meta = parse_torrent(doc)?
+    assert meta.info_hash == transfuse.core.InfoHash.V1 { bytes: std.crypto.sha1(info) }
+    assert meta.files[0].length == 5 && meta.pieces.len() == 1
+    assert meta.trackers[0].urls[0] == "url" && meta.web_seeds.len() == 2
+    let multi = parse_torrent(b"d4:infod5:filesld6:lengthi3e4:pathl1:aeed6:lengthi2e4:pathl1:b1:ceee4:name1:x12:piece lengthi5e6:pieces20:12345678901234567890ee")?
+    assert multi.files[1].path == "b/c" && multi.files[1].offset == 3
+}
+
+priv fn v2_doc(hybrid: bool) -> Vec<u8> {
+    let root = std.enc.hex_decode_vec("dcdfa5bb8d91b7eb7a69fb556bba6770d3456cbd61ab52f172cb9421a442be79") ?? return []
+    let raw = copy_bytes(b"d4:infod9:file treed1:xd0:d6:lengthi16385e11:pieces root32:")
+    raw.push_bytes(root)
+    raw.push_bytes(b"eee")
+    if hybrid { raw.push_bytes(b"6:lengthi16385e") }
+    raw.push_bytes(b"12:meta versioni2e4:name1:x12:piece lengthi16384e")
+    if hybrid { raw.push_bytes(b"6:pieces40:0123456789012345678901234567890123456789") }
+    raw.push_bytes(b"e12:piece layersd32:")
+    raw.push_bytes(root)
+    raw.push_bytes(b"64:")
+    raw.push_bytes(std.crypto.sha256(Vec.filled(16384u64, 97u8)))
+    raw.push_bytes(std.crypto.sha256(b"a"))
+    raw.push_bytes(b"ee")
+    raw
+}
+
+priv fn invalid_torrent(data: [u8]) -> bool {
+    let _ = parse_torrent(data) ?? return true
+    false
+}
+
+test "BEP 52 pure and hybrid layers and tamper detection" {
+    for hybrid in [false, true] {
+        let raw = v2_doc(hybrid)
+        let meta = parse_torrent(raw)?
+        let (lo, hi) = extract_info_span(raw)?
+        assert meta.info_hash.v2_bytes() == .Some(std.crypto.sha256(raw.view_of()[lo..hi]))
+        assert meta.info_hash.v1_bytes().is_some() == hybrid
+        if hybrid { assert meta.info_hash.announce_hash() == std.crypto.sha1(raw.view_of()[lo..hi]) }
+        assert meta.file_roots[0] == .Some(meta.piece_layers[0].root)
+        assert meta.piece_layers[0].hashes.len() == 2
+        raw[raw.len() - 3] = 0
+        assert invalid_torrent(raw)
+    }
+    assert invalid_torrent(b"d4:infod6:lengthi5e4:name1:x12:piece lengthi5e6:pieces0:ee")
+    assert invalid_torrent(b"d4:infod6:lengthi0e4:name2:..12:piece lengthi1e6:pieces0:ee")
+}
+
+test "magnet hex base32 btmh and form parameters" {
+    let m = parse_magnet("magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=A+B%2BC%20D&tr=https%3A%2F%2Fa&tr=b&ws=c&so=0,3-5&xl=12345")?
+    assert m.info_hash.to_hex() == "0123456789abcdef0123456789abcdef01234567"
+    assert m.display_name == .Some("A B+C D")
+    assert m.trackers[0] == "https://a" && m.trackers[1] == "b" && m.web_seeds[0] == "c"
+    assert m.selected_files.len() == 4 && m.selected_files[2] == 4
+    assert m.exact_length == .Some(12345)
+    let hybrid = parse_magnet("magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&xt=urn%3Abtmh%3A1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+    assert hybrid.info_hash == transfuse.core.InfoHash.Hybrid { v1: [0u8; 20], v2: [170u8; 32] }
+    let v2 = parse_magnet("magnet:?xt=urn:btmh:1220bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
+    assert v2.info_hash == transfuse.core.InfoHash.V2 { bytes: [187u8; 32] }
+}
+
+test "SHA1 and SHA256 Merkle short block and zero padding vectors" {
+    let h = transfuse.core.InfoHash.from_hex("a9993e364706816aba3e25717850c26c9cd0d89d")?
+    assert verify_piece_v1(b"abc", h.announce_hash())
+    assert !verify_piece_v1(b"abd", h.announce_hash())
+    let bytes = Vec.filled(32769u64, 97u8)
+    let root = compute_merkle_root_v2(bytes, 65536)
+    assert std.enc.hex_32(root) == "7e9d905ded0e5ffe35d91855cc97fb7da71cecf51850046a8f8c2076d3fbdf23"
+    assert verify_piece_v2(bytes, 65536, root)
+    assert !verify_piece_v2(bytes, 32768, root)
+    assert std.enc.hex_32(compute_merkle_root_v2(b"a", 32768)) == "f73902761f5d940342851b717c1d23bc1f78b1e93d554db2b55b0ef4a045de8f"
+}
+
+test "packed bits spare bits availability and strip" {
+    let b = Bitfield.from_wire([129u8, 128u8], 9)?
+    assert b.count_have() == 3 && b.has(0) && b.has(7) && b.has(8)
+    b.clear(8)
+    b.clear(8)
+    b.set(0)
+    let a = Availability.new(9)
+    a.add_bitfield(b)
+    a.on_have(0)
+    a.remove_bitfield(b)
+    assert a.rarity(0) == 1 && a.rarity(7) == 0
+    assert b.to_wire()[1] == 0 && !b.is_complete()
+    let bad = Bitfield.from_wire([1u8], 7) ?? Bitfield.new(0)
+    assert bad.piece_count() == 0
+    let strip = rollup_micro_strip([4u8, 1u8])
+    assert strip.len() == 64 && strip[0] == 255 && strip[63] == 95
+}
+
+test "handshake extension bits and compact peers" {
+    let h = Handshake.new([4u8; 20], transfuse.core.PeerId.generate([5u8; 12]),
+        Extensions { extended: true, fast: true, dht: true })
+    let raw = encode_handshake(h)
+    assert raw.len() == 68 && raw[25] == 16 && raw[27] == 5
+    let decoded = decode_handshake(raw)?
+    assert decoded == h && decoded.extended() && decoded.fast() && decoded.dht()
+    raw[0] = 20
+    let bad = try {
+        let _ = decode_handshake(raw)?
+        false
+    } catch { ProtoError.Handshake => true, other => fail other }
+    assert bad
+    let four = decode_compact_peers([127u8, 0, 0, 1, 0x1a, 0xe1], false)?
+    assert four[0].addr == std.sys.SocketAddr.localhost(6881)
+    let six = [0u8; 18]
+    six[15] = 1
+    six[17] = 80
+    assert decode_compact_peers(six, true)?[0].addr == std.sys.SocketAddr.localhost_v6(80)
+    let truncated = try {
+        let _ = decode_compact_peers([1u8], false)?
+        false
+    } catch { ProtoError.Compact => true, other => fail other }
+    assert truncated
+}
+
+test "all peer messages survive arbitrary chunk sizes" {
+    let block = transfuse.core.BlockSpec { piece: 3, offset: 16384, length: 42 }
+    let msgs: Vec<WireMessage> = [
+        .KeepAlive, .Choke, .Unchoke, .Interested, .NotInterested, .Have(0x01020304),
+        .Bitfield([255, 128]), .Request(block), .Piece { piece: 3, offset: 16384, data: Vec.filled(42u64, 7u8) },
+        .Cancel(block), .Port(6881), .Extended { ext_id: 4, payload: [0, 1, 2] }, .KeepAlive,
+    ]
+    let bytes = Vec.new<u8>()
+    for msg in msgs { bytes.push_bytes(encode_message(msg)?) }
+    verify.property(seed: 13, trials: 64) { mut t =>
+        let d = FrameDecoder.new()
+        let got = Vec.new<WireMessage>()
+        let pos = 0u64
+        while pos < bytes.len() {
+            let end = pos + t.uint_span(1, 64)
+            if end > bytes.len() { end = bytes.len() }
+            let batch = d.feed(bytes.view_of()[pos..end]) ?? return false
+            got.append_move(move batch)
+            pos = end
+        }
+        d.finish() ?? return false
+        got == msgs
+    }
+}
+
+priv fn bad_frame(raw: [u8]) -> bool {
+    let d = FrameDecoder.new()
+    let _ = d.feed(raw) ?? return true
+    d.finish() ?? return true
+    false
+}
+
+test "peer frame limits and short fixed messages" {
+    assert bad_frame([255u8, 255, 255, 255])
+    assert bad_frame([0u8, 2, 0, 10, 7])
+    assert bad_frame([0u8, 0, 0, 1, 4])
+    assert bad_frame([0u8, 0, 0, 1, 20])
+    assert bad_frame([0u8, 0, 0, 5, 4, 0])
+    let req = encode_message(.Request(transfuse.core.BlockSpec { piece: 0, offset: 0, length: transfuse.core.MAX_BLOCK_LEN }))?
+    req[16] = 1
+    assert bad_frame(req)
+}
+
+priv fn sample_file(length: u64) -> transfuse.core.FileMeta {
+    transfuse.core.FileMeta { index: 0, path: "demo", offset: 0, length: length }
+}
+
+priv fn full(n: u32) -> Bitfield {
+    let b = Bitfield.new(n)
+    for i in 0u32..n { b.set(i) }
+    b
+}
+
+test "property rarest eligible piece and sequential boundaries" {
+    verify.property(seed: 17, trials: 128) { mut t =>
+        let picker = Picker.new([sample_file(8)], 1) ?? return false
+        let rare = t.uint_span(1, 6).to_u32()
+        let available = Availability.new(8)
+        let bits = full(8)
+        bits.clear(rare)
+        available.add_bitfield(bits)
+        bits.set(rare)
+        available.add_bitfield(bits)
+        let have = Bitfield.new(8)
+        let .Some(b) = picker.pick(1, have, bits, available, .RarestFirst) else { return false }
+        if b.piece != rare { return false }
+        picker.release_all()
+        let seq = PickMode.Sequential { playhead_piece: rare, lookahead: 2 }
+        for expected in [0u32, 7u32, rare] {
+            let .Some(next) = picker.pick(1, have, bits, available, seq) else { return false }
+            if next.piece != expected { return false }
+            have.set(next.piece)
+        }
+        true
+    }
+}
+
+test "file priorities shared pieces and reservation cancellation" {
+    let files = [sample_file(3), transfuse.core.FileMeta { index: 1, path: "x", offset: 3, length: 3 }]
+    let s = TorrentSm.new(files, 2)?
+    assert s.connect(1, full(3))
+    assert s.request(1).is_none()
+    s.set_peer_choking(1, false)
+    let _ = s.set_file_priority(1, .High)
+    let .Some(b) = s.request(1) else {
+        assert false
+        return
+    }
+    assert b.piece == 1
+    assert s.set_file_priority(1, .Skip).is_empty()
+    assert s.set_file_priority(0, .Skip).len() == 1
+    assert s.request(1).is_none() && !s.peers()[0].am_interested
+    let _ = s.set_file_priority(1, .Immediate)
+    assert s.request(1).is_some()
+}
+
+test "endgame duplicates cancel once and partial blocks survive pause" {
+    let s = TorrentSm.new([sample_file(16385)], 16385)?
+    for id in 0u32..2u32 {
+        assert s.connect(id, full(1))
+        s.set_peer_choking(id, false)
+    }
+    let .Some(first) = s.request(0) else {
+        assert false
+        return
+    }
+    let .Some(last) = s.request(0) else {
+        assert false
+        return
+    }
+    assert first.length == 16384 && last.length == 1
+    assert s.request(1).is_none()
+    s.set_mode(.Endgame)
+    assert s.request(1) == .Some(first)
+    assert s.request(1) == .Some(last)
+    assert s.request(1).is_none()
+    let .Some(cancels) = s.receive(1, last) else {
+        assert false
+        return
+    }
+    assert cancels.len() == 1 && cancels[0].peer == 0 && cancels[0].block == last
+    assert s.receive(0, last).is_none()
+    s.pause()
+    assert s.in_flight().len() == 0 && s.request(1).is_none()
+    s.resume()
+    assert s.request(1) == .Some(first)
+    assert s.receive(1, first).is_some()
+    assert s.states()[0] == .Downloaded && s.begin_verification(0)
+    s.finish_verification(0, false)
+    assert s.states()[0] == .Corrupt
+    s.disconnect(1)
+    assert s.request(0) == .Some(first)
+    assert s.receive(0, first).is_some()
+    assert s.request(0) == .Some(last)
+    assert s.receive(0, last).is_some() && s.begin_verification(0)
+    s.finish_verification(0, true)
+    s.pause()
+    s.resume()
+    assert s.have().is_complete() && s.request(0).is_none()
+}
+
+test "tit for tat and rotating optimistic upload" {
+    let s = TorrentSm.new([sample_file(1)], 1)?
+    for id in 0u32..3u32 {
+        assert s.connect(id, Bitfield.new(1))
+        s.set_peer_interested(id, true)
+    }
+    s.on_have(2, 0)
+    s.on_have(2, 0)
+    assert s.rarity(0) == 1
+    s.set_peer_choking(2, false)
+    let .Some(b) = s.request(2) else {
+        assert false
+        return
+    }
+    assert s.receive(2, b).is_some()
+    s.recompute_choking(2)
+    assert !s.peers()[2].am_choking && !s.peers()[0].am_choking && s.peers()[1].am_choking
+    s.record_upload(0, 42)
+    s.record_upload(1, 42)
+    assert s.peers()[0].uploaded == 42 && s.peers()[1].uploaded == 0
+    s.recompute_choking(1)
+    assert !s.peers()[1].am_choking && s.peers()[0].am_choking
+}
+
+// Explore the real transition functions. One corruption per trace bounds
+// byte counters while leaving disconnects, retries and duplicates unbounded.
+@derive(Eq, Hash)
+priv struct Scenario {
+    sm: TorrentSm
+    corrupted: bool = false
+    accepted: u8 = 0
+    invalid: bool = false
+}
+
+@derive(Copy)
+priv struct SwarmModel {}
+
+@derive(Copy)
+priv enum Event {
+    Pause
+    Resume
+    Disconnect
+    Reconnect
+    Choke(u32)
+    Unchoke(u32)
+    Request(u32)
+    Arrive(u32, u32)
+    Begin
+    Valid
+    Corrupt
+}
+
+priv fn model_block(offset: u32) -> transfuse.core.BlockSpec {
+    transfuse.core.BlockSpec { piece: 0, offset: offset, length: if offset == 0 { 16384 } else { 1 } }
+}
+
+impl verify.Model<Scenario, Event> for SwarmModel {
+    fn init(_m: SwarmModel, mut out: Vec<Scenario>) {
+        let s = TorrentSm.new([sample_file(16385)], 16385) ?? return
+        s.set_mode(.Endgame)
+        let _ = s.connect(0, full(1))
+        let _ = s.connect(1, full(1))
+        out.push(Scenario { sm: move s })
+    }
+
+    fn actions(_m: SwarmModel, s: Scenario, mut out: Vec<Event>) {
+        out.push(if s.sm.is_paused() { Event.Resume } else { Event.Pause })
+        out.push(if s.sm.peers().len() == 2 { Event.Disconnect } else { Event.Reconnect })
+        for p in s.sm.peers() {
+            out.push(if p.peer_choking { Event.Unchoke(p.id) } else { Event.Choke(p.id) })
+            out.push(.Request(p.id))
+            out.push(.Arrive(p.id, 0))
+            out.push(.Arrive(p.id, 16384))
+        }
+        out.push(.Begin)
+        out.push(.Valid)
+        if !s.corrupted { out.push(.Corrupt) }
+    }
+
+    fn step(_m: SwarmModel, s: Scenario, a: Event) -> Option<Scenario> {
+        let next = s.clone()
+        match a {
+            .Pause => next.sm.pause(),
+            .Resume => next.sm.resume(),
+            .Disconnect => next.sm.disconnect(1),
+            .Reconnect => { let _ = next.sm.connect(1, full(1)) },
+            .Choke(peer) => next.sm.set_peer_choking(peer, true),
+            .Unchoke(peer) => next.sm.set_peer_choking(peer, false),
+            .Request(peer) => { let _ = next.sm.request(peer) },
+            .Arrive(peer, offset) => {
+                let b = model_block(offset)
+                let reserved = false
+                for r in s.sm.in_flight() {
+                    if r.peer == peer && r.block == b { reserved = true }
+                }
+                let received = next.sm.receive(peer, b).is_some()
+                if received != reserved { next.invalid = true }
+                if received {
+                    let bit = if offset == 0 { 1u8 } else { 2u8 }
+                    if (next.accepted & bit) != 0 { next.invalid = true }
+                    next.accepted = next.accepted | bit
+                }
+            },
+            .Begin => { let _ = next.sm.begin_verification(0) },
+            .Valid => next.sm.finish_verification(0, true),
+            .Corrupt => {
+                if next.sm.states()[0] == .Verifying {
+                    next.corrupted = true
+                    next.accepted = 0
+                }
+                next.sm.finish_verification(0, false)
+            },
+        }
+        if s.sm.have().has(0) && !next.sm.have().has(0) { next.invalid = true }
+        .Some(move next)
+    }
+
+    fn check(_m: SwarmModel, s: Scenario, mut broken: Vec<verify.FailureId>) {
+        if !consistent(s) { broken.push(verify.FailureId.invariant("session", .Custom("piece or reservation invariant"))) }
+    }
+}
+
+priv fn consistent(s: Scenario) -> bool {
+    let state = s.sm.states()[0]
+    if s.invalid || s.sm.have().has(0) != (state == .Verified) { return false }
+    let complete = state is .Downloaded | .Verifying | .Verified
+    if complete != (s.accepted == 3) { return false }
+    if s.sm.rarity(0).to_u64() != s.sm.peers().len() { return false }
+    if (state == .Requested) != (s.sm.in_flight().len() != 0) { return false }
+    for p in s.sm.peers() {
+        if s.sm.is_paused() && (!p.am_choking || p.am_interested) { return false }
+    }
+    for r in s.sm.in_flight() {
+        if s.sm.is_paused() || r.peer.to_u64() >= s.sm.peers().len() { return false }
+        let peer = s.sm.peers()[r.peer.to_u64()]
+        if peer.peer_choking || !peer.am_interested || !peer.have.has(r.block.piece) { return false }
+        let count = 0u32
+        for other in s.sm.in_flight() {
+            if other == r { count += 1 }
+        }
+        if count != 1 { return false }
+    }
+    // From every corrupt state a surviving, unchoked peer can supply
+    // both blocks again, even if the other peer disappears.
+    if state == .Corrupt {
+        let probe = s.sm.clone()
+        probe.disconnect(1)
+        probe.resume()
+        probe.set_peer_choking(0, false)
+        for offset in [0u32, 16384u32] {
+            let b = model_block(offset)
+            if probe.request(0) != .Some(b) || probe.receive(0, b).is_none() { return false }
+        }
+        if !probe.begin_verification(0) { return false }
+        probe.finish_verification(0, true)
+        if !probe.have().is_complete() { return false }
+    }
+    true
+}
+
+test "exhaustive torrent session pause choke disconnect duplicate and corrupt retry" {
+    let graph = verify.spec<SwarmModel, Scenario, Event>(SwarmModel {}).explore(verify.ExploreOptions { max_states: .Some(20000) })
+    assert graph.is_exhausted()
+    assert graph.states_len() > 100
+    let recovered = false
+    for i in 0u64..graph.states_len() {
+        if graph.get_cloned(i) is .Some(s) && s.corrupted && s.sm.have().is_complete() {
+            recovered = true
+            break
+        }
+    }
+    assert recovered
+}
+
+test "property endgame never duplicates on a single peer and cancels every loser" {
+    verify.property(seed: 19, trials: 100) { mut t =>
+        let count = t.uint_span(2, 12).to_u32()
+        let winner = t.uint_span(0, count.to_u64() - 1).to_u32()
+        let size = t.uint_span(1, 16384).to_u32()
+        let s = TorrentSm.new([sample_file(size.to_u64())], size) ?? return false
+        s.set_mode(.Endgame)
+        let b = transfuse.core.BlockSpec { piece: 0, offset: 0, length: size }
+        for peer in 0u32..count {
+            if !s.connect(peer, full(1)) { return false }
+            s.set_peer_choking(peer, false)
+            if s.request(peer) != .Some(b) || s.request(peer).is_some() { return false }
+        }
+        let .Some(cancel) = s.receive(winner, b) else { return false }
+        if cancel.len() + 1 != count.to_u64() || s.in_flight().len() != 0 { return false }
+        for peer in 0u32..count {
+            if cancel.contains(Reservation { peer: peer, block: b }) != (peer != winner) { return false }
+            if s.receive(peer, b).is_some() { return false }
+        }
+        s.states()[0] == .Downloaded
+    }
+}
+
+priv fn invalid_magnet(uri: str) -> bool {
+    let _ = parse_magnet(uri) ?? return true
+    false
+}
+
+test "reject malformed magnet digests escapes and selected file ranges" {
+    for uri in ["magnet:?dn=nohash", "magnet:?xt=urn:btih:1234", "magnet:?xt=urn:btmh:1220ff",
+        "magnet:?xt=urn:btih:00000000000000000000000000000000",
+        "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&dn=%ZZ",
+        "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&so=3-1",
+        "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&so=0-4294967295",
+        "magnet:?xt=urn:btih:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&xl=18446744073709551616"] {
+        assert invalid_magnet(uri)
+    }
+}
+
+test "v2 nested files start on piece boundaries and retain short final blocks" {
+    let raw = b"d4:infod9:file treed1:ad0:d6:lengthi3e11:pieces root32:01234567890123456789012345678901ee1:bd1:cd0:d6:lengthi7e11:pieces root32:01234567890123456789012345678901eeee12:meta versioni2e4:name1:x12:piece lengthi16384ee12:piece layersdee"
+    let meta = parse_torrent(raw)?
+    assert meta.files[1].path == "b/c" && meta.files[1].offset == 16384
+    let s = TorrentSm.new(meta.files, meta.piece_length)?
+    assert s.connect(1, full(2))
+    s.set_peer_choking(1, false)
+    assert s.request(1) == .Some(transfuse.core.BlockSpec { piece: 0, offset: 0, length: 3 })
+    assert s.request(1) == .Some(transfuse.core.BlockSpec { piece: 1, offset: 0, length: 7 })
+}

@@ -1,0 +1,152 @@
+namespace transfuse.proto
+
+@derive(Copy, Eq)
+pub enum ProtoError {
+    Bencode { at: u64 }
+    Depth
+    Metadata
+    Magnet
+    Bitfield
+    Handshake
+    Frame
+    Compact
+}
+
+@derive(Eq)
+pub enum BVal {
+    Int(i64)
+    Bytes(Vec<u8>)
+    List(Vec<BVal>)
+    Dict(Vec<(Vec<u8>, BVal)>)
+}
+
+priv fn copy_bytes(raw: [u8]) -> Vec<u8> {
+    let v = Vec.with_capacity<u8>(raw.len())
+    v.push_bytes(raw)
+    v
+}
+
+@derive(Copy)
+priv struct Cursor {
+    pos: u64 = 0
+    info: Option<(u64, u64)> = .None
+}
+
+priv fn decimal(raw: [u8], mut c: Cursor, delimiter: u8, signed: bool) -> i64 fails { ProtoError } {
+    let start = c.pos
+    if signed && c.pos < raw.len() && raw[c.pos] == '-' { c.pos += 1 }
+    let digits = c.pos
+    while c.pos < raw.len() && raw[c.pos] >= '0' && raw[c.pos] <= '9' {
+        c.pos += 1
+    }
+    if c.pos == digits || c.pos == raw.len() || raw[c.pos] != delimiter ||
+        (raw[digits] == '0' && c.pos - start != 1) {
+        fail .Bencode { at: start }
+    }
+    let n = std.num.parse_i64_bytes(raw[start..c.pos]) ?? fail ProtoError.Bencode { at: start }
+    c.pos += 1
+    n
+}
+
+priv fn read_string(raw: [u8], mut c: Cursor) -> Vec<u8> fails { ProtoError } {
+    let n = decimal(raw, mut c, ':', false)?.to_u64()
+    if n > raw.len() - c.pos { fail .Bencode { at: c.pos } }
+    let start = c.pos
+    c.pos += n
+    copy_bytes(raw[start..c.pos])
+}
+
+priv fn read_value(raw: [u8], mut c: Cursor, depth: u32) -> BVal fails { ProtoError } {
+    if c.pos >= raw.len() { fail .Bencode { at: c.pos } }
+    let tag = raw[c.pos]
+    if tag == 'i' {
+        c.pos += 1
+        return .Int(decimal(raw, mut c, 'e', true)?)
+    }
+    if tag != 'l' && tag != 'd' { return .Bytes(read_string(raw, mut c)?) }
+    if depth >= 64 { fail .Depth }
+    c.pos += 1
+    let list = Vec.new<BVal>()
+    let dict = Vec.new<(Vec<u8>, BVal)>()
+    while c.pos < raw.len() && raw[c.pos] != 'e' {
+        if tag == 'l' {
+            list.push(read_value(raw, mut c, depth + 1)?)
+        } else {
+            let key = read_string(raw, mut c)?
+            if !dict.is_empty() && std.bytes.cmp(dict[dict.len() - 1].0, key) != .Less {
+                fail .Bencode { at: c.pos }
+            }
+            let start = c.pos
+            let val = read_value(raw, mut c, depth + 1)?
+            if depth == 0 && std.bytes.cmp(key, b"info") == .Equal && val is .Dict(_) {
+                c.info = .Some((start, c.pos))
+            }
+            dict.push((move key, move val))
+        }
+    }
+    if c.pos == raw.len() { fail .Bencode { at: c.pos } }
+    c.pos += 1
+    if tag == 'l' { .List(move list) } else { .Dict(move dict) }
+}
+
+priv fn decode_document(raw: [u8]) -> (BVal, Option<(u64, u64)>) fails { ProtoError } {
+    let c = Cursor {}
+    let val = read_value(raw, mut c, 0)?
+    if c.pos != raw.len() { fail .Bencode { at: c.pos } }
+    (move val, c.info)
+}
+
+pub fn bdecode(raw: [u8]) -> BVal fails { ProtoError } {
+    let (val, _) = decode_document(raw)?
+    val
+}
+
+pub fn extract_info_span(raw: [u8]) -> (u64, u64) fails { ProtoError } {
+    let (_, span) = decode_document(raw)?
+    span ?? fail ProtoError.Metadata
+}
+
+priv fn write_bytes(mut out: Vec<u8>, data: [u8]) {
+    out.push_u64(data.len())
+    out.push(':')
+    out.push_bytes(data)
+}
+
+priv fn write_value(mut out: Vec<u8>, value: BVal, depth: u32) fails { ProtoError } {
+    match value {
+        .Int(n) => {
+            out.push('i')
+            out.push_i64(n)
+            out.push('e')
+        },
+        .Bytes(data) => write_bytes(mut out, data),
+        .List(items) => {
+            if depth >= 64 { fail .Depth }
+            out.push('l')
+            for item in items { write_value(mut out, item, depth + 1)? }
+            out.push('e')
+        },
+        .Dict(entries) => {
+            if depth >= 64 { fail .Depth }
+            out.push('d')
+            let order = Vec.new<u64>()
+            for i in 0u64..entries.len() { order.push(i) }
+            order.sort_by { a, b => std.bytes.cmp(entries[a].0, entries[b].0) }
+            for i in 0u64..order.len() {
+                let idx = order[i]
+                if i > 0 && entries[order[i - 1]].0 == entries[idx].0 {
+                    fail .Bencode { at: out.len() }
+                }
+                write_bytes(mut out, entries[idx].0)
+                write_value(mut out, entries[idx].1, depth + 1)?
+            }
+            out.push('e')
+        },
+    }
+}
+
+pub fn bencode(value: BVal) -> Vec<u8> fails { ProtoError } {
+    let out = Vec.new<u8>()
+    write_value(mut out, value, 0)?
+    out
+}

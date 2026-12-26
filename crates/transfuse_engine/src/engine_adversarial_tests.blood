@@ -1,0 +1,1875 @@
+namespace transfuse.engine
+
+// Every test here plays a hostile or broken counterpart. Most drive the peer
+// state machine by hand in virtual time, so that timeouts cost nothing.
+
+// ---- Helpers ----
+
+priv fn host(n: u8, port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("10.0.0.${n}") ?? loopback_ip(), port)
+}
+
+priv fn hello(hash: [u8; 20], tag: u8, fast: bool) -> Vec<u8> {
+    transfuse.proto.encode_handshake(transfuse.proto.Handshake.new(hash, transfuse.core.PeerId.generate([tag; 12]),
+        transfuse.proto.Extensions { extended: true, fast: fast }))
+}
+
+priv fn wire(msgs: [transfuse.proto.WireMessage]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for m in msgs { out.append_move(transfuse.proto.encode_message(m) ?? []) }
+    out
+}
+
+priv fn block(piece: u32, offset: u32, length: u32) -> transfuse.core.BlockSpec {
+    transfuse.core.BlockSpec { piece: piece, offset: offset, length: length }
+}
+
+priv fn pattern(n: u64) -> Vec<u8> {
+    let data = Vec.filled(n, 0u8)
+    for i in 0u64..n { data[i] = (i * 7 % 251).to_u8() }
+    data
+}
+
+priv fn piece_of(data: [u8], b: transfuse.core.BlockSpec, size: u64) -> transfuse.proto.WireMessage {
+    let at = b.piece.to_u64() * size + b.offset.to_u64()
+    .Piece { piece: b.piece, offset: b.offset, data: bytes(data[at..at + b.length.to_u64()]) }
+}
+
+priv fn garbage(b: transfuse.core.BlockSpec) -> transfuse.proto.WireMessage {
+    .Piece { piece: b.piece, offset: b.offset, data: Vec.filled(b.length.to_u64(), 238u8) }
+}
+
+// An engine with one torrent whose files have been checked and found absent.
+priv fn fresh(dir: str, data: [u8], size: u32) -> SwarmEngine needs { std.sys.Random } fails { EngineError } {
+    let e = SwarmEngine.new(dir)?
+    let _ = e.add_torrent(sample_doc(data, size), dir, false)?
+    e.torrents[0].checking = 0
+    e
+}
+
+// One turn of the reactor for one peer. Returns what we sent to it.
+priv fn poke(mut p: TcpPeerConn, mut e: SwarmEngine, raw: [u8], now: u64) -> Vec<transfuse.proto.WireMessage>
+    needs { std.sys.Fs, std.sys.Random } fails { EngineError }
+{
+    let budget = DEFAULT_RING_BYTES - e.torrents[0].disk.used_bytes()
+    start_turn(mut e.torrents[0])
+    process_peer(mut p, mut e, raw, 6881, now, mut budget)?
+    let frames = transfuse.proto.FrameDecoder.new()
+    let out = frames.feed(p.tx.view_of()) ?? fail EngineError.Protocol
+    let n = p.tx.len()
+    note_sent(mut p, n, now)?
+    out
+}
+
+priv fn join(mut e: SwarmEngine, tag: u8, fast: bool, now: u64) -> TcpPeerConn
+    needs { std.sys.Fs, std.sys.Random } fails { EngineError }
+{
+    let hash = e.torrents[0].hash.announce_hash()
+    let p = new_peer(tag.to_u32(), transfuse.core.PeerEndpoint { addr: host(tag, 6881) }, .Some(hash), e.peer_id, now)
+    p.tx.clear()
+    let _ = poke(mut p, mut e, hello(hash, tag, fast), now)?
+    p
+}
+
+priv fn failure(mut p: TcpPeerConn, mut e: SwarmEngine, raw: [u8], now: u64) -> Option<EngineError>
+    needs { std.sys.Fs, std.sys.Random }
+{
+    try {
+        let _ = poke(mut p, mut e, raw, now)?
+        .None
+    } catch { err => .Some(err) }
+}
+
+priv fn requested(out: [transfuse.proto.WireMessage]) -> Vec<transfuse.core.BlockSpec> {
+    let list = Vec.new<transfuse.core.BlockSpec>()
+    for m in out { if m is .Request(b) { list.push(b) } }
+    list
+}
+
+priv fn cancelled(out: [transfuse.proto.WireMessage]) -> Vec<transfuse.core.BlockSpec> {
+    let list = Vec.new<transfuse.core.BlockSpec>()
+    for m in out { if m is .Cancel(b) { list.push(b) } }
+    list
+}
+
+priv fn rejected(out: [transfuse.proto.WireMessage]) -> Vec<transfuse.core.BlockSpec> {
+    let list = Vec.new<transfuse.core.BlockSpec>()
+    for m in out { if m is .Reject(b) { list.push(b) } }
+    list
+}
+
+// Nothing may stay behind once the last peer has gone.
+priv fn is_idle(t: Torrent) -> bool {
+    for i in 0u32..t.disk.have.piece_count() { if t.availability.rarity(i) != 0 { return false } }
+    for s in t.solo { if s.owner != 0 { return false } }
+    t.slots == 0 && t.joined.is_empty() && t.picker.in_flight().is_empty() && t.disk.used_bytes() == 0 &&
+        t.cancels.is_empty() && t.fetchers.is_empty()
+}
+
+@overflow(wrap)
+priv fn roll(mut s: u64) -> u64 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    s
+}
+
+priv fn noise(mut s: u64, n: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for _ in 0u64..n { out.push((roll(mut s) >> 32 & 255).to_u8()) }
+    out
+}
+
+priv fn steps(mut e: SwarmEngine, mut net: Network, n: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } fails { EngineError }
+{
+    for _ in 0u64..n { e.step(mut net, 1)? }
+}
+
+// Everything that has arrived on a UDP socket.
+priv fn arrivals(fd: std.os.Fd) -> Vec<Vec<u8>> needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let out = Vec.new<Vec<u8>>()
+    while true {
+        let buf = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(fd, mut buf, 65535) ?? break
+        out.push(bytes(buf.view_of()))
+    }
+    out
+}
+
+// ---- Peer wire: BEP 3, 6, 9, 10 ----
+
+test "BEP 6 reject, allowed fast and choke follow the fast rules" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = pattern(196608)
+        let e = fresh(dir.path(), data, 16384)?
+        let p = join(mut e, 1, true, 1000)?
+        let first = poke(mut p, mut e, wire([.HaveAll]), 1000)?
+        assert first.contains(.Interested) && requested(first).is_empty()
+        // Choked, but allowed one piece.
+        assert requested(poke(mut p, mut e, wire([.AllowedFast(3)]), 1000)?) == [block(3, 0, 16384)]
+        assert requested(poke(mut p, mut e, wire([.Unchoke]), 1000)?).len() == 7
+        // A rejecting peer must not be asked again in a tight loop.
+        let after = poke(mut p, mut e, wire([.Reject(block(3, 0, 16384))]), 1000)?
+        assert requested(after).is_empty() && e.torrents[0].picker.in_flight().len() == 7
+        assert requested(poke(mut p, mut e, b"", 2999)?).is_empty()
+        assert requested(poke(mut p, mut e, b"", 3001)?).len() == 1
+        // With BEP 6 a choke leaves requests open.
+        let _ = poke(mut p, mut e, wire([.Choke]), 3001)?
+        assert e.torrents[0].picker.in_flight().len() == 8
+        let open = e.torrents[0].picker.in_flight()[0].block
+        let _ = poke(mut p, mut e, wire([piece_of(data, open, 16384)]), 3002)?
+        assert e.torrents[0].done == 16384
+        disconnected(mut e, p)
+        assert is_idle(e.torrents[0])
+    }
+}
+
+test "a slow peer choke drops requests and fast messages need negotiation" {
+    provide { std.sys.Host } {
+        let e = fresh("/nonexistent", pattern(196608), 16384)?
+        let p = join(mut e, 1, false, 1000)?
+        let out = poke(mut p, mut e, wire([.Bitfield([255, 240]), .Unchoke]), 1000)?
+        assert requested(out).len() == 8
+        let _ = poke(mut p, mut e, wire([.Choke]), 1000)?
+        assert e.torrents[0].picker.in_flight().is_empty()
+        assert failure(mut p, mut e, wire([.Bitfield([255, 240])]), 1000) == .Some(EngineError.Protocol)
+        disconnected(mut e, p)
+        for msg in [transfuse.proto.WireMessage.HaveAll, .HaveNone, .Reject(block(0, 0, 16384)), .AllowedFast(1), .Suggest(1)] {
+            let q = join(mut e, 2, false, 1000)?
+            assert failure(mut q, mut e, wire([msg.clone()]), 1000) == .Some(EngineError.Protocol)
+            disconnected(mut e, q)
+        }
+        assert is_idle(e.torrents[0])
+    }
+}
+
+test "malformed peer messages fail without leaking state" {
+    provide { std.sys.Host } {
+        let e = fresh("/nonexistent", pattern(196608), 16384)?
+        let deep = Vec.filled(5000, 'l')
+        let bad: Vec<Vec<u8>> = [
+            // Length prefixes far beyond the frame limit, and empty bodies.
+            bytes([255u8, 255u8, 255u8, 255u8, 7u8]), bytes([0u8, 0u8, 0u8, 1u8, 4u8]), bytes([0u8, 0u8, 0u8, 1u8, 99u8]),
+            wire([.Bitfield([255])]), wire([.Bitfield([255, 255])]), wire([.Bitfield(Vec.filled(4096, 0u8))]),
+            wire([.HaveAll, .HaveNone]), wire([.HaveAll, .Bitfield([255, 240])]),
+            wire([.Extended { ext_id: 0, payload: bytes(b"garbage") }]),
+            wire([.Extended { ext_id: 0, payload: move deep }]),
+            wire([.Extended { ext_id: 0, payload: bytes(b"d1:mi5ee") }]),
+            wire([.Extended { ext_id: 0, payload: Vec.filled(70000, 'x') }]),
+            // Metadata before the peer has named its message id.
+            wire([.Extended { ext_id: 1, payload: bytes(b"d8:msg_typei0e5:piecei0ee") }]),
+            wire([.Extended { ext_id: 2, payload: bytes(b"d5:added5:abcdee") }]),
+        ]
+        for raw in bad {
+            let p = join(mut e, 1, true, 1000)?
+            assert failure(mut p, mut e, raw, 1000) == .Some(EngineError.Protocol)
+            disconnected(mut e, p)
+            assert is_idle(e.torrents[0])
+        }
+        // Odd but harmless.
+        let p = join(mut e, 1, true, 1000)?
+        let odd = wire([.Have(4294967295), .Reject(block(9, 0, 1)), .AllowedFast(4294967295), .Suggest(4294967295), .Port(0),
+            .Cancel(block(4294967295, 0, 1)), garbage(block(0, 0, 16384)), garbage(block(4294967295, 0, 1)),
+            .Extended { ext_id: 200, payload: bytes(b"?") }, .Extended { ext_id: 0, payload: bytes(b"de") }, .KeepAlive])
+        assert failure(mut p, mut e, odd, 1000) == .None
+        assert e.torrents[0].downloaded == 0 && e.torrents[0].disk.used_bytes() == 0
+    }
+}
+
+test "uploads stay inside the piece and every refused fast request is answered" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = pattern(20000)
+        std.sys.Fs.write(dir.join("test.bin")?, data)?
+        let e = fresh(dir.path(), data, 16384)?
+        for i in 0u32..2u32 {
+            assert check_piece(e.torrents[0].disk, i)
+            e.torrents[0].disk.have.set(i)
+        }
+        let p = join(mut e, 1, true, 1000)?
+        // Not unchoked yet.
+        assert rejected(poke(mut p, mut e, wire([.Request(block(0, 0, 16384))]), 1000)?) == [block(0, 0, 16384)]
+        assert poke(mut p, mut e, wire([.Interested]), 1000)?.contains(.Unchoke)
+        let out = poke(mut p, mut e, wire([.Request(block(1, 0, 3616))]), 1000)?
+        assert out.contains(piece_of(data, block(1, 0, 3616), 16384))
+        // One byte past the end of the short last piece.
+        assert failure(mut p, mut e, wire([.Request(block(1, 1, 3616))]), 1000) == .Some(EngineError.Protocol)
+        disconnected(mut e, p)
+        assert is_idle(e.torrents[0])
+        // Thousands of requests in one burst are bounded, then answered.
+        let q = join(mut e, 2, true, 1000)?
+        let _ = poke(mut q, mut e, wire([.Interested]), 1000)?
+        let flood = Vec.new<transfuse.proto.WireMessage>()
+        for _ in 0u64..1000u64 { flood.push(.Request(block(0, 0, 16384))) }
+        let answers = poke(mut q, mut e, wire(flood), 1000)?
+        assert rejected(answers).len() == 872 && q.uploads.len() <= 128
+        assert rejected(poke(mut q, mut e, wire([.NotInterested]), 1000)?).len() + answers.len() == 1000
+    }
+}
+
+test "silent peers time out and trickling peers lose their window" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = pattern(196608)
+        let e = fresh(dir.path(), data, 16384)?
+        let p = join(mut e, 1, true, 1000)?
+        let open = requested(poke(mut p, mut e, wire([.HaveAll, .Unchoke]), 1000)?)
+        assert open.len() == 8
+        // A block every 14 seconds is progress, but not enough to sit on
+        // the other seven requests.
+        let _ = poke(mut p, mut e, wire([piece_of(data, open[0], 16384)]), 15000)?
+        let _ = poke(mut p, mut e, wire([piece_of(data, open[1], 16384)]), 29000)?
+        let late = poke(mut p, mut e, b"", 31002)?
+        assert cancelled(late).len() == 6 && p.window == 1
+        // Somebody else can have them at once.
+        let q = join(mut e, 2, true, 31002)?
+        assert requested(poke(mut q, mut e, wire([.HaveAll, .Unchoke]), 31002)?).len() == 8
+        // Total silence ends the connection and frees all it held.
+        assert failure(mut q, mut e, b"", 61003) == .Some(EngineError.Timeout)
+        disconnected(mut e, q)
+        for r in e.torrents[0].picker.in_flight() { assert r.peer == 1 }
+        disconnected(mut e, p)
+        assert is_idle(e.torrents[0])
+    }
+}
+
+test "a peer of no use is dropped after ten minutes" {
+    provide { std.sys.Host } {
+        let e = fresh("/nonexistent", pattern(16384), 16384)?
+        let p = join(mut e, 1, true, 1000)?
+        for i in 1u64..5u64 { assert failure(mut p, mut e, wire([.KeepAlive]), 1000 + i * 150000) == .None }
+        assert failure(mut p, mut e, wire([.KeepAlive]), 601001) == .Some(EngineError.Closed)
+    }
+}
+
+test "a peer that never reads is dropped" {
+    provide { std.sys.Host } {
+        let e = fresh("/nonexistent", pattern(196608), 16384)?
+        let p = join(mut e, 1, true, 1000)?
+        // An idle connection with nothing to send is not stuck.
+        note_sent(mut p, 0, 500000)?
+        p.tx.push_bytes(b"abc")
+        note_sent(mut p, 0, 560000)?
+        note_sent(mut p, 1, 560000)?
+        note_sent(mut p, 0, 620000)?
+        let dead = try {
+            note_sent(mut p, 0, 620001)?
+            false
+        } catch { err => err is .Timeout }
+        assert dead
+    }
+}
+
+test "the endgame asks twice and cancels the loser" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = pattern(32768)
+        let e = fresh(dir.path(), data, 32768)?
+        let a = join(mut e, 1, true, 1000)?
+        let b = join(mut e, 2, true, 1000)?
+        assert requested(poke(mut a, mut e, wire([.HaveAll, .Unchoke]), 1000)?).len() == 2
+        assert requested(poke(mut b, mut e, wire([.HaveAll, .Unchoke]), 1000)?).len() == 2
+        let _ = poke(mut a, mut e, wire([piece_of(data, block(0, 0, 16384), 32768)]), 1001)?
+        assert cancelled(poke(mut b, mut e, b"", 1001)?) == [block(0, 0, 16384)]
+        // The copy that was already under way is ignored.
+        let _ = poke(mut b, mut e, wire([garbage(block(0, 0, 16384)), piece_of(data, block(0, 16384, 16384), 32768)]), 1002)?
+        assert e.torrents[0].disk.have.is_complete() && std.sys.Fs.read(dir.join("test.bin")?)? == data
+        disconnected(mut e, a)
+        disconnected(mut e, b)
+        assert is_idle(e.torrents[0])
+    }
+}
+
+test "the last sender of a corrupt piece is not the scapegoat" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = pattern(32768)
+        let e = fresh(dir.path(), data, 32768)?
+        let evil = join(mut e, 1, false, 1000)?
+        let good = join(mut e, 2, false, 1000)?
+        let _ = poke(mut evil, mut e, wire([.Bitfield([128]), .Unchoke]), 1000)?
+        let _ = poke(mut evil, mut e, wire([garbage(block(0, 0, 16384)), .Choke]), 1001)?
+        // The honest peer completes the poisoned piece and survives it.
+        let last = requested(poke(mut good, mut e, wire([.Bitfield([128]), .Unchoke]), 1002)?)
+        assert last == [block(0, 16384, 16384)]
+        let retry = poke(mut good, mut e, wire([.Choke, piece_of(data, block(0, 0, 16384), 32768)]), 1003)?
+        assert requested(retry).is_empty() && !std.sys.Fs.exists(dir.join("test.bin")?)?
+        let again = requested(poke(mut good, mut e, wire([.Unchoke]), 1004)?)
+        assert again == [block(0, 16384, 16384)]
+        let _ = poke(mut good, mut e, wire([piece_of(data, block(0, 16384, 16384), 32768)]), 1005)?
+        assert !e.torrents[0].disk.have.has(0) && e.torrents[0].solo.len() == 1 && e.torrents[0].banned.is_empty()
+        disconnected(mut e, good)
+        // Now one peer has the whole piece to itself and cannot hide.
+        assert requested(poke(mut evil, mut e, wire([.Unchoke]), 1006)?).len() == 2
+        let other = join(mut e, 3, false, 1006)?
+        assert requested(poke(mut other, mut e, wire([.Bitfield([128]), .Unchoke]), 1006)?).is_empty()
+        let lie = wire([garbage(block(0, 0, 16384)), garbage(block(0, 16384, 16384))])
+        assert failure(mut evil, mut e, lie, 1007) == .Some(EngineError.Corrupt)
+        disconnected(mut e, evil)
+        assert is_banned(e.torrents[0], host(1, 6881)) && !is_banned(e.torrents[0], host(3, 6881))
+        let back = try {
+            let _ = join(mut e, 1, false, 1008)?
+            false
+        } catch { err => err is .Closed }
+        assert back
+        assert requested(poke(mut other, mut e, b"", 1200)?).len() == 2
+        let truth = wire([piece_of(data, block(0, 0, 16384), 32768), piece_of(data, block(0, 16384, 16384), 32768)])
+        let _ = poke(mut other, mut e, truth, 1201)?
+        assert e.torrents[0].disk.have.is_complete() && e.torrents[0].solo.is_empty()
+        assert std.sys.Fs.read(dir.join("test.bin")?)? == data
+    }
+}
+
+test "upload slots rotate and one peer id cannot hold several places" {
+    provide { std.sys.Host } {
+        let e = fresh("/nonexistent", pattern(32768), 16384)?
+        e.rates.limits.upload_slots = 1
+        let a = join(mut e, 1, true, 1000)?
+        let b = join(mut e, 2, true, 1000)?
+        assert poke(mut a, mut e, wire([.Interested]), 1000)?.contains(.Unchoke)
+        assert !poke(mut b, mut e, wire([.Interested]), 1000)?.contains(.Unchoke)
+        assert !poke(mut a, mut e, b"", 30999)?.contains(.Choke)
+        let _ = poke(mut b, mut e, b"", 30999)?
+        assert poke(mut a, mut e, b"", 31000)?.contains(.Choke)
+        assert poke(mut b, mut e, b"", 31000)?.contains(.Unchoke)
+        assert e.torrents[0].slots == 1
+        // Nobody else waits, so the slot is not taken away.
+        let _ = poke(mut a, mut e, wire([.NotInterested]), 31001)?
+        assert !poke(mut b, mut e, b"", 99000)?.contains(.Choke)
+        let twin = try {
+            let _ = join(mut e, 1, true, 31001)?
+            false
+        } catch { err => err is .Closed }
+        assert twin && e.torrents[0].joined.len() == 2
+        disconnected(mut e, a)
+        disconnected(mut e, b)
+        assert is_idle(e.torrents[0])
+    }
+}
+
+priv fn magnet(dir: str, info: [u8]) -> SwarmEngine needs { std.sys.Random } fails { EngineError } {
+    let e = SwarmEngine.new(dir)?
+    let hash = transfuse.core.InfoHash.V1(std.crypto.sha1(info))
+    let _ = e.add_magnet("magnet:?xt=urn:btih:${hash.to_hex()}", dir, false)?
+    e
+}
+
+priv fn info_of(doc: [u8]) -> Vec<u8> fails { EngineError } {
+    let (start, end) = transfuse.proto.extract_info_span(doc) ?? fail EngineError.Protocol
+    bytes(doc[start..end])
+}
+
+// The BEP 10 handshake of a peer that claims to have `size` bytes of metadata.
+priv fn offer_metadata(size: u64) -> transfuse.proto.WireMessage {
+    .Extended { ext_id: 0, payload: bytes("d1:md11:ut_metadatai3e6:ut_pexi4ee13:metadata_sizei${size}ee") }
+}
+
+priv fn metadata_part(info: [u8], piece: u64) -> transfuse.proto.WireMessage {
+    let payload = bytes("d8:msg_typei1e5:piecei${piece}e10:total_sizei${info.len()}ee")
+    payload.push_bytes(info[piece * 16384..smaller(info.len(), (piece + 1) * 16384)])
+    .Extended { ext_id: 1, payload: move payload }
+}
+
+priv fn asked_metadata(out: [transfuse.proto.WireMessage]) -> bool {
+    for m in out { if m is .Extended { ext_id: 3, .. } { return true } }
+    false
+}
+
+test "forged metadata bans its sender and stalled fetches give up their place" {
+    provide { std.sys.Host } {
+        let info = info_of(sample_doc(pattern(196608), 16384))?
+        let e = magnet("/nonexistent", info)?
+        let peers = Vec.new<TcpPeerConn>()
+        for tag in 1u8..7u8 { peers.push(join(mut e, tag, true, 1000)?) }
+        let asked = 0u64
+        for i in 0u64..6u64 {
+            if asked_metadata(poke(mut peers[i], mut e, wire([offer_metadata(info.len())]), 1000)?) { asked += 1 }
+        }
+        assert asked == 4 && e.torrents[0].fetchers.len() == 4
+        // Four stay silent. The others get their turn.
+        for i in 0u64..4u64 { assert !asked_metadata(poke(mut peers[i], mut e, b"", 16001)?) }
+        assert asked_metadata(poke(mut peers[4], mut e, b"", 16001)?)
+        assert asked_metadata(poke(mut peers[5], mut e, b"", 16001)?)
+        let forged = info.clone()
+        forged[forged.len() - 2] = forged[forged.len() - 2] ^ 1
+        assert failure(mut peers[4], mut e, wire([metadata_part(forged, 0)]), 16002) == .Some(EngineError.Corrupt)
+        assert e.torrents[0].info.is_empty() && is_banned(e.torrents[0], host(5, 6881))
+        // A bitfield sent before the metadata counts as soon as it is known.
+        let out = poke(mut peers[5], mut e, wire([.HaveNone, .Have(2), .Have(4000000000), metadata_part(info, 0)]), 16003)?
+        assert e.torrents[0].disk.have.piece_count() == 12 && e.torrents[0].availability.rarity(2) == 1
+        assert out.is_empty() || !e.torrents[0].paused
+        for p in peers { disconnected(mut e, p) }
+        assert is_idle(e.torrents[0])
+    }
+}
+
+test "metadata offers and early bitfields are bounded" {
+    provide { std.sys.Host } {
+        let e = magnet("/nonexistent", b"unknown")?
+        let huge = wire([offer_metadata(4194305)])
+        let p = join(mut e, 1, true, 1000)?
+        assert failure(mut p, mut e, huge, 1000) == .Some(EngineError.Protocol)
+        disconnected(mut e, p)
+        let q = join(mut e, 1, true, 1000)?
+        assert failure(mut q, mut e, wire([.Bitfield(Vec.filled(26217, 255u8))]), 1000) == .Some(EngineError.Protocol)
+        disconnected(mut e, q)
+        // An empty handshake and a refusal are no reason to disconnect.
+        let r = join(mut e, 1, true, 1000)?
+        assert failure(mut r, mut e, wire([.Extended { ext_id: 0, payload: bytes(b"de") }]), 1000) == .None
+        let _ = poke(mut r, mut e, wire([offer_metadata(100)]), 1000)?
+        let refusal = transfuse.proto.WireMessage.Extended { ext_id: 1, payload: bytes(b"d8:msg_typei2e5:piecei0ee") }
+        assert failure(mut r, mut e, wire([refusal]), 1000) == .None && e.torrents[0].fetchers.is_empty()
+        let flood = Vec.new<transfuse.proto.WireMessage>()
+        for i in 0u32..9000u32 { flood.push(.Have(i)) }
+        assert failure(mut r, mut e, wire(flood), 1000) == .None && r.waiting_haves.len() == 8192
+        disconnected(mut e, r)
+        assert is_idle(e.torrents[0])
+    }
+}
+
+test "authentic but unusable metadata stops the transfer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let info = bytes(b"d5:filesld6:lengthi5e4:pathl2:..6:escapeeee4:name1:x12:piece lengthi16384e6:pieces20:")
+        info.push_bytes(std.crypto.sha1(b"abcde"))
+        info.push('e')
+        let e = magnet(dir.path(), info)?
+        let p = join(mut e, 1, true, 1000)?
+        let _ = poke(mut p, mut e, wire([offer_metadata(info.len())]), 1000)?
+        assert failure(mut p, mut e, wire([metadata_part(info, 0)]), 1001) == .Some(EngineError.Closed)
+        disconnected(mut e, p)
+        assert e.torrents[0].error.is_some() && e.torrents[0].paused && e.torrents[0].info.is_empty()
+        assert e.snapshot(2000).torrents[0].status is .Error
+        assert is_idle(e.torrents[0])
+    }
+}
+
+test "a hybrid magnet installs and verifies by its v1 hashes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = pattern(32769)
+        let info = bytes(b"d9:file treed8:test.bind0:d6:lengthi32769e11:pieces root32:")
+        info.push_bytes(transfuse.proto.compute_merkle_root_v2(data, 65536))
+        info.push_bytes(b"eee6:lengthi32769e12:meta versioni2e4:name8:test.bin12:piece lengthi32768e6:pieces40:")
+        info.push_bytes(std.crypto.sha1(data.view_of()[0..32768]))
+        info.push_bytes(std.crypto.sha1(data.view_of()[32768..32769]))
+        info.push('e')
+        let e = magnet(dir.path(), info)?
+        let p = join(mut e, 1, true, 1000)?
+        let _ = poke(mut p, mut e, wire([.HaveAll, .Unchoke, offer_metadata(info.len())]), 1000)?
+        let _ = poke(mut p, mut e, wire([metadata_part(info, 0)]), 1001)?
+        assert e.torrents[0].disk.have.piece_count() == 2 && e.torrents[0].hash.v1_bytes() == .Some(std.crypto.sha1(info))
+        e.torrents[0].checking = 0
+        let open = requested(poke(mut p, mut e, b"", 1200)?)
+        assert open.len() == 3
+        for b in open { let _ = poke(mut p, mut e, wire([piece_of(data, b, 32768)]), 1201)? }
+        assert e.torrents[0].disk.have.is_complete() && std.sys.Fs.read(dir.join("test.bin")?)? == data
+    }
+}
+
+// ---- BEP 27, PEX and DHT ----
+
+priv fn private_doc(data: [u8], size: u32) -> Vec<u8> {
+    let doc = sample_doc(data, size)
+    doc.truncate(doc.len() - 2)
+    doc.push_bytes(b"7:privatei1eee")
+    doc
+}
+
+priv fn gossip_of(peers: [std.sys.SocketAddr]) -> transfuse.proto.WireMessage {
+    let list = Vec.new<u8>()
+    for a in peers { compact(mut list, a) }
+    .Extended { ext_id: 2, payload: encode(.Dict([(bytes(b"added"), .Bytes(move list))])) ?? [] }
+}
+
+priv fn mentions(raw: [u8], hash: [u8; 20]) -> bool {
+    for i in 0u64..raw.len() {
+        if i + 20 <= raw.len() && std.bytes.cmp(raw[i..i + 20], hash) == .Equal { return true }
+    }
+    false
+}
+
+test "a private torrent reaches neither the DHT nor PEX" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let node = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move node)
+            let net = Network.bind(std.sys.SocketAddr.localhost(0))?
+            defer net.close()
+            let e = SwarmEngine.new("/nonexistent")?
+            let hidden = e.add_torrent(private_doc(b"secret", 16384), "/nonexistent/other", false)?.announce_hash()
+            let open = e.add_torrent(sample_doc(b"public", 16384), "/nonexistent", false)?.announce_hash()
+            let seen = 0u64
+            // Long enough for every torrent to have several turns.
+            for _ in 0u64..200u64 {
+                e.dht.table[0] = [Contact { id: [1u8; 20], addr: local(node)? }]
+                steps(mut e, mut net, 1)?
+                std.sys.Clock.Test.advance(std.time.millis(6000))
+                for raw in arrivals(node)? {
+                    assert !mentions(raw, hidden)
+                    if mentions(raw, open) { seen += 1 }
+                }
+            }
+            assert seen > 1
+            // Neither handshake offers what a private swarm must not use.
+            let p = new_peer(1, transfuse.core.PeerEndpoint { addr: host(1, 6881) }, .Some(hidden), e.peer_id, 1000, true)
+            assert !transfuse.proto.decode_handshake(p.tx.view_of())?.dht()
+            p.tx.clear()
+            for m in poke(mut p, mut e, hello(hidden, 1, true), 1000)? {
+                if m is .Extended { ext_id, payload } { assert ext_id == 0 && !mentions_text(payload, "ut_pex") }
+                assert !(m is .Port(_))
+            }
+            let _ = poke(mut p, mut e, wire([gossip_of([host(9, 1)])]), 1000)?
+            assert e.torrents[0].candidates.is_empty()
+        }
+    }
+}
+
+priv fn mentions_text(raw: [u8], what: str) -> bool {
+    std.text.contains(std.text.from_utf8_slice(raw) ?? what, what)
+}
+
+test "a magnet that turns out private forgets what strangers told it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let info = info_of(private_doc(b"hello", 16384))?
+        let e = magnet("/nonexistent", info)?
+        let hash = e.torrents[0].hash
+        let net = Network.bind(std.sys.SocketAddr.localhost(0))?
+        defer net.close()
+        let p = join(mut e, 1, true, 1000)?
+        let stranger = join(mut e, 9, true, 1000)?
+        let _ = poke(mut p, mut e, wire([gossip_of([host(7, 1), host(9, 6881)]), offer_metadata(info.len())]), 1000)?
+        // It became a member before it was gossiped, so only 7 is new.
+        assert e.torrents[0].candidates.len() == 1
+        e.torrents[0].gossip.push(host(9, 6881))
+        e.add_peer(hash, transfuse.core.PeerEndpoint { addr: host(8, 1) })
+        let node = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move node)
+        e.dht.search = .Some(hash.announce_hash())
+        e.dht.candidates.push(Contact { id: [1u8; 20], addr: local(node)? })
+        let _ = poke(mut p, mut e, wire([metadata_part(info, 0)]), 1001)?
+        assert e.torrents[0].private_swarm
+        assert e.torrents[0].candidates.len() == 1 && e.torrents[0].candidates[0].addr == host(8, 1)
+        assert failure(mut stranger, mut e, b"", 1002) == .Some(EngineError.Closed)
+        e.torrents[0].candidates.clear()
+        steps(mut e, mut net, 1)?
+        assert e.dht.search.is_none() && arrivals(node)?.is_empty()
+        disconnected(mut e, p)
+        disconnected(mut e, stranger)
+    }
+}
+
+test "gossip cannot aim the engine, flood it or evict a peer" {
+    provide { std.sys.Host } {
+        let e = fresh("/nonexistent", pattern(16384), 16384)?
+        let hash = e.torrents[0].hash
+        let p = join(mut e, 1, true, 1000)?
+        e.add_peer(hash, transfuse.core.PeerEndpoint { addr: host(2, 1) })
+        let bad = [std.sys.SocketAddr.localhost(22), std.sys.SocketAddr.unspecified(80), host(3, 0),
+            std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("224.0.0.1")?, 80),
+            std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("255.255.255.255")?, 80), host(1, 6881), host(3, 3)]
+        let _ = poke(mut p, mut e, wire([.HaveAll, gossip_of(bad)]), 1000)?
+        assert e.torrents[0].candidates.len() == 2 && e.torrents[0].candidates[1].addr == host(2, 1)
+        // One message a minute counts.
+        let _ = poke(mut p, mut e, wire([gossip_of([host(4, 4)])]), 60000)?
+        assert e.torrents[0].candidates.len() == 2
+        let drop = Vec.new<u8>()
+        compact(mut drop, host(2, 1))
+        let evict = encode(.Dict([(bytes(b"dropped"), .Bytes(move drop))]))?
+        let _ = poke(mut p, mut e, wire([.Extended { ext_id: 2, payload: move evict }]), 61000)?
+        assert e.torrents[0].candidates.len() == 2
+        for round in 0u64..10u64 {
+            let many = Vec.new<std.sys.SocketAddr>()
+            for i in 0u16..50u16 { many.push(host(10 + (round % 200).to_u8(), 1000 + i)) }
+            let _ = poke(mut p, mut e, wire([gossip_of(many)]), 121000 + round * 60000)?
+        }
+        assert e.torrents[0].candidates.len() == 256
+        // A tracker can still add peers, and those are tried first.
+        e.add_peer(hash, transfuse.core.PeerEndpoint { addr: host(5, 5) })
+        assert (e.torrents[0].candidates.pop()?).addr == host(5, 5)
+        let excess = Vec.new<std.sys.SocketAddr>()
+        for i in 0u16..51u16 { excess.push(host(3, 1 + i)) }
+        assert failure(mut p, mut e, wire([gossip_of(excess)]), 730000) == .Some(EngineError.Protocol)
+    }
+}
+
+priv fn krpc_query(method: str, extra: Vec<(Vec<u8>, transfuse.proto.BVal)>) -> Vec<u8> {
+    let args: Vec<(Vec<u8>, transfuse.proto.BVal)> = [(bytes(b"id"), blob([5u8; 20]))]
+    for pair in extra { args.push((pair.0.clone(), pair.1.clone())) }
+    encode(.Dict([(bytes(b"a"), .Dict(move args)), (bytes(b"q"), blob(method)), (bytes(b"t"), blob(b"tx")),
+        (bytes(b"y"), blob(b"q"))])) ?? []
+}
+
+priv fn krpc_reply(query: [u8], move extra: Vec<(Vec<u8>, transfuse.proto.BVal)>) -> Vec<u8> fails { EngineError } {
+    let doc = decode(query)?
+    extra.push((bytes(b"id"), blob([1u8; 20])))
+    encode(.Dict([(bytes(b"r"), .Dict(move extra)), (bytes(b"t"), blob(binary(doc, b"t")?)), (bytes(b"y"), blob(b"r"))]))?
+}
+
+priv fn swallow(mut d: Dht, fd: std.os.Fd, from: std.sys.SocketAddr, raw: [u8], now: u64) -> bool
+    needs { std.sys.Net, std.sys.Random }
+{
+    let got = d.ingest(fd, from, raw, now) ?? return false
+    got.is_some()
+}
+
+test "property hostile DHT datagrams never trap or enter the table" (seed: u64) {
+    provide { std.sys.Host } {
+        let a = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move a)
+        let d = Dht.new()?
+        let s = seed * 7919 + 1
+        let base = [krpc_query("ping", []), krpc_query("find_node", [(bytes(b"target"), blob([9u8; 20]))]),
+            krpc_query("get_peers", [(bytes(b"info_hash"), blob([9u8; 20]))]),
+            krpc_query("announce_peer", [(bytes(b"info_hash"), blob([9u8; 20])), (bytes(b"port"), .Int(-1)), (bytes(b"token"), blob(b"x"))])]
+        for i in 0u64..400u64 {
+            let raw = base[i % 4].clone()
+            for _ in 0u64..roll(mut s) % 6 {
+                let at = roll(mut s) % raw.len()
+                raw[at] = (roll(mut s) & 255).to_u8()
+            }
+            if i % 5 == 0 { raw.truncate(roll(mut s) % raw.len()) }
+            if i % 7 == 0 { raw = noise(mut s, roll(mut s) % 300) }
+            assert !swallow(mut d, a, host((i % 250).to_u8(), 0), raw, i * 100)
+        }
+        assert d.routing_table_node_count() == 0 && d.records.is_empty() && d.pending.is_empty()
+    }
+}
+
+test "DHT answers are correlated, bounded and survive bogus nodes" {
+    provide { std.sys.Host } {
+        let a = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move b)
+        let d = Dht.new()?
+        d.table[0].push(Contact { id: [1u8; 20], addr: local(b)? })
+        d.lookup(a, [7u8; 20], 0, 100)?
+        let (from, q) = datagram(b)?
+        let peer = blob([10u8, 0u8, 0u8, 1u8, 0u8, 80u8])
+        let values: Vec<transfuse.proto.BVal> = [blob(b"short"), .Int(4), peer.clone(), .List([])]
+        let honest = krpc_reply(q, [(bytes(b"values"), .List([peer.clone()]))])?
+        // The right transaction from the wrong address, then the reverse.
+        assert !swallow(mut d, a, host(1, 1), honest, 101)
+        let guess = krpc_reply(krpc_query("ping", []), [(bytes(b"values"), .List([peer.clone()]))])?
+        assert !swallow(mut d, a, local(b)?, guess, 101) && d.pending.len() == 1
+        // An address that cannot be reached, port 0, ourselves, and more
+        // nodes than the protocol allows.
+        let nodes = Vec.new<u8>()
+        for addr in [std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("255.255.255.255")?, 9), host(1, 0)] {
+            nodes.push_bytes([2u8; 20])
+            compact(mut nodes, addr)
+        }
+        nodes.push_bytes(d.id)
+        compact(mut nodes, host(2, 2))
+        for i in 0u8..30u8 {
+            nodes.push_bytes([100 + i; 20])
+            compact(mut nodes, host(50 + i, 0))
+        }
+        let reply = krpc_reply(q, [(bytes(b"nodes"), .Bytes(move nodes)), (bytes(b"values"), .List(move values))])?
+        let .Some(found) = d.ingest(a, local(b)?, reply, 102)? else {
+            assert false
+            return
+        }
+        assert found.peers.len() == 1 && found.peers[0].addr == host(1, 80)
+        assert d.candidates.is_empty() && d.pending.is_empty()
+        // A stranger elsewhere refers us to a service on our own machine.
+        d.search = .Some([7u8; 20])
+        d.visited.clear()
+        d.pending.push(Pending { txn: bytes(b"tx"), addr: host(1, 1), query: "get_peers", target: [7u8; 20], expires: 5000 })
+        let inward = bytes([3u8; 20])
+        compact(mut inward, local(b)?)
+        let _ = d.ingest(a, host(1, 1), krpc_reply(krpc_query("ping", []), [(bytes(b"nodes"), .Bytes(move inward))])?, 102)?
+        assert arrivals(b)?.is_empty() && d.pending.is_empty()
+        // A replay finds nothing to match.
+        assert !swallow(mut d, a, local(b)?, honest, 103)
+        assert (try {
+            let _ = parse_nodes(Vec.filled(27, 1u8))?
+            false
+        } catch { err => err is .Protocol })
+        // Three unanswered queries expire the contact.
+        assert d.routing_table_node_count() == 1 && from == local(a)?
+        for i in 1u64..4u64 {
+            d.bootstrap(a, local(b)?, i * 10000)?
+            d.advance(a, i * 10000 + 5001)
+        }
+        assert d.routing_table_node_count() == 0
+    }
+}
+
+test "DHT announcements need a token and one host cannot take all the space" {
+    provide { std.sys.Host } {
+        let a = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move a)
+        let b = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move b)
+        let d = Dht.new()?
+        let from = local(b)?
+        let _ = d.ingest(a, from, krpc_query("get_peers", [(bytes(b"info_hash"), blob([9u8; 20]))]), 1000)?
+        let (_, raw) = datagram(b)?
+        let answer = decode(raw)?
+        let tag = bytes(binary(field(answer, b"r")?, b"token")?)
+        for port in [0i64, 65536i64, -1i64] {
+            let q = krpc_query("announce_peer", [(bytes(b"info_hash"), blob([9u8; 20])), (bytes(b"port"), .Int(port)), (bytes(b"token"), blob(tag))])
+            assert !swallow(mut d, a, from, q, 1000) && d.records.is_empty()
+        }
+        let good = krpc_query("announce_peer", [(bytes(b"info_hash"), blob([9u8; 20])), (bytes(b"port"), .Int(5)), (bytes(b"token"), blob(tag))])
+        // A token belongs to one address, and it runs out.
+        assert !swallow(mut d, a, host(1, 5), good, 1000) && d.records.is_empty()
+        assert !swallow(mut d, a, from, good, 700000) && d.records.is_empty()
+        for i in 0u64..100u64 {
+            let q = krpc_query("announce_peer", [(bytes(b"info_hash"), blob([i.to_u8(); 20])), (bytes(b"port"), .Int(5)), (bytes(b"token"), blob(tag))])
+            let _ = swallow(mut d, a, from, q, 2000)
+        }
+        assert d.records.len() == 64
+        // The node does not amplify a flood of queries.
+        for _ in 0u64..500u64 { let _ = swallow(mut d, a, from, krpc_query("ping", []), 9000) }
+        assert d.replies == 128
+    }
+}
+
+test "a lost bootstrap datagram is sent again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let node = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move node)
+            let net = Network.bind(std.sys.SocketAddr.localhost(0))?
+            defer net.close()
+            let e = SwarmEngine.new("/nonexistent")?
+            e.bootstrap(local(node)?)
+            for _ in 0u64..3u64 {
+                steps(mut e, mut net, 3)?
+                let (_, raw) = datagram(node)?
+                assert mentions_text(raw[0..2], "d1") && arrivals(node)?.is_empty()
+                std.sys.Clock.Test.advance(std.time.millis(16000))
+            }
+        }
+    }
+}
+
+// ---- uTP: BEP 29 ----
+
+priv fn utp_packet(kind: u8, id: u16, seq: u16, ack: u16, payload: [u8]) -> Vec<u8> {
+    let raw = UtpHeader { kind: kind, connection_id: id, seq_nr: seq, ack_nr: ack }.pack()
+    raw.push_bytes(payload)
+    raw
+}
+
+priv fn inject(mut m: UtpMux, fd: std.os.Fd, from: std.sys.SocketAddr, raw: [u8], now: u64) -> bool
+    needs { std.sys.Net, std.sys.Random }
+{
+    m.ingest(fd, from, raw, now) ?? return false
+    true
+}
+
+test "property hostile uTP datagrams never trap, loop or grow without bound" (seed: u64) {
+    provide { std.sys.Host } {
+        let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sock)
+        let sink = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sink)
+        let from = local(sink)?
+        let m = UtpMux { limit: 6 }
+        m.connect(sock, from, 100, 1)?
+        let s = seed * 104729 + 1
+        // The clock only moves forward: `connect` was at 1.
+        for i in 1u64..3001u64 {
+            let raw = noise(mut s, roll(mut s) % 60)
+            // Mostly plausible headers, so that the packets reach the stream.
+            if raw.len() >= 20 && i % 4 != 0 {
+                raw[0] = ((roll(mut s) % 6) << 4 | 1).to_u8()
+                raw[1] = if i % 3 == 0 { raw[1] } else { 0u8 }
+                raw[2] = 0
+                raw[3] = 100 + (roll(mut s) % 3).to_u8()
+                raw[16] = 0
+                raw[18] = 0
+                raw[17] = raw[17] % 32
+                raw[19] = raw[19] % 4
+            }
+            let _ = inject(mut m, sock, from, raw, i * 1000)
+            assert m.streams.len() <= 6
+            for j in 0u64..m.streams.len() {
+                assert m.streams[j].buffered <= RX_LIMIT && m.streams[j].reordered.len() <= 256 && m.streams[j].flight.len() <= 256
+                if roll(mut s) % 8 == 0 { let _ = m.streams[j].write(sock, noise(mut s, 3000), i * 1000) ?? 0 }
+                if roll(mut s) % 8 == 0 { let _ = m.streams[j].read() }
+                if roll(mut s) % 64 == 0 { m.streams[j].retry(sock, i * 1000) ?? () }
+            }
+        }
+        assert m.streams.len() >= 1
+    }
+}
+
+test "uTP rejects short packets, bad versions and broken extension chains" {
+    provide { std.sys.Host } {
+        let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sock)
+        let m = UtpMux {}
+        let syn = utp_packet(ST_SYN, 5, 1, 0, b"")
+        for n in 0u64..20u64 { assert !inject(mut m, sock, host(1, 1), syn.view_of()[0..n], 1) }
+        for first in [64u8, 66u8, 79u8, 81u8, 241u8] {
+            let raw = syn.clone()
+            raw[0] = first
+            assert !inject(mut m, sock, host(1, 1), raw, 1)
+        }
+        // The header announces an extension that is missing, that overruns
+        // the packet, or that chains to one that is missing.
+        for tail in [bytes(b""), bytes([0u8]), bytes([0u8, 9u8, 1u8]), bytes([1u8, 0u8]), bytes([1u8, 0u8, 1u8, 0u8, 1u8, 0u8])] {
+            let raw = syn.clone()
+            raw[1] = 1
+            raw.push_bytes(tail)
+            assert !inject(mut m, sock, host(1, 1), raw, 1)
+        }
+        assert m.streams.is_empty()
+        let fine = syn.clone()
+        fine[1] = 1
+        fine.push_bytes([2u8, 0u8, 0u8, 4u8, 1u8, 2u8, 3u8, 4u8])
+        assert inject(mut m, sock, host(1, 1), fine, 1) && m.streams.len() == 1
+    }
+}
+
+test "uTP survives forged resets and data but honours a real reset" {
+    provide { std.sys.Host } {
+        let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sock)
+        let m = UtpMux {}
+        m.streams.push(UtpStream { remote: host(1, 1), established: true, recv_id: 10, send_id: 11, next_seq: 5, ack: 65535 })
+        assert !inject(mut m, sock, host(1, 1), utp_packet(ST_RESET, 11, 0, 4000, b""), 1)
+        assert !inject(mut m, sock, host(1, 1), utp_packet(ST_DATA, 10, 0, 4000, b"evil"), 1)
+        assert !m.streams[0].closed && m.streams[0].read().is_empty()
+        // Acknowledging what was never sent.
+        assert !inject(mut m, sock, host(1, 1), utp_packet(ST_STATE, 10, 0, 5, b""), 1)
+        // The sequence number wraps from 65535 to 0, out of order.
+        assert inject(mut m, sock, host(1, 1), utp_packet(ST_DATA, 10, 1, 4, b"b"), 1)
+        assert m.streams[0].read().is_empty()
+        assert inject(mut m, sock, host(1, 1), utp_packet(ST_DATA, 10, 0, 4, b"a"), 1)
+        assert m.streams[0].read() == bytes(b"ab") && m.streams[0].ack == 1
+        // A reset carries the id that we send with.
+        assert inject(mut m, sock, host(1, 1), utp_packet(ST_RESET, 11, 0, 4, b""), 1) && m.streams[0].closed
+    }
+}
+
+test "uTP bounds its buffers and gives up on a dead peer" {
+    provide { std.sys.Host } {
+        let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sock)
+        let sink = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move sink)
+        let to = local(sink)?
+        let m = UtpMux {}
+        m.streams.push(UtpStream { remote: to, established: true, recv_id: 10, send_id: 11, next_seq: 1, ack: 0 })
+        // 256 full packets with the first one missing.
+        for i in 2u16..258u16 { let _ = inject(mut m, sock, to, utp_packet(ST_DATA, 10, i, 0, Vec.filled(1400, 1u8)), 1) }
+        assert m.streams[0].buffered <= RX_LIMIT && m.streams[0].buffered > RX_LIMIT - 1400
+        assert m.streams[0].read().is_empty()
+        // Nothing is sent beyond the congestion window, and never again
+        // after seven attempts.
+        assert m.streams[0].write(sock, Vec.filled(100000, 2u8), 10)? <= 2360 + MSS
+        let now = 10u64
+        let rounds = 0u64
+        while !m.streams[0].closed && rounds < 20 {
+            now += 60000001
+            m.streams[0].retry(sock, now) ?? ()
+            rounds += 1
+        }
+        assert rounds == 7 && m.streams[0].flight.len() <= 3
+        assert (m.streams[0].write(sock, b"x", now) ?? 9) == 9
+    }
+}
+
+test "uTP probes a closed window and LEDBAT survives a clock wrap" {
+    provide { std.sys.Host } {
+        let a = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move a)
+        let s = UtpStream { remote: local(a)?, established: true, recv_id: 10, send_id: 11, next_seq: 1, window: 0 }
+        assert s.write(a, b"hello", 1000)? == 0
+        assert s.write(a, b"hello", 3001000)? == 5
+        let c = Ledbat {}
+        c.ack(1, 5, 5000, 1180)
+        let before = c.cwnd
+        c.ack(2, 4294967290, 5000, 1180)
+        c.ack(3, 3, 5000, 1180)
+        assert c.cwnd > before && c.base_us == 4294967290
+        for i in 0u64..5000u64 { c.ack(4 + i, 4294967295, 60000000, 1180) }
+        assert c.cwnd >= MSS && c.cwnd <= 1048576 && c.rto_us <= 60000000
+    }
+}
+
+// ---- Trackers: BEP 3, 7, 15, 23 ----
+
+priv fn tracker_ports(raw: [u8]) -> Vec<u16> {
+    let r = parse_tracker(raw) ?? return []
+    let out = Vec.new<u16>()
+    for p in r.peers { out.push(p.addr.port()) }
+    out
+}
+
+test "property mutated tracker replies never trap" (seed: u64) {
+    let s = seed * 65537 + 3
+    let http_reply = b"d8:completei7e10:incompletei2e8:intervali123e5:peers6:abcdef6:peers60:e"
+    let udp_reply = Vec.filled(20, 0u8)
+    udp_reply[3] = 1
+    udp_reply.push_bytes(b"abcdefghijkl")
+    let accepted = 0u64
+    for _ in 0u64..500u64 {
+        let raw = bytes(http_reply)
+        let udp = udp_reply.clone()
+        for _ in 0u64..1 + roll(mut s) % 4 {
+            raw[roll(mut s) % raw.len()] = (roll(mut s) & 255).to_u8()
+            udp[roll(mut s) % udp.len()] = (roll(mut s) & 255).to_u8()
+        }
+        udp.truncate(roll(mut s) % udp.len())
+        if tracker_ports(raw).len() == 1 { accepted += 1 }
+        let ok = try {
+            let r = parse_udp_announce(udp, 0)?
+            r.failure.is_some() || udp.len() >= 20
+        } catch { EngineError.Protocol => true, _ => ? }
+        assert ok
+    }
+    assert accepted < 500 && tracker_ports(http_reply).len() == 1
+}
+
+test "tracker replies in either peer format parse and nonsense is refused" {
+    assert tracker_ports(b"d5:peersld2:ip8:10.0.0.14:porti80eed2:ip8:10.0.0.24:porti0eed2:ip4:evil4:porti1eed4:porti1eei7eee") == [80u16]
+    assert tracker_ports(b"d5:peers6:abcde\x00e") == [25856u16]
+    for raw in ["", "<html>", "d5:peers5:abcdee", "d6:peers65:abcdee", "d5:peers6:abcdee", "li1ee", "d8:intervali-1e", "d8:intervali01ee"] {
+        let refused = try {
+            let _ = parse_tracker(raw)?
+            false
+        } catch { err => err is .Protocol }
+        assert refused
+    }
+    // Out-of-range numbers fall back, and text is cut between characters.
+    assert parse_tracker(b"d8:intervali-5ee")?.interval == 1800
+    let doc = bytes(b"d14:failure reason400:")
+    for _ in 0u64..200u64 { doc.push_bytes([195u8, 169u8]) }
+    doc.push('e')
+    let .Some(text) = parse_tracker(doc)?.failure else {
+        assert false
+        return
+    }
+    assert text.len() == 200
+}
+
+priv fn spoofing_tracker(fd: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let (addr, connect) = datagram(fd) ?? return false
+    let forged = Vec.filled(16, 0u8)
+    let _ = std.sys.Net.send_to(fd, addr, forged) ?? return false
+    let _ = std.sys.Net.send_to(fd, addr, b"\x00\x00\x00") ?? return false
+    let reply = bytes(connect.view_of()[8..16])
+    reply[3] = 1
+    reply.push_u64_be(666)
+    // The right transaction with the wrong action.
+    let _ = std.sys.Net.send_to(fd, addr, reply) ?? return false
+    reply[3] = 0
+    reply.put_u64_be(8, 321)
+    let _ = std.sys.Net.send_to(fd, addr, reply) ?? return false
+    let (_, packet) = datagram(fd) ?? return false
+    if packet.len() != 98 || std.bytes.load_u64_be(packet, 0) != 321 { return false }
+    let out = bytes(packet.view_of()[8..16])
+    out.push_bytes(Vec.filled(12, 0u8))
+    compact(mut out, std.sys.SocketAddr.localhost(4242))
+    out[4] = out[4] ^ 1
+    let _ = std.sys.Net.send_to(fd, addr, out) ?? return false
+    out[4] = out[4] ^ 1
+    let _ = std.sys.Net.send_to(fd, addr, out) ?? return false
+    true
+}
+
+test "BEP 15 ignores replies with a wrong transaction or action" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let addr = local(fd)?
+        scope {
+            let server = fork {
+                let ok = spoofing_tracker(fd)
+                if !ok { stop.cancel() }
+                ok
+            }
+            let reply = udp_announce(addr, example_announce(), stop) ?? TrackerReply {}
+            assert server.join_ok()
+            assert reply.peers.len() == 1 && reply.peers[0].addr.port() == 4242
+        }
+    }
+}
+
+test "a torrent cannot aim announces at private hosts or odd schemes" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, http.LiteralLookup } {
+        let fd = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let port = std.sys.Net.local_port(fd)?
+        for url in ["udp://127.0.0.1:${port}/announce", "http://127.0.0.1:${port}/announce", "udp://0.0.0.0:${port}", "udp://",
+            "file:///etc/passwd", "gopher://127.0.0.1", "UDP", ""] {
+            let refused = try {
+                let _ = announce(url, example_announce(), stop)?
+                false
+            } catch { EngineError.Protocol | EngineError.Io => true, _ => ? }
+            assert refused
+        }
+        assert arrivals(fd)?.is_empty()
+    }
+}
+
+test "announces retry lost events, respect bounds and end with stopped" {
+    provide { std.sys.Host } {
+        let e = SwarmEngine.new("/nonexistent")?
+        let hash = e.add_magnet("magnet:?xt=urn:btih:0101010101010101010101010101010101010101&tr=http%3A%2F%2Ft.example%2Fa", "/nonexistent", false)?
+        let jobs = std.sync.Channel.new<TrackerJob>(32)
+        defer jobs.release()
+        let results = std.sync.Channel.new<TrackerResult>(32)
+        defer results.release()
+        let url = "http://t.example/a"
+        let id = hash.announce_hash()
+        schedule_announces(mut e, jobs, results, 6881, 1000)
+        schedule_announces(mut e, jobs, results, 6881, 2000)
+        assert jobs.recv()?.request.event == .Started && jobs.len() == 0
+        // The tracker never saw us, so `started` has to be sent again.
+        let _ = results.try_send(TrackerResult { url: url.clone(), hash: id, reply: TrackerReply { failure: .Some("down"), interval: 0 } })
+        schedule_announces(mut e, jobs, results, 6881, 3000)
+        assert jobs.len() == 0 && e.torrents[0].trackers[0].due == 33000
+        schedule_announces(mut e, jobs, results, 6881, 33000)
+        assert jobs.recv()?.request.event == .Started
+        let peers = [transfuse.core.PeerEndpoint { addr: std.sys.SocketAddr.localhost(1) }, transfuse.core.PeerEndpoint { addr: host(1, 0) },
+            transfuse.core.PeerEndpoint { addr: host(1, 1) }].to_vec()
+        let _ = results.try_send(TrackerResult { url: url.clone(), hash: id, reply: TrackerReply { peers: move peers, interval: 4294967295 } })
+        schedule_announces(mut e, jobs, results, 6881, 34000)
+        assert e.torrents[0].candidates.len() == 1 && e.torrents[0].trackers[0].due == 34000 + 86400000
+        // Pausing and removing both take us off the tracker, once.
+        e.apply(.Pause { info_hash: hash.to_hex() })?
+        schedule_announces(mut e, jobs, results, 6881, 35000)
+        schedule_announces(mut e, jobs, results, 6881, 36000)
+        assert jobs.recv()?.request.event == .Stopped && jobs.len() == 0
+        let _ = results.try_send(TrackerResult { url: url.clone(), hash: id, reply: TrackerReply {} })
+        e.apply(.Resume { info_hash: hash.to_hex() })?
+        schedule_announces(mut e, jobs, results, 6881, 37000)
+        assert jobs.recv()?.request.event == .Started
+        e.apply(.Remove { info_hash: hash.to_hex(), delete_files: true })?
+        // A reply for a torrent that is gone.
+        let _ = results.try_send(TrackerResult { url: move url, hash: id, reply: TrackerReply {} })
+        schedule_announces(mut e, jobs, results, 6881, 38000)
+        assert jobs.recv()?.request.event == .Stopped && jobs.len() == 0
+    }
+}
+
+// ---- Disk ring ----
+
+priv fn refusal(mut d: DiskRing, b: transfuse.core.BlockSpec, data: [u8]) -> Option<EngineError> needs { std.sys.Fs } {
+    try {
+        let _ = d.write_block(b, data)?
+        .None
+    } catch { err => .Some(err) }
+}
+
+test "property ring accounting never drifts past the cap" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = pattern(32768 * 7 + 5)
+        let d = DiskRing.new(transfuse.proto.parse_torrent(sample_doc(data, 32768))?, dir.path(), 81920)?
+        let s = seed * 31337 + 7
+        for _ in 0u64..400u64 {
+            let piece = (roll(mut s) % 9).to_u32()
+            let b = block(piece, (roll(mut s) % 2).to_u32() * 16384, 16384)
+            let left = d.length(piece)
+            if b.offset < left { b.length = smaller(16384, (left - b.offset).to_u64()).to_u32() }
+            let raw = Vec.filled(b.length.to_u64(), 9u8)
+            if roll(mut s) % 4 != 0 && b.offset < left {
+                let at = piece.to_u64() * 32768 + b.offset.to_u64()
+                raw = bytes(data.view_of()[at..at + b.length.to_u64()])
+            }
+            if roll(mut s) % 9 == 0 { raw.push(1) }
+            let verdict = refusal(mut d, b, raw)
+            assert verdict != .Some(EngineError.Io) && verdict != .Some(EngineError.BadPath)
+            if roll(mut s) % 10 == 0 { d.discard((roll(mut s) % 9).to_u32()) }
+            let sum = 0u64
+            for slot in d.slots { sum += slot.data.len() }
+            assert sum == d.used_bytes() && sum <= d.cap_bytes()
+        }
+        d.clear_pending()
+        assert d.used_bytes() == 0
+        // All that claims to be verified is on disk, whatever was thrown at it.
+        for i in 0u32..8u32 { if d.have.has(i) { assert check_piece(d, i) } }
+    }
+}
+
+test "blocks outside the piece grid are refused before anything is reserved" {
+    provide { std.sys.Host } {
+        let d = DiskRing.new(transfuse.proto.parse_torrent(sample_doc(pattern(20000), 16384))?, "/nonexistent")?
+        for b in [block(2, 0, 1), block(4294967295, 0, 1), block(0, 1, 16383), block(0, 16384, 1), block(0, 0, 16383),
+            block(1, 0, 16384), block(1, 0, 3615), block(0, 4294967295, 1), block(0, 0, 0)] {
+            assert refusal(mut d, b, Vec.filled(b.length.to_u64(), 0u8)) == .Some(EngineError.Range)
+        }
+        assert d.used_bytes() == 0 && d.slots.is_empty()
+        for b in [block(0, 0, 16384), block(0, 4294967295, 4294967295)] {
+            assert (try {
+                let _ = d.read_block(b)?
+                false
+            } catch { err => err is .Range })
+        }
+    }
+}
+
+// A v1 torrent with one file at a hostile path.
+priv fn path_doc(parts: [str], name: str) -> Vec<u8> {
+    let doc = bytes(b"d4:infod5:filesld6:lengthi5e4:pathl")
+    for part in parts {
+        doc.push_bytes(bytes("${part.len()}:"))
+        doc.push_bytes(part)
+    }
+    doc.push_bytes(bytes("eee4:name${name.len()}:"))
+    doc.push_bytes(name)
+    doc.push_bytes(b"12:piece lengthi16384e6:pieces20:")
+    doc.push_bytes(std.crypto.sha1(b"abcde"))
+    doc.push_bytes(b"ee")
+    doc
+}
+
+test "no torrent path leaves the download directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let e = SwarmEngine.new(dir.path())?
+        let hostile: Vec<Vec<str>> = [["..", "x"], ["a", "..", "..", "x"], ["../x"], ["/etc/x"], ["a/b"], ["."], [""], ["..\\x"],
+            ["C:x"], ["\\\\host\\x"], ["x\x00y"], [], ["a", ""]]
+        for parts in hostile {
+            assert (e.add_torrent(path_doc(parts, "ok"), dir.path(), false) ?? transfuse.core.InfoHash.V1([0u8; 20])) == transfuse.core.InfoHash.V1([0u8; 20])
+        }
+        for name in ["..", "../x", "/abs", "a/b", ".", "", "x\\y", "C:", "x\x00"] {
+            let refused = try {
+                let _ = e.add_torrent(path_doc(["f"], name), dir.path(), false)?
+                false
+            } catch { err => err is .Protocol | .BadPath }
+            assert refused
+        }
+        assert e.torrents.is_empty()
+        let _ = e.add_torrent(path_doc(["sub", "f"], "ok"), dir.path(), false)?
+        assert e.torrents[0].disk.meta.files[0].path == "ok/sub/f"
+        for bad in ["%2e%2e/x", "a/%2e%2e"] { assert safe_path(bad) }
+    }
+}
+
+test "a link planted during the download is not followed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let outside = std.r#test.TempDir.new()?
+        defer outside.close_quiet()
+        let data = pattern(100)
+        let e = fresh(dir.path(), data, 16384)?
+        std.sys.Fs.write(outside.join("victim")?, bytes(b"precious"))?
+        std.sys.Fs.symlink(outside.join("victim")?, dir.join("test.bin")?)?
+        let p = join(mut e, 1, true, 1000)?
+        let _ = poke(mut p, mut e, wire([.HaveAll, .Unchoke]), 1000)?
+        assert failure(mut p, mut e, wire([piece_of(data, block(0, 0, 100), 16384)]), 1001) == .Some(EngineError.BadPath)
+        disconnected(mut e, p)
+        // The disk is at fault, not the peer. Stop instead of looping.
+        assert e.torrents[0].paused && e.torrents[0].error.is_some() && e.torrents[0].banned.is_empty()
+        assert std.sys.Fs.read(outside.join("victim")?)? == bytes(b"precious")
+        assert is_idle(e.torrents[0]) && e.torrents[0].done == 0
+        let name = e.torrents[0].key.clone()
+        e.apply(.Remove { info_hash: move name, delete_files: true }) ?? ()
+        assert std.sys.Fs.read(outside.join("victim")?)? == bytes(b"precious")
+    }
+}
+
+test "a full or missing disk stops the transfer with the ring released" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        // The save directory turns out to be a file.
+        std.sys.Fs.write(dir.join("file")?, bytes(b"x"))?
+        let data = pattern(100)
+        let e = fresh(dir.join("file")?, data, 16384)?
+        let p = join(mut e, 1, true, 1000)?
+        let _ = poke(mut p, mut e, wire([.HaveAll, .Unchoke]), 1000)?
+        assert failure(mut p, mut e, wire([piece_of(data, block(0, 0, 100), 16384)]), 1001) == .Some(EngineError.Io)
+        disconnected(mut e, p)
+        assert e.torrents[0].paused && e.torrents[0].error.is_some() && is_idle(e.torrents[0])
+    }
+}
+
+test "nonzero padding is refused before any file is written" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let doc = bytes(b"d4:infod5:filesld6:lengthi3e4:pathl1:aeed4:attr1:p6:lengthi2e4:pathl4:.pad1:2eed6:lengthi0e4:pathl1:zeee4:name1:x12:piece lengthi16384e6:pieces20:")
+        let start = doc.len()
+        doc.push_bytes(std.crypto.sha1(b"abcXY"))
+        doc.push_bytes(b"ee")
+        let bad = DiskRing.new(transfuse.proto.parse_torrent(doc)?, dir.path())?
+        assert refusal(mut bad, block(0, 0, 5), b"abcXY") == .Some(EngineError.Protocol)
+        assert bad.used_bytes() == 0 && !std.sys.Fs.exists(dir.join("a")?)?
+        doc.copy_from_slice(start, std.crypto.sha1(b"abc\x00\x00"), 0, 20)
+        let good = DiskRing.new(transfuse.proto.parse_torrent(doc)?, dir.path())?
+        assert good.write_block(block(0, 0, 5), b"abc\x00\x00")?
+        good.create_empty_files()?
+        assert std.sys.Fs.read(dir.join("a")?)? == bytes(b"abc") && !std.sys.Fs.exists(dir.join(".pad/2")?)?
+        assert std.sys.Fs.read(dir.join("z")?)?.is_empty()
+    }
+}
+
+test "transfers cannot share, overwrite or delete each other's files" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let e = fresh(dir.path(), b"alpha", 5)?
+        let clash = try {
+            let _ = e.add_torrent(sample_doc(b"bravo", 5), dir.path(), false)?
+            false
+        } catch { err => err is .BadPath }
+        assert clash && e.torrents.len() == 1
+        // The same directory, spelled differently.
+        assert (try {
+            let _ = e.add_torrent(sample_doc(b"bravo", 5), "${dir.path()}/x/..", false)?
+            false
+        } catch { err => err is .BadPath })
+        assert (try {
+            let _ = e.add_torrent(sample_doc(b"alpha", 5), "/elsewhere", false)?
+            false
+        } catch { err => err is .Protocol })
+        // A magnet shows its files only later. It must not touch them, not
+        // even when it is removed along with its files.
+        let info = info_of(sample_doc(b"bravo", 5))?
+        let hash = transfuse.core.InfoHash.V1(std.crypto.sha1(info))
+        let _ = e.add_magnet("magnet:?xt=urn:btih:${hash.to_hex()}", dir.path(), false)?
+        std.sys.Fs.write(dir.join("test.bin")?, bytes(b"alpha"))?
+        let p = new_peer(1, transfuse.core.PeerEndpoint { addr: host(1, 1) }, .Some(hash.announce_hash()), e.peer_id, 1000)
+        let budget = DEFAULT_RING_BYTES
+        process_peer(mut p, mut e, hello(hash.announce_hash(), 1, true), 1, 1000, mut budget)?
+        process_peer(mut p, mut e, wire([offer_metadata(info.len())]), 1, 1000, mut budget)?
+        assert failure(mut p, mut e, wire([metadata_part(info, 0)]), 1000) == .Some(EngineError.Closed)
+        assert e.torrents[1].disputed && e.torrents[1].error.is_some()
+        assert (try {
+            e.apply(.Resume { info_hash: hash.to_hex() })?
+            false
+        } catch { err => err is .BadPath })
+        e.apply(.Remove { info_hash: hash.to_hex(), delete_files: true })?
+        assert std.sys.Fs.read(dir.join("test.bin")?)? == bytes(b"alpha")
+    }
+}
+
+test "torrent geometry that overflows is refused" {
+    provide { std.sys.Host } {
+        let e = SwarmEngine.new("/nonexistent")?
+        for size in ["9223372036854775807", "-1", "18446744073709551616", "4611686018427387904"] {
+            let doc = bytes("d4:infod6:lengthi${size}e4:name1:x12:piece lengthi16384e6:pieces20:")
+            doc.push_bytes([0u8; 20])
+            doc.push_bytes(b"ee")
+            let refused = try {
+                let _ = e.add_torrent(doc, "/nonexistent", false)?
+                false
+            } catch { EngineError.Protocol | EngineError.Range => true, _ => ? }
+            assert refused
+        }
+        // A piece that could never fit in the ring.
+        let big = bytes(b"d4:infod6:lengthi134217728e4:name1:x12:piece lengthi134217728e6:pieces20:")
+        big.push_bytes([0u8; 20])
+        big.push_bytes(b"ee")
+        assert (try {
+            let _ = e.add_torrent(big, "/nonexistent", false)?
+            false
+        } catch { EngineError.RingFull | EngineError.Protocol => true, _ => ? })
+        assert e.torrents.is_empty()
+    }
+}
+
+// ---- Churn ----
+
+test "switching the preset, pausing and rechecking release the shared ring" {
+    provide { std.sys.Host } {
+        let data = pattern(65536)
+        let e = fresh("/nonexistent", data, 32768)?
+        let key = e.torrents[0].key.clone()
+        for cmd in [transfuse.core.UiCommand.SetFlowPreset { preset: .Donor }, .Pause { info_hash: key.clone() }, .Recheck { info_hash: key.clone() }] {
+            let p = join(mut e, 1, true, 1000)?
+            let _ = poke(mut p, mut e, wire([.HaveAll, .Unchoke]), 1000)?
+            let _ = poke(mut p, mut e, wire([piece_of(data, block(1, 0, 16384), 32768)]), 1000)?
+            assert e.torrents[0].disk.used_bytes() == 65536
+            e.apply(cmd)?
+            assert is_idle(e.torrents[0]) && failure(mut p, mut e, b"", 1001) == .Some(EngineError.Closed)
+            disconnected(mut e, p)
+            assert is_idle(e.torrents[0])
+            e.torrents[0].paused = false
+        }
+    }
+}
+
+priv fn random_message(mut s: u64, t: Torrent, id: u32, data: [u8], info: [u8]) -> transfuse.proto.WireMessage {
+    let any = (roll(mut s) % 14).to_u32()
+    let b = block(any, 0, 16384)
+    match roll(mut s) % 23 {
+        0 => .Choke, 1 | 2 => .Unchoke, 3 => .Interested, 4 => .NotInterested, 5 => .Have(any),
+        6 => .Bitfield([(roll(mut s) & 255).to_u8(), (roll(mut s) & 240).to_u8()]),
+        7 => .HaveAll, 8 => .HaveNone, 9 => .Request(b), 10 => .Cancel(b), 11 => .AllowedFast(any), 12 => .Reject(b),
+        13 => gossip_of([host(200, any.to_u16())]), 14 => offer_metadata(any.to_u64()),
+        20 | 21 => offer_metadata(info.len()),
+        22 => {
+            let part = bytes(info)
+            if roll(mut s) % 4 == 0 { part[9] = 0 }
+            metadata_part(part, 0)
+        },
+        15 => .Extended { ext_id: 1, payload: bytes(b"d8:msg_typei0e5:piecei0ee") },
+        n => {
+            // Answer a request of ours. One in four answers is corrupt.
+            for r in t.picker.in_flight() {
+                if r.peer != id { continue }
+                return if n == 16 { garbage(r.block) } else { piece_of(data, r.block, 16384) }
+            }
+            .KeepAlive
+        },
+    }
+}
+
+priv fn is_consistent(t: Torrent, peers: [TcpPeerConn]) -> bool {
+    let slots = 0u32
+    let live = 0u64
+    for p in peers {
+        if p.generation != t.generation { continue }
+        live += 1
+        if p.unchoked { slots += 1 }
+    }
+    for r in t.picker.in_flight() {
+        let owned = false
+        for p in peers { if p.id == r.peer && p.generation == t.generation { owned = true } }
+        if !owned { return false }
+    }
+    slots == t.slots && live == t.joined.len() && t.disk.used_bytes() <= t.disk.cap_bytes()
+}
+
+test "property peers and commands in random order never trap or leak" (seed: u64) {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = pattern(196608)
+        let info = info_of(sample_doc(data, 16384))?
+        // Half of the runs start from a magnet and have to find the metadata.
+        let e = if seed % 2 == 0 { fresh(dir.path(), data, 16384)? } else { magnet(dir.path(), info)? }
+        let key = e.torrents[0].key.clone()
+        let s = seed * 48271 + 11
+        let now = 1000u64
+        let peers = Vec.new<TcpPeerConn>()
+        let tag = 0u8
+        let served = 0u32
+        for _ in 0u64..1500u64 {
+            now += if roll(mut s) % 50 == 0 { 31000u64 } else { roll(mut s) % 300 }
+            if peers.len() < 6 && roll(mut s) % 4 == 0 {
+                tag = if tag >= 190 { 1u8 } else { tag + 1 }
+                e.torrents[0].banned.clear()
+                peers.push(join(mut e, tag, roll(mut s) % 2 == 0, now) ?? continue)
+            }
+            match roll(mut s) % 200 {
+                0 => {
+                    e.apply(.Pause { info_hash: key.clone() })?
+                    e.apply(.Resume { info_hash: key.clone() })?
+                },
+                1 => {
+                    served += e.torrents[0].disk.have.count_have()
+                    e.apply(.Recheck { info_hash: key.clone() })?
+                },
+                2 | 3 => {
+                    let skip = roll(mut s) % 3 == 0
+                    e.apply(.SetFilePriority { info_hash: key.clone(), file_index: 0, priority: if skip { .Skip } else { .High } }) ?? ()
+                },
+                4 => e.apply(.SetSequential { info_hash: key.clone(), enabled: roll(mut s) % 2 == 0, playhead_piece: .Some((roll(mut s) & 4294967295).to_u32()) })?,
+                _ => {},
+            }
+            e.torrents[0].checking = 0
+            let _ = e.snapshot(now)
+            if peers.is_empty() { continue }
+            let i = roll(mut s) % peers.len()
+            let id = peers[i].id
+            let raw = wire([random_message(mut s, e.torrents[0], id, data, info), random_message(mut s, e.torrents[0], id, data, info)])
+            if roll(mut s) % 40 == 0 { raw.truncate(roll(mut s) % raw.len()) }
+            if failure(mut peers[i], mut e, raw, now) is .Some(_) || roll(mut s) % 60 == 0 {
+                let p = peers.swap_remove(i)?
+                disconnected(mut e, p)
+            }
+            assert is_consistent(e.torrents[0], peers)
+        }
+        for p in peers { disconnected(mut e, p) }
+        assert is_idle(e.torrents[0])
+        for i in 0u32..e.torrents[0].disk.have.piece_count() { if e.torrents[0].disk.have.has(i) { assert check_piece(e.torrents[0].disk, i) } }
+        served += e.torrents[0].disk.have.count_have()
+        assert served > 0
+    }
+}
+
+priv fn dial(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+}
+
+// Connect, send each part with a few turns of the reactor between, and close
+// right after the last.
+priv fn visit(mut e: SwarmEngine, mut net: Network, parts: [Vec<u8>])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+    fails { EngineError, std.sys.IoError }
+{
+    let sock = dial(net.port())?
+    defer std.sys.Net.close_quiet(move sock)
+    for i in 0u64..parts.len() {
+        if i > 0 { steps(mut e, mut net, 4)? }
+        let _ = std.sys.Net.send(sock, parts[i]) ?? break
+    }
+}
+
+test "removing and adding a torrent again does not trap on its old peers" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let doc = sample_doc(b"hello", 16384)
+        std.sys.Fs.write(dir.join("test.bin")?, bytes(b"hello"))?
+        let e = SwarmEngine.new(dir.path())?
+        let net = Network.bind(std.sys.SocketAddr.localhost(0))?
+        defer net.close()
+        let hash = e.add_torrent(doc, dir.path(), false)?
+        steps(mut e, mut net, 3)?
+        let sock = dial(net.port())?
+        defer std.sys.Net.close_quiet(move sock)
+        let raw = hello(hash.announce_hash(), 1, false)
+        raw.push_bytes(wire([.Interested]))
+        std.sys.Net.send(sock, raw)?
+        steps(mut e, mut net, 10)?
+        assert e.torrents[0].slots == 1
+        e.apply(.Remove { info_hash: hash.to_hex(), delete_files: false })?
+        let _ = e.add_torrent(doc, dir.path(), false)?
+        let _ = std.sys.Net.send(sock, wire([.NotInterested]))?
+        steps(mut e, mut net, 10)?
+        assert is_idle(e.torrents[0]) && net.links.is_empty()
+    }
+}
+
+test "the last block survives an immediate close over TCP and uTP" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        for utp in [false, true] {
+            let dir = std.r#test.TempDir.new()?
+            defer dir.close_quiet()
+            let e = fresh(dir.path(), b"hello", 16384)?
+            let net = Network.bind(std.sys.SocketAddr.localhost(0))?
+            defer net.close()
+            let raw = hello(e.torrents[0].hash.announce_hash(), 1, false)
+            raw.push_bytes(wire([.Bitfield([128]), .Unchoke]))
+            let last = wire([.Piece { piece: 0, offset: 0, data: bytes(b"hello") }])
+            if !utp { visit(mut e, mut net, [raw, last])? } else {
+                let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+                defer std.sys.Net.close_quiet(move sock)
+                let m = UtpMux {}
+                m.connect(sock, std.sys.SocketAddr.localhost(net.port()), 7, 1)?
+                steps(mut e, mut net, 3)?
+                utp_read(mut m, sock, 2)?
+                assert m.streams[0].write(sock, raw, 3)? == raw.len()
+                steps(mut e, mut net, 5)?
+                assert m.streams[0].write(sock, last, 4)? == last.len()
+                m.streams[0].finish(sock, 5)?
+            }
+            steps(mut e, mut net, 10)?
+            assert e.torrents[0].done == 5 && net.links.is_empty()
+            assert is_idle(e.torrents[0])
+        }
+    }
+}
+
+test "a crowd of broken TCP clients leaves nothing behind" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let data = pattern(100000)
+        std.sys.Fs.write(dir.join("test.bin")?, data)?
+        let e = SwarmEngine.new(dir.path())?
+        let hash = e.add_torrent(sample_doc(data, 32768), dir.path(), false)?.announce_hash()
+        let net = Network.bind(std.sys.SocketAddr.localhost(0))?
+        defer net.close()
+        steps(mut e, mut net, 5)?
+        assert e.torrents[0].disk.have.is_complete()
+        let own = transfuse.proto.encode_handshake(transfuse.proto.Handshake.new(hash, e.peer_id, transfuse.proto.Extensions {}))
+        let s = 99u64
+        let crowd: Vec<Vec<Vec<u8>>> = [[noise(mut s, 68)], [hello([3u8; 20], 1, true)], [move own], [bytes(b"GET / HTTP/1.1\r\n\r\n")],
+            [bytes(hello(hash, 1, true).view_of()[0..30])], [], [hello(hash, 1, true), bytes([255u8; 4])],
+            [hello(hash, 1, true), wire([.Interested]), wire([.Request(block(0, 0, 16384))]), wire([.Request(block(9, 0, 1))])],
+            [hello(hash, 1, false), wire([.Interested, .Request(block(3, 0, 131072))])]]
+        for round in 0u64..4u64 {
+            for parts in crowd { visit(mut e, mut net, parts)? }
+            let fuzz = hello(hash, 2, true)
+            fuzz.push_bytes(noise(mut s, 200 * round))
+            visit(mut e, mut net, [fuzz])?
+        }
+        steps(mut e, mut net, 10)?
+        assert net.links.is_empty() && is_idle(e.torrents[0])
+        // The engine still serves an honest peer.
+        let sink = std.r#test.TempDir.new()?
+        defer sink.close_quiet()
+        let other = fresh(sink.path(), data, 32768)?
+        let side = Network.bind(std.sys.SocketAddr.localhost(0))?
+        defer side.close()
+        let id = other.torrents[0].hash
+        other.add_peer(id, transfuse.core.PeerEndpoint { addr: std.sys.SocketAddr.localhost(net.port()) })
+        for _ in 0u64..400u64 {
+            steps(mut e, mut net, 1)?
+            steps(mut other, mut side, 1)?
+        }
+        assert std.sys.Fs.read(sink.join("test.bin")?)? == data
+    }
+}
+
+test "silent connections cannot use up every place" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let e = fresh("/nonexistent", pattern(100), 16384)?
+            e.rates.limits.max_global_peers = 40
+            let net = Network.bind(std.sys.SocketAddr.localhost(0))?
+            defer net.close()
+            let silent = Vec.new<std.os.Fd>()
+            defer { for fd in move silent { std.sys.Net.close_quiet(move fd) } }
+            for _ in 0u64..15u64 {
+                silent.push(dial(net.port())?)
+                steps(mut e, mut net, 1)?
+            }
+            steps(mut e, mut net, 3)?
+            assert net.links.len() == 10
+            // After two seconds of silence the oldest makes room.
+            std.sys.Clock.Test.advance(std.time.millis(2100))
+            let sock = dial(net.port())?
+            defer std.sys.Net.close_quiet(move sock)
+            std.sys.Net.send(sock, hello(e.torrents[0].hash.announce_hash(), 1, true))?
+            steps(mut e, mut net, 5)?
+            assert e.torrents[0].joined.len() == 1 && net.links.len() <= 11
+            // The rest run into the handshake timeout.
+            std.sys.Clock.Test.advance(std.time.millis(15100))
+            steps(mut e, mut net, 3)?
+            assert net.links.len() == 1
+        }
+    }
+}
+
+test "a flood of uTP connections from one address is capped and expires" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Clock.Test } {
+            let e = fresh("/nonexistent", pattern(100), 16384)?
+            let net = Network.bind(std.sys.SocketAddr.localhost(0))?
+            defer net.close()
+            let sock = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+            defer std.sys.Net.close_quiet(move sock)
+            for id in 0u16..200u16 {
+                let _ = std.sys.Net.send_to(sock, std.sys.SocketAddr.localhost(net.port()), utp_packet(ST_SYN, id * 3, 1, 0, b""))?
+                if id % 20 == 0 { steps(mut e, mut net, 1)? }
+            }
+            steps(mut e, mut net, 5)?
+            assert net.mux.streams.len() == 8 && net.links.len() == 8
+            std.sys.Clock.Test.advance(std.time.millis(16000))
+            steps(mut e, mut net, 2)?
+            assert net.mux.streams.is_empty() && net.links.is_empty()
+        }
+    }
+}
+
+test "stealth refuses plain TCP and drops the connections it finds" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let e = fresh("/nonexistent", pattern(100), 16384)?
+        let hash = e.torrents[0].hash
+        let net = Network.bind(std.sys.SocketAddr.localhost(0))?
+        defer net.close()
+        let sock = dial(net.port())?
+        defer std.sys.Net.close_quiet(move sock)
+        std.sys.Net.send(sock, hello(hash.announce_hash(), 1, true))?
+        // And one that has not said yet which torrent it wants.
+        let mute = dial(net.port())?
+        defer std.sys.Net.close_quiet(move mute)
+        steps(mut e, mut net, 5)?
+        assert e.torrents[0].joined.len() == 1 && net.links.len() == 2
+        e.apply(.SetFlowPreset { preset: .Stealth })?
+        steps(mut e, mut net, 5)?
+        assert net.links.is_empty() && is_idle(e.torrents[0])
+        let again = dial(net.port())?
+        defer std.sys.Net.close_quiet(move again)
+        steps(mut e, mut net, 5)?
+        assert net.links.is_empty()
+        // Outgoing connections use uTP even when told of a TCP peer.
+        e.torrents[0].candidates.clear()
+        e.add_peer(hash, transfuse.core.PeerEndpoint { addr: std.sys.SocketAddr.localhost(net.port()) })
+        e.step(mut net, 0)?
+        assert net.links.len() == 1 && net.links[0].fd.is_none()
+    }
+}
+
+test "a swarm finishes although one member leaves halfway" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let data = pattern(600000)
+        let dirs = Vec.new<std.r#test.TempDir>()
+        defer { for d in move dirs { d.close_quiet() } }
+        let nodes = Vec.new<SwarmEngine>()
+        let nets = Vec.new<Network>()
+        defer { for n in move nets { n.close() } }
+        for i in 0u64..4u64 {
+            dirs.push(std.r#test.TempDir.new()?)
+            let dir = dirs[i].path()
+            if i == 0 { std.sys.Fs.write(dirs[i].join("test.bin")?, data)? }
+            let e = SwarmEngine.new(dir)?
+            let hash = e.add_torrent(sample_doc(data, 32768), dir, false)?
+            for n in nets { e.add_peer(hash, transfuse.core.PeerEndpoint { addr: std.sys.SocketAddr.localhost(n.port()) }) }
+            nets.push(Network.bind(std.sys.SocketAddr.localhost(0))?)
+            nodes.push(move e)
+        }
+        for round in 0u64..3000u64 {
+            if nodes.len() == 4 && nodes[3].torrents[0].done > 100000 {
+                let _ = nodes.pop()?
+                let gone = nets.pop()?
+                gone.close()
+            }
+            let done = true
+            for i in 0u64..nodes.len() {
+                nodes[i].step(mut nets[i], 0)?
+                if nodes[i].torrents[0].done != data.len() { done = false }
+            }
+            if done && nodes.len() == 3 { break }
+            if round % 100 == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        assert nodes.len() == 3
+        for i in 0u64..3u64 {
+            assert std.sys.Fs.read(dirs[i].join("test.bin")?)? == data
+            assert nodes[i].torrents[0].disk.used_bytes() == 0
+        }
+    }
+}
+
+// ---- Daemon ----
+
+// Send raw bytes and return everything up to the close, or whatever arrived
+// within three seconds. A failed send means that the server hung up early.
+priv fn talk(port: u16, raw: [u8]) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let sock = dial(port)?
+    defer std.sys.Net.close_quiet(move sock)
+    let _ = std.sys.Net.send(sock, raw) ?? ()
+    std.sys.Net.set_nonblocking(sock, true)?
+    let rx = std.bytes.Bytes.new()
+    for _ in 0u64..3000u64 {
+        let n = try { std.sys.Net.recv_upto(sock, mut rx, 65536)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 9999999u64,
+            std.sys.IoError { .. } => 0u64,
+        }
+        if n == 0 { return std.text.from_utf8_slice(rx.view_of()) ?? "binary" }
+        if n == 9999999 { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    "timeout"
+}
+
+priv fn code(reply: str) -> str { if reply.len() >= 12 { "${reply[9..12]}" } else { "closed" } }
+
+// The status of a request with the given extra header lines.
+priv fn ask(port: u16, line: str, headers: str, body: str = "") -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    code(talk(port, "${line} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")?)
+}
+
+priv const UPGRADE: str = "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+
+test "the daemon checks the token on every route and in every spelling" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let h = EngineHandle.new()
+        defer h.close()
+        let cfg = DaemonConfig { auth_token: .Some("secret") }
+        scope {
+            let srv = fork { daemon_test_server(listener, h, cfg) }
+            defer {
+                h.shutdown()
+                let _ = srv.join_ok()
+            }
+            for line in ["GET /", "GET /index.html", "GET /transfuse.wasm", "GET /api/v1/health", "GET /api/v1/snapshot", "POST /api/v1/command"] {
+                assert ask(port, line, "")? == "401"
+            }
+            for value in ["", "secret", "Bearer", "Bearer ", "Bearer secre", "Bearer secrets", "Bearer SECRET", "Bearer secret x", "Basic secret", "Bearer \"secret\""] {
+                assert ask(port, "GET /api/v1/snapshot", "Authorization: ${value}\r\n")? != "200"
+            }
+            assert ask(port, "GET /ws", UPGRADE)? == "401"
+            assert ask(port, "GET /ws", "${UPGRADE}Authorization: Bearer wrong\r\n")? == "401"
+            assert ask(port, "GET /api/v1/snapshot?token=secret", "")? == "401"
+            assert ask(port, "GET /api/v1/snapshot", "Authorization: Bearer secret\r\n")? == "200"
+            // A proxy may add the token to a request from a hostile page.
+            assert ask(port, "POST /api/v1/command", "Authorization: Bearer secret\r\nOrigin: https://evil.example\r\n", "{}")? == "403"
+        }
+        // An empty token authorises nobody.
+        assert (DaemonConfig.parse(["--auth-token", ""]) ?? DaemonConfig { port: 1 }).port == 1
+    }
+}
+
+test "web pages elsewhere cannot command the daemon" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let h = EngineHandle.new()
+        defer h.close()
+        scope {
+            let srv = fork { daemon_test_server(listener, h, DaemonConfig {}) }
+            defer {
+                h.shutdown()
+                let _ = srv.join_ok()
+            }
+            let tick = transfuse.core.encode_command_json(.Tick { dt_ms: 1 })
+            for origin in ["https://evil.example", "null", "http://127.0.0.1", "http://127.0.0.1:${port}.evil.example", "http://localhost:${port}", ""] {
+                assert ask(port, "POST /api/v1/command", "Origin: ${origin}\r\nContent-Type: text/plain\r\n", tick)? == "403"
+                assert ask(port, "GET /ws", "${UPGRADE}Origin: ${origin}\r\n")? == "403"
+            }
+            assert ask(port, "POST /api/v1/command", "Origin: http://127.0.0.1:${port}\r\n", tick)? == "200"
+            // DNS rebinding: the name belongs to the attacker, the address is ours.
+            for (name, want) in [("evil.example", "403"), ("evil.example:${port}", "403"), ("127.0.0.1.evil.example", "403"),
+                ("localhost:${port}", "200"), ("LOCALHOST", "200"), ("[::1]:${port}", "200"), ("127.0.0.1", "200")] {
+                let raw = "GET /api/v1/snapshot HTTP/1.1\r\nHost: ${name}\r\nConnection: close\r\n\r\n"
+                assert code(talk(port, raw)?) == want
+            }
+        }
+    }
+}
+
+test "static files cannot be traversed and bad input leaves the daemon healthy" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        std.sys.Fs.write(dir.join("secret")?, bytes(b"TOPSECRET"))?
+        std.sys.Fs.make_dir_all(dir.join("web")?)?
+        std.sys.Fs.write(dir.join("web/hidden")?, bytes(b"TOPSECRET"))?
+        std.sys.Fs.write(dir.join("web/transfuse.wasm")?, bytes(b"wasm"))?
+        std.sys.Fs.symlink(dir.join("secret")?, dir.join("web/index.html")?)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let h = EngineHandle.new()
+        defer h.close()
+        let cfg = DaemonConfig { web_dir: .Some(dir.join("web")?) }
+        scope {
+            let srv = fork { daemon_test_server(listener, h, cfg) }
+            defer {
+                h.shutdown()
+                let _ = srv.join_ok()
+            }
+            for path in ["/../secret", "/%2e%2e/secret", "/..%2fsecret", "/%2e%2e%2fsecret", "/..\\secret", "//secret", "/transfuse.wasm/../../secret",
+                "/hidden", "/transfuse.wasm%00", "/./hidden", "/index.html", "/", "http://x/../secret", "/api/v1/../../secret", "secret", "*"] {
+                let reply = talk(port, "GET ${path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                assert code(reply) != "200" && !std.text.contains(reply, "TOPSECRET")
+            }
+            let wasm = talk(port, "GET /transfuse.wasm HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+            assert wasm.ends_with("wasm") && std.text.contains(std.text.lower(wasm), "x-content-type-options: nosniff")
+
+            let command = "POST /api/v1/command"
+            let nested = ""
+            for _ in 0u64..100000u64 { nested.push("[") }
+            for body in ["", "{", "null", "[]", "{\"Tick\":{\"dt_ms\":-1}}", "{\"Tick\":{\"dt_ms\":1e99}}", "{\"Nope\":{}}", "\"Tick\"", "\\u0000", nested,
+                "{\"Pause\":{\"info_hash\":7}}"] {
+                assert ask(port, command, "", body)? == "400"
+            }
+            let escape = transfuse.core.encode_command_json(.AddMagnet { uri: "magnet:?xt=urn:btih:0101010101010101010101010101010101010101",
+                save_dir: .Some("/etc"), sequential: false })
+            assert ask(port, command, "", escape)? == "403"
+            // Refused on the header alone, before any of the body is read.
+            let huge = "${command} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999999\r\n\r\n"
+            assert code(talk(port, huge)?) == "413"
+            for raw in ["\r\n\r\n", "GET\r\n\r\n", "GET / HTTP/9.9\r\n\r\n", "POST /api/v1/command HTTP/1.1\r\nHost: localhost\r\nContent-Length: -1\r\n\r\n",
+                "POST /api/v1/command HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"] {
+                assert code(talk(port, "${raw}")?) != "200"
+            }
+            // Broken frames cost their sender the socket and nobody else.
+            let start = "GET /ws HTTP/1.1\r\nHost: localhost\r\n${UPGRADE}\r\n"
+            for frame in [bytes([129u8, 2u8, 123u8, 125u8]), bytes([129u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8]),
+                bytes([130u8, 129u8, 0u8, 0u8, 0u8, 0u8, 1u8]), bytes([128u8, 129u8, 0u8, 0u8, 0u8, 0u8, 1u8]), bytes([241u8, 128u8, 0u8, 0u8, 0u8, 0u8]),
+                bytes([137u8, 254u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8])] {
+                let raw = bytes(start)
+                raw.push_bytes(frame)
+                let reply = talk(port, raw)?
+                assert reply != "timeout"
+            }
+            assert ask(port, "GET /api/v1/health", "")? == "200"
+            assert h.commands.len() == 0
+        }
+    }
+}
+
+test "peer hints in a magnet accept IPv6 and skip nonsense" {
+    provide { std.sys.Host } {
+        let e = SwarmEngine.new("/nonexistent")?
+        let hints = "&x.pe=%5B2001%3Adb8%3A%3A1%5D%3A7&x.pe=10.0.0.1%3A8&x.pe=evil.example%3A9&x.pe=10.0.0.1%3A0&x.pe=%5B&x.pe=&x.pe=224.0.0.1%3A5"
+        let _ = e.add_magnet("magnet:?xt=urn:btih:0101010101010101010101010101010101010101${hints}", "/nonexistent", false)?
+        assert e.torrents[0].candidates.len() == 2
+        assert e.torrents[0].candidates[0].addr == std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse("2001:db8::1")?, 7)
+        assert e.torrents[0].candidates[1].addr == host(1, 8)
+    }
+}
+
+test "commands for unknown or bare transfers fail without side effects" {
+    provide { std.sys.Host } {
+        let e = magnet("/nonexistent", b"unknown")?
+        let key = e.torrents[0].key.clone()
+        let bad: Vec<transfuse.core.UiCommand> = [.Pause { info_hash: "" }, .Remove { info_hash: "../x", delete_files: true },
+            .SwitchHost { host_id: "evil" }, .AddMagnet { uri: "magnet:?", save_dir: .None, sequential: false },
+            .AddTorrentBytes { bencode_base64: "%%%", save_dir: .None, sequential: false },
+            .AddMagnet { uri: "magnet:?xt=urn:btih:${key}", save_dir: .None, sequential: false },
+            .SetFilePriority { info_hash: key.clone(), file_index: 0, priority: .High },
+            .SetFilePriority { info_hash: key.clone(), file_index: 4294967295, priority: .Skip }]
+        for cmd in bad {
+            let refused = try {
+                e.apply(cmd)?
+                false
+            } catch { EngineError.Range | EngineError.Protocol => true, _ => ? }
+            assert refused
+        }
+        for cmd in [transfuse.core.UiCommand.SetSequential { info_hash: key.clone(), enabled: true, playhead_piece: .Some(4294967295) },
+            .Recheck { info_hash: key.clone() }, .Reannounce { info_hash: key.clone() }, .Pause { info_hash: key.clone() },
+            .Resume { info_hash: key.clone() }] { e.apply(cmd)? }
+        let snap = e.snapshot(1000)
+        assert snap.torrents.len() == 1 && snap.torrents[0].status is .Metadata && snap.torrents[0].sequential_playhead_pct == 1000
+    }
+}

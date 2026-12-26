@@ -1,0 +1,200 @@
+namespace transfuse.engine
+
+priv fn local_host() -> transfuse.core.HostTarget {
+    transfuse.core.HostTarget { id: "local", label: "Transfuse", kind: .Local, endpoint: "", connected: true, rtt_ms: 0 }
+}
+
+priv fn empty_snapshot() -> transfuse.core.UiSnapshot {
+    transfuse.core.UiSnapshot { seq: 0, timestamp_ms: 0, host: local_host(), available_hosts: [local_host()],
+        flow_preset: .OpenVein, global_down_bps: 0, global_up_bps: 0, dht_nodes: 0, open_connections: 0,
+        disk_ring_used_bytes: 0, disk_ring_cap_bytes: DEFAULT_RING_BYTES, rss_bytes: 0, cpu_pct_tenths: 0,
+        ecg_history: [], torrents: [], selected: .None }
+}
+
+priv fn status(t: Torrent) -> transfuse.core.TransferStatus {
+    if t.error.is_some() { return .Error }
+    if t.paused { return .Paused }
+    if t.info.is_empty() || !t.disk.fetch.files.is_empty() { return .Metadata }
+    if t.checking > 0 { return .Checking }
+    if t.disk.have.is_complete() { return .Seeding }
+    if t.sequential { .Streaming } else { .Downloading }
+}
+
+priv fn summary(t: Torrent) -> transfuse.core.TorrentSummary {
+    let n = t.disk.have.piece_count()
+    let ratio = t.uploaded.to_f64() / larger(t.done, 1).to_f64()
+    let seeders = 0u32
+    for p in t.peers { if p.is_seed { seeders += 1 } }
+    let available = 0u64
+    for i in 0u32..n { available += t.availability.rarity(i).to_u64() }
+    transfuse.core.TorrentSummary {
+        info_hash: t.key.clone(), name: t.disk.meta.name.clone(), status: status(t),
+        total_bytes: t.total, done_bytes: t.done, uploaded_bytes: t.uploaded, down_bps: t.down, up_bps: t.up,
+        eta_secs: if t.down == 0 { .None } else if t.done >= t.total { .Some(0) } else { .Some((t.total - t.done) / t.down) },
+        ratio: ratio, blood_type: transfuse.core.blood_type_from_ratio(ratio), sequential_enabled: t.sequential,
+        sequential_playhead_pct: smaller(1000, t.playhead.to_u64() * 1000 / larger(n.to_u64(), 1)).to_u16(),
+        seeders: seeders, leechers: t.peers.len().to_u32() - seeders, connected_peers: t.peers.len().to_u32(),
+        availability_tenths: (available * 10 / larger(n.to_u64(), 1)).to_u32(),
+        piece_count: n, verified_pieces: t.disk.have.count_have(), micro_strip: transfuse.proto.rollup_micro_strip(t.states),
+        error_message: t.error.clone() }
+}
+
+priv fn magnet_escape(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out = Vec.with_capacity<u8>(raw.len())
+    let hex = b"0123456789ABCDEF"
+    for b in raw {
+        let ok = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+            b == '-' || b == '_' || b == '.' || b == '~'
+        if ok {
+            out.push(b)
+        } else {
+            out.push('%')
+            out.push(hex[(b / 16u8).to_u64()])
+            out.push(hex[(b % 16u8).to_u64()])
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn detail_magnet_uri(t: Torrent) -> str {
+    if t.magnet_uri is .Some(uri) && uri != "" { return uri.clone() }
+    let out = "magnet:?"
+    let has_v1 = false
+    if t.hash.v1_bytes() is .Some(v1) {
+        out = "${out}xt=urn:btih:${std.enc.hex_str(v1)}"
+        has_v1 = true
+    }
+    if t.hash.v2_bytes() is .Some(v2) {
+        let sep = if has_v1 { "&" } else { "" }
+        out = "${out}${sep}xt=urn:btmh:1220${std.enc.hex_32(v2)}"
+    }
+    if t.disk.meta.name != "" {
+        out = "${out}&dn=${magnet_escape(t.disk.meta.name)}"
+    }
+    let added = 0u64
+    for tr in t.trackers {
+        if added >= 5u64 { break }
+        if tr.view_data.url != "" {
+            out = "${out}&tr=${magnet_escape(tr.view_data.url)}"
+            added += 1u64
+        }
+    }
+    out
+}
+
+priv fn detail(t: Torrent, now: u64) -> transfuse.core.TorrentDetail {
+    let files = Vec.new<transfuse.core.FileView>()
+    let size = t.disk.meta.piece_length.to_u64()
+    for f in t.disk.meta.files {
+        if f.is_padding { continue }
+        let count = 0u64
+        let end = f.offset + f.length
+        for i in (f.offset / size)..((end + size - 1) / size) {
+            if t.disk.have.has(i.to_u32()) {
+                count += smaller(end, (i + 1) * size) - larger(f.offset, i * size)
+            }
+        }
+        files.push(transfuse.core.FileView { index: f.index, path: f.path.clone(), size_bytes: f.length,
+            done_bytes: count, priority: t.priorities[f.index.to_u64()] })
+    }
+    let trackers = Vec.new<transfuse.core.TrackerView>()
+    for tr in t.trackers {
+        let row = tr.view_data.clone()
+        row.next_announce_secs = ((larger(tr.due, now) - now) / 1000).to_u32()
+        trackers.push(move row)
+    }
+    let states = Vec.new<u8>()
+    let take = smaller(t.states.len(), 65536)
+    for i in 0u64..take { states.push(t.states[i * t.states.len() / take]) }
+    transfuse.core.TorrentDetail { info_hash: t.key.clone(), piece_count: t.disk.have.piece_count(),
+        piece_length: t.disk.meta.piece_length, hash_mode: t.hash.hash_mode_label(), save_dir: t.disk.root.clone(),
+        magnet_uri: detail_magnet_uri(t),
+        piece_states: move states, files: move files, peers: t.peers.clone(), trackers: move trackers }
+}
+
+pub fn SwarmEngine.snapshot(mut e: SwarmEngine, now_ms: u64) -> transfuse.core.UiSnapshot {
+    let snap = empty_snapshot()
+    e.seq += 1
+    snap.seq = e.seq
+    snap.timestamp_ms = now_ms
+    snap.flow_preset = e.preset
+    let settings = e.settings.clone()
+    settings.save_dir = e.root.clone()
+    snap.settings = move settings
+    snap.dht_nodes = e.dht.routing_table_node_count()
+    let dt = larger(now_ms, e.last) - e.last
+    let sample = e.last == 0 || dt >= 500
+    let verified = 0u32
+    for t in mut e.torrents {
+        if sample {
+            t.down = (t.downloaded - t.prev_down) * 1000 / larger(dt, 1)
+            t.up = (t.uploaded - t.prev_up) * 1000 / larger(dt, 1)
+            t.prev_down = t.downloaded
+            t.prev_up = t.uploaded
+        }
+        for state in mut t.states { if state == 1 { state = 0 } }
+        for pending in t.picker.in_flight() { t.states[pending.block.piece.to_u64()] = 1 }
+        snap.global_down_bps += t.down
+        snap.global_up_bps += t.up
+        snap.open_connections += t.peers.len().to_u32()
+        snap.disk_ring_used_bytes += t.disk.used_bytes()
+        verified += t.disk.have.count_have()
+        snap.torrents.push(summary(t))
+        if e.selected == t.key { snap.selected = .Some(detail(t, now_ms)) }
+    }
+    if sample {
+        e.last = now_ms
+        if e.history.len() == 64 { e.history.drop_front(1) }
+        e.history.push(transfuse.core.EcgSample { t_ms: now_ms, down_bps: snap.global_down_bps,
+            up_bps: snap.global_up_bps, verified_pieces: verified })
+    }
+    snap.ecg_history = e.history.clone()
+    snap
+}
+
+pub struct EngineHandle {
+    priv commands: std.sync.Channel<transfuse.core.UiCommand>
+    priv latest: std.sync.Shared<std.sync.Mutex<transfuse.core.UiSnapshot>>
+    priv stop: std.tasks.CancelSource
+}
+
+pub fn EngineHandle.new() -> EngineHandle {
+    EngineHandle { commands: std.sync.Channel.new<transfuse.core.UiCommand>(128),
+        latest: std.sync.Shared.new_mutex(empty_snapshot()), stop: std.tasks.CancelSource.new() }
+}
+
+pub fn EngineHandle.shutdown(h: EngineHandle) {
+    h.stop.cancel()
+    h.commands.close()
+}
+
+pub fn EngineHandle.close(move h: EngineHandle) {
+    h.shutdown()
+    let EngineHandle { commands, latest, stop } = move h
+    commands.release()
+    latest.release_mutex()
+    stop.close()
+}
+
+pub fn EngineHandle.snapshot(h: EngineHandle) -> transfuse.core.UiSnapshot {
+    std.sync.Shared.with_mutex(h.latest) { s => s.clone() }
+}
+
+pub fn EngineHandle.dispatch(h: EngineHandle, move cmd: transfuse.core.UiCommand) fails { transfuse.core.SessionError } {
+    if h.commands.try_send(move cmd) is .Err(_) {
+        fail transfuse.core.SessionError.Disconnected { detail: "Engine command queue unavailable" }
+    }
+}
+
+pub layer TransfuseSession.Local(handle: EngineHandle): transfuse.core.TransfuseSession {
+    fn poll_snapshot() -> Option<transfuse.core.UiSnapshot> fails { transfuse.core.SessionError } {
+        .Some(handle.snapshot())
+    }
+
+    fn dispatch(move cmd: transfuse.core.UiCommand) fails { transfuse.core.SessionError } {
+        handle.dispatch(move cmd)?
+    }
+
+    fn host_info() -> transfuse.core.HostTarget { local_host() }
+}

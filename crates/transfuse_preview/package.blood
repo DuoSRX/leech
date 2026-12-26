@@ -1,0 +1,11 @@
+Package {
+    name: "transfuse_preview"
+    entry: "transfuse.preview.main"
+    deps: [
+        Dep { name: "transfuse_core" }
+        Dep { name: "transfuse_ui", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "image", source: .Blood }
+    ]
+}

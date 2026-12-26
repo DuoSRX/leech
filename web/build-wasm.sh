@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
-export PATH="$HOME/.blood/bin:$PATH"
+export PATH="$PATH:$HOME/.blood/bin"
+BLOOD="${BLOOD:-blood}"
 if [ -z "${BLOOD_CC:-}" ] && [ "$(uname -s)" = Linux ]; then
     export BLOOD_CC=clang
 elif [ -z "${BLOOD_CC:-}" ] && command -v brew >/dev/null 2>&1; then
@@ -26,14 +27,14 @@ if [ "$(uname -s)" = Linux ]; then
     if [ -f "$builtins" ]; then
         tmp=$(mktemp -d)
         trap 'rm -rf "$tmp"' EXIT
-        export LEECH_WASM_LD="${BLOOD_WASM_LD:-wasm-ld}" LEECH_BUILTINS="$builtins"
+        export TRANSFUSE_WASM_LD="${BLOOD_WASM_LD:-wasm-ld}" TRANSFUSE_BUILTINS="$builtins"
         cat > "$tmp/wasm-ld" <<'EOF'
 #!/bin/sh
-exec "$LEECH_WASM_LD" "$@" --undefined=__truncsfhf2 --undefined=__extendhfsf2 "$LEECH_BUILTINS"
+exec "$TRANSFUSE_WASM_LD" "$@" --undefined=__truncsfhf2 --undefined=__extendhfsf2 "$TRANSFUSE_BUILTINS"
 EOF
         chmod +x "$tmp/wasm-ld"
         BLOOD_WASM_LD="$tmp/wasm-ld"
     fi
 fi
 export BLOOD_WASM_LD
-blood build leech_wasm --target wasm32-unknown-unknown --emit cdylib -o web/leech.wasm
+"$BLOOD" build transfuse_wasm --target wasm32-unknown-unknown --emit cdylib -o web/transfuse.wasm

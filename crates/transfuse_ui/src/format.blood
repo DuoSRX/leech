@@ -1,0 +1,135 @@
+/// Human-readable numbers and names. Everything here runs when a snapshot is ingested, never while
+/// drawing, so `draw` only ever borrows finished strings.
+///
+/// Transfer sizes and rates are decimal (MB, GB) to agree with file managers; engine memory and
+/// piece sizes are binary and always say so (MiB).
+namespace transfuse.ui
+
+/// A number and its unit, split so the two can be set at different sizes.
+pub struct Quantity {
+    pub num: str
+    pub unit: str
+}
+
+priv fn three_digits(value: u64, unit: u64) -> str {
+    let whole = value / unit
+    if whole >= 100u64 {
+        let rounded = if value % unit >= unit / 2u64 { whole + 1u64 } else { whole }
+        return "$rounded"
+    }
+    let tenths = value / (unit / 10u64)
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+pub fn quantity(n: u64) -> Quantity {
+    if n >= 1_000_000_000_000_000_000u64 { Quantity { num: three_digits(n, 1_000_000_000_000_000_000u64), unit: "EB" } }
+    else if n >= 1_000_000_000_000_000u64 { Quantity { num: three_digits(n, 1_000_000_000_000_000u64), unit: "PB" } }
+    else if n >= 1_000_000_000_000u64 { Quantity { num: three_digits(n, 1_000_000_000_000u64), unit: "TB" } }
+    else if n >= 1_000_000_000u64 { Quantity { num: three_digits(n, 1_000_000_000u64), unit: "GB" } }
+    else if n >= 1_000_000u64 { Quantity { num: three_digits(n, 1_000_000u64), unit: "MB" } }
+    else if n >= 1_000u64 { Quantity { num: "${n / 1_000u64}", unit: "KB" } }
+    else { Quantity { num: "${n}", unit: "B" } }
+}
+
+pub fn size_text(n: u64) -> str {
+    let q = quantity(n)
+    "${q.num} ${q.unit}"
+}
+
+pub fn rate_text(bps: u64) -> str {
+    let q = quantity(bps)
+    "${q.num} ${q.unit}/s"
+}
+
+/// Mebibytes, for engine memory, ring buffer and piece lengths.
+pub fn mib_text(n: u64) -> str {
+    let mib = 1_048_576u64
+    if n >= mib && n % mib == 0u64 { return "${n / mib} MiB" }
+    if n < mib { return "${n / 1024u64} KiB" }
+    "${three_digits(n, mib)} MiB"
+}
+
+/// Thousands separators, for counts.
+pub fn count_text(n: u64) -> str {
+    if n < 1_000u64 { return "$n" }
+    let low = n % 1_000u64
+    let pad = if low < 10u64 { "00" } else if low < 100u64 { "0" } else { "" }
+    "${count_text(n / 1_000u64)},${pad}${low}"
+}
+
+/// Two units at most: "2 min 11 s", "1 h 04 min", "3 d 5 h".
+pub fn eta_text(eta: Option<u64>) -> str {
+    let .Some(secs) = eta else { return "" }
+    if secs < 60u64 { return "$secs s" }
+    if secs < 3_600u64 { return "${secs / 60u64} min ${secs % 60u64} s" }
+    if secs < 86_400u64 { return "${secs / 3_600u64} h ${(secs % 3_600u64) / 60u64} min" }
+    "${secs / 86_400u64} d ${(secs % 86_400u64) / 3_600u64} h"
+}
+
+pub fn permille(part: u64, whole: u64) -> u64 {
+    if whole == 0u64 { return 0u64 }
+    if part >= whole { return 1_000u64 }
+    if part <= std.u64.MAX / 1_000u64 { return part * 1_000u64 / whole }
+    // Find the greatest k with ceil(k * whole / 1000) <= part, without a wide product.
+    let lo = 0u64
+    let hi = 1_000u64
+    while hi - lo > 1u64 {
+        let k = (lo + hi) / 2u64
+        let threshold = whole / 1_000u64 * k + (whole % 1_000u64 * k + 999u64) / 1_000u64
+        if threshold <= part { lo = k } else { hi = k }
+    }
+    lo
+}
+
+/// "62.1%", without a pointless ".0" at the ends.
+pub fn permille_text(p: u64) -> str {
+    if p >= 1_000u64 { return "100%" }
+    if p == 0u64 { return "0%" }
+    "${p / 10u64}.${p % 10u64}%"
+}
+
+pub fn ratio_text(r: f64) -> str {
+    if !(r > 0.0) { return "0.00" }
+    if r >= 1000.0 { return "999+" }
+    let cents = (r * 100.0 + 0.5).to_u64()
+    let frac = cents % 100u64
+    let pad = if frac < 10u64 { "0" } else { "" }
+    "${cents / 100u64}.${pad}${frac}"
+}
+
+/// Advance of one ASCII byte in ems for the system sans, rounded up. Only used to decide where a
+/// long name gets its ellipsis; the box it lands in still clips.
+priv fn advance_em(c: u8) -> f32 {
+    if c == ' ' { 0.28 }
+    else if c == '.' || c == ',' || c == ':' || c == '\'' || c == '|' || c == '!' { 0.29 }
+    else if c == 'i' || c == 'j' || c == 'l' || c == 'I' { 0.27 }
+    else if c == 'f' || c == 't' || c == 'r' || c == '(' || c == ')' || c == '-' || c == '/' { 0.39 }
+    else if c == 'm' || c == 'w' || c == 'M' || c == 'W' || c == '_' { 0.85 }
+    else if c >= 'A' && c <= 'Z' { 0.70 }
+    else if c >= '0' && c <= '9' { 0.63 }
+    else { 0.57 }
+}
+
+/// `s` shortened with an ellipsis so it sets within `width` points at `pt`.
+pub fn fit_text(s: str, pt: f32, width: f32) -> str {
+    let budget = width / pt
+    let n = std.text.len(s)
+    let used: f32 = 0.0
+    let cut: u64 = 0
+    for i in 0u64..n {
+        let c = std.text.byte(s, i)
+        if c >= 128u8 && c < 192u8 { continue }
+        if used + 0.85 <= budget { cut = i }
+        used = used + (if c >= 192u8 { 0.75 } else { advance_em(c) })
+        if used > budget {
+            let head = std.text.trim_end(s[0u64..cut])
+            return "${head}…"
+        }
+    }
+    s.clone()
+}
+
+/// Stable, copyable identity for a torrent, so click messages never carry a heap string.
+pub fn torrent_key(info_hash: str) -> u64 {
+    std.hash.fnv1a(std.bytes.of_str(info_hash).view_of())
+}

@@ -117,7 +117,7 @@ jobs:
           NOTARY_KEY: ${{ secrets.NOTARY_PRIVATE_KEY }}
         run: |
           set -eu
-          kc_path="$RUNNER_TEMP/leech-signing.keychain-db"
+          kc_path="$RUNNER_TEMP/transfuse-signing.keychain-db"
           kc_pass=$(openssl rand -hex 24)
           p12_path="$RUNNER_TEMP/certificate.p12"
 
@@ -169,16 +169,16 @@ jobs:
       - name: Clean up signing keychain and credentials
         if: always()
         run: |
-          security delete-keychain "$RUNNER_TEMP/leech-signing.keychain-db" 2>/dev/null || true
+          security delete-keychain "$RUNNER_TEMP/transfuse-signing.keychain-db" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/notary.p8"
 
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Leech-${{ steps.meta.outputs.tag }}-macOS-arm64
+          name: Transfuse-${{ steps.meta.outputs.tag }}-macOS-arm64
           path: |
-            dist/Leech-macOS-arm64.dmg
-            dist/Leech-macOS-arm64.zip
+            dist/Transfuse-macOS-arm64.dmg
+            dist/Transfuse-macOS-arm64.zip
           if-no-files-found: error
 
   package-linux:
@@ -217,21 +217,21 @@ jobs:
         run: |
           blood pkg fetch
           blood check
-          blood test --release crates/leech_core crates/leech_proto crates/leech_engine crates/leech_daemon
+          blood test --release crates/transfuse_core crates/transfuse_proto crates/transfuse_engine crates/transfuse_daemon
 
       - name: Build daemon and bundle web deck
         run: |
           make daemon wasm
-          .build/leech-daemon --version
+          .build/transfuse-daemon --version
           mkdir -p dist/web
-          cp .build/leech-daemon dist/
-          cp web/{index.html,deck.js,leech.wasm} dist/web/
-          tar -C dist -czf dist/Leech-daemon-linux-${{ matrix.arch }}.tar.gz leech-daemon web
+          cp .build/transfuse-daemon dist/
+          cp web/{index.html,deck.js,transfuse.wasm} dist/web/
+          tar -C dist -czf dist/Transfuse-daemon-linux-${{ matrix.arch }}.tar.gz transfuse-daemon web
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Leech-daemon-linux-${{ matrix.arch }}
-          path: dist/Leech-daemon-linux-${{ matrix.arch }}.tar.gz
+          name: Transfuse-daemon-linux-${{ matrix.arch }}
+          path: dist/Transfuse-daemon-linux-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
   publish:
@@ -251,7 +251,7 @@ jobs:
       - name: Checksum all four packages
         working-directory: dist
         run: |
-          sha256sum Leech-macOS-arm64.{dmg,zip} Leech-daemon-linux-{x86_64,arm64}.tar.gz > SHA256SUMS
+          sha256sum Transfuse-macOS-arm64.{dmg,zip} Transfuse-daemon-linux-{x86_64,arm64}.tar.gz > SHA256SUMS
           sha256sum --check SHA256SUMS
 
       - name: Publish GitHub Release
@@ -267,21 +267,21 @@ jobs:
             cat > "$notes" <<'EOF'
           ## Install (macOS 14+ · Apple silicon)
 
-          1. Download **`Leech-macOS-arm64.dmg`** (or **`Leech-macOS-arm64.zip`**) below.
-          2. Open the disk image and drag **Leech** into **Applications**.
-          3. Launch **Leech** (Developer ID signed and notarized by Apple).
+          1. Download **`Transfuse-macOS-arm64.dmg`** (or **`Transfuse-macOS-arm64.zip`**) below.
+          2. Open the disk image and drag **Transfuse** into **Applications**.
+          3. Launch **Transfuse** (Developer ID signed and notarized by Apple).
 
-          Includes the bundled WebAssembly remote seedbox deck (`Leech.app/Contents/Resources/web`).
+          Includes the bundled WebAssembly remote seedbox deck (`Transfuse.app/Contents/Resources/web`).
           EOF
           else
             cat > "$notes" <<'EOF'
           ## Install (macOS 14+ · Apple silicon)
 
-          1. Download **`Leech-macOS-arm64.dmg`** (or **`Leech-macOS-arm64.zip`**) below.
-          2. Open the disk image and drag **Leech** into **Applications**.
+          1. Download **`Transfuse-macOS-arm64.dmg`** (or **`Transfuse-macOS-arm64.zip`**) below.
+          2. Open the disk image and drag **Transfuse** into **Applications**.
           3. Because this release is **ad-hoc signed** (not notarized), clear the macOS download quarantine before launching:
              ```sh
-             xattr -dr com.apple.quarantine /Applications/Leech.app
+             xattr -dr com.apple.quarantine /Applications/Transfuse.app
              ```
           EOF
           fi
@@ -290,25 +290,25 @@ jobs:
 
           ## Linux seedbox (x86_64 or arm64)
 
-          Extract the matching tarball and run `./leech-daemon --save-dir ./downloads` from the extracted directory.
-          Open `http://127.0.0.1:7878`. Set `LEECH_AUTH_TOKEN` and use a TLS proxy for remote access.
+          Extract the matching tarball and run `./transfuse-daemon --save-dir ./downloads` from the extracted directory.
+          Open `http://127.0.0.1:7878`. Set `TRANSFUSE_AUTH_TOKEN` and use a TLS proxy for remote access.
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" \
-              dist/Leech-macOS-arm64.dmg \
-              dist/Leech-macOS-arm64.zip \
-              dist/Leech-daemon-linux-{x86_64,arm64}.tar.gz \
+              dist/Transfuse-macOS-arm64.dmg \
+              dist/Transfuse-macOS-arm64.zip \
+              dist/Transfuse-daemon-linux-{x86_64,arm64}.tar.gz \
               dist/SHA256SUMS \
               --clobber
           else
             gh release create "$TAG" \
-              dist/Leech-macOS-arm64.dmg \
-              dist/Leech-macOS-arm64.zip \
-              dist/Leech-daemon-linux-{x86_64,arm64}.tar.gz \
+              dist/Transfuse-macOS-arm64.dmg \
+              dist/Transfuse-macOS-arm64.zip \
+              dist/Transfuse-daemon-linux-{x86_64,arm64}.tar.gz \
               dist/SHA256SUMS \
               --target "$GITHUB_SHA" \
-              --title "Leech $TAG" \
+              --title "Transfuse $TAG" \
               --notes-file "$notes" \
               --generate-notes
           fi

@@ -66,20 +66,20 @@ function upload(text, send) {
 
 function flushCommands() {
   for (;;) {
-    const size = wasm.leech_wasm_take_command_json(0, 0)
+    const size = wasm.transfuse_wasm_take_command_json(0, 0)
     if (!size) break
     const p = reserve('command', size)
-    wasm.leech_wasm_take_command_json(p, size)
+    wasm.transfuse_wasm_take_command_json(p, size)
     if (socket?.readyState === WebSocket.OPEN) {
       socket.send(decoder.decode(new Uint8Array(wasm.memory.buffer, p, size)))
     }
   }
-  if (!wasm.leech_wasm_take_action_json) return
+  if (!wasm.transfuse_wasm_take_action_json) return
   for (;;) {
-    const size = wasm.leech_wasm_take_action_json(0, 0)
+    const size = wasm.transfuse_wasm_take_action_json(0, 0)
     if (!size) return
     const p = reserve('action', size)
-    wasm.leech_wasm_take_action_json(p, size)
+    wasm.transfuse_wasm_take_action_json(p, size)
     const action = JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, p, size)))
     if (action.kind === 'copy' && action.text) {
       navigator.clipboard?.writeText(action.text).catch(() => {})
@@ -88,8 +88,8 @@ function flushCommands() {
     } else if (action.kind === 'paste_magnet') {
       navigator.clipboard?.readText().then(t => {
         const trimmed = (t || '').trim()
-        if (trimmed.startsWith('magnet:?') && wasm.leech_wasm_open_magnet_text) {
-          upload(trimmed, wasm.leech_wasm_open_magnet_text)
+        if (trimmed.startsWith('magnet:?') && wasm.transfuse_wasm_open_magnet_text) {
+          upload(trimmed, wasm.transfuse_wasm_open_magnet_text)
           step()
         }
       }).catch(() => {})
@@ -104,14 +104,14 @@ const planes = [...drawn, [9, 32, 'copy_clips'], [10, 1, 'text_bytes']]
 
 function readFrame() {
   const p = reserve('header', 128)
-  wasm.leech_wasm_frame_header(p, 32)
+  wasm.transfuse_wasm_frame_header(p, 32)
   const h = new Uint32Array(wasm.memory.buffer, p, 32).slice()
   if (h[0] !== 2) throw Error('Incompatible ui.web frame')
   const starts = {}
   for (const [word, stride, name] of planes) {
     const count = h[word]
     starts[word] = reserve(name, count * stride)
-    if (count && wasm['leech_wasm_' + name](starts[word], count) !== count) {
+    if (count && wasm['transfuse_wasm_' + name](starts[word], count) !== count) {
       throw Error('Incomplete frame plane')
     }
   }
@@ -326,7 +326,7 @@ function rest() {
 
 function step(kind = 1, mods = 0, a = 0, b = 0) {
   guarded(() => {
-    if (!wasm.leech_wasm_step(now(), kind, mods, a, b)) throw Error('Frame step failed')
+    if (!wasm.transfuse_wasm_step(now(), kind, mods, a, b)) throw Error('Frame step failed')
     flushCommands()
     const frame = readFrame()
     // A move to a screen of another density changes no size, so `resize` does not fire.
@@ -383,7 +383,7 @@ function bindInput() {
   }
   // True if a text field had the focus and took the edit.
   function edit(op,text = '') {
-    const taken = guarded(() => upload(text,(p,n) => wasm.leech_wasm_edit(now(),op,p,n)))
+    const taken = guarded(() => upload(text,(p,n) => wasm.transfuse_wasm_edit(now(),op,p,n)))
     step()
     return taken
   }
@@ -399,9 +399,9 @@ function bindInput() {
     if (fieldFocused || (flags & MODAL)) {
       e.preventDefault()
       edit(2, text)
-    } else if (text.startsWith('magnet:?') && wasm.leech_wasm_open_magnet_text) {
+    } else if (text.startsWith('magnet:?') && wasm.transfuse_wasm_open_magnet_text) {
       e.preventDefault()
-      upload(text, wasm.leech_wasm_open_magnet_text)
+      upload(text, wasm.transfuse_wasm_open_magnet_text)
       step()
     }
   }
@@ -471,12 +471,12 @@ function connect() {
   endpoint.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:'
   // The browser offers a second WS protocol because it cannot supply an
   // Authorization header. Credentials stay out of URLs and browser storage.
-  socket = new WebSocket(endpoint, credential ? ['leech.v1','bearer.'+credential] : [])
+  socket = new WebSocket(endpoint, credential ? ['transfuse.v1','bearer.'+credential] : [])
   watchdog = setTimeout(lost, DIAL_LIMIT)
   socket.onclose = lost
   socket.onmessage = event => {
     const taken = typeof event.data === 'string'
-      && guarded(() => upload(event.data,wasm.leech_wasm_push_snapshot_json))
+      && guarded(() => upload(event.data,wasm.transfuse_wasm_push_snapshot_json))
     // What this deck cannot read does not count as a sign of life.
     if (dead || !taken) return
     clearTimeout(watchdog)
@@ -507,13 +507,13 @@ function submit(event) {
 }
 
 async function start() {
-  const response = await fetch('./leech.wasm')
-  if (!response.ok) throw Error('Missing leech.wasm. Run web/build-wasm.sh on the server.')
+  const response = await fetch('./transfuse.wasm')
+  if (!response.ok) throw Error('Missing transfuse.wasm. Run web/build-wasm.sh on the server.')
   const {instance} = await WebAssembly.instantiateStreaming(response)
   wasm = instance.exports
   wasm.__wasm_call_ctors?.()
   resize()
-  wasm.leech_wasm_init(width,height)
+  wasm.transfuse_wasm_init(width,height)
   bindInput()
   form.onsubmit = submit
   status.textContent = 'Connecting…'

@@ -7,9 +7,9 @@ blood-out/
 *.dylib
 *.so
 *.a
-/leech
-/leech_app
-/leech_daemon
+/transfuse
+/transfuse_app
+/transfuse_daemon
 
 # Scratch & temporary renders
 scratch/

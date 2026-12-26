@@ -1,9 +1,9 @@
 services:
-  leech:
+  transfuse:
     build: .
     restart: unless-stopped
     environment:
-      LEECH_AUTH_TOKEN: ${LEECH_AUTH_TOKEN:?Set LEECH_AUTH_TOKEN before starting Leech}
+      TRANSFUSE_AUTH_TOKEN: ${TRANSFUSE_AUTH_TOKEN:?Set TRANSFUSE_AUTH_TOKEN before starting Transfuse}
     ports:
       - "127.0.0.1:7878:7878"
       - "6881:6881/tcp"

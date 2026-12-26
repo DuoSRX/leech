@@ -1,0 +1,199 @@
+/// One offscreen frame of the deck, contrast-checked and written as PNG.
+namespace transfuse.app
+
+/// Present time of the captured frame. Every pulse is a function of absolute time, so a fixed
+/// instant makes renders reproducible; this one catches the vessels mid-beat.
+priv const FRAME_NS: u64 = 10_450_000_000u64
+
+pub fn render_png(move state: transfuse.ui.UiState, o: Options) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let scale = if o.scale == 2u32 { ui.BackingScale.Retina2x } else { ui.BackingScale.Scale1x }
+    let sh = ui.Window.open(o.width.to_f32(), o.height.to_f32(), "Transfuse preview", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("transfuse: no GPU surface available for headless rendering")
+        return 3u8
+    }
+    defer sh.close()
+    let w = ui.Scene.open<transfuse.ui.UiMsg>(1024, o.width.to_f32(), o.height.to_f32())
+    // Two frames: the first lays out and uploads glyphs, the second is the settled picture.
+    for k in 0u64..2u64 {
+        let at = FRAME_NS + k * 16_666_667u64
+        w.input_with(mut state, ui.Input.Tick { now_ns: at }, transfuse.ui.draw) { mut s, move msg, move cmds =>
+            let _ = transfuse.ui.update(mut s, move msg, mut cmds)
+            cmds
+        }
+        if k == 1u64 && state.magnet.open {
+            w.input_with(mut state, ui.Input.Focus { id: transfuse.ui.magnet_field_id() }, transfuse.ui.draw) { mut _s, move _msg, move cmds => cmds }
+        }
+        w.invalidate()
+        let kind = w.step_host_with(state, mut sh, transfuse.ui.draw)
+        let _ = sh.present_offscreen(mut w, kind, w.wants_frame())
+    }
+    let sz = sh.pixel_size()
+    let total = sz.byte_len()
+    let bgra: Vec<u8> = Vec.filled(total, 0u8)
+    let got = {
+        let dst: [u8] = bgra.view_of_mut()
+        sh.read_pixels(mut dst)
+    }
+    if total == 0u64 || got != total {
+        std.sys.Stdio.eprintln("transfuse: read back $got of $total bytes")
+        return 4u8
+    }
+    report_contrast(w, bgra.view_of(), ui.PixelGrid { width: sz.w, height: sz.h, stride: 0u32, px_per_pt: sz.w.to_f32() / o.width.to_f32(), bgra: true })
+    report_layout(w)
+    let picture = image.Image { w: sz.w, h: sz.h, pixels: rgba_from_bgra(move bgra) }
+    let png: Vec<u8> = try { image.png.encode(picture)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("transfuse: the frame could not be encoded as PNG: ${e}")
+            return 5u8
+        }
+    }
+    try { std.sys.Fs.write(o.out, png)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("transfuse: could not write ${o.out}: ${e}")
+            return 5u8
+        }
+    }
+    say("wrote ${o.out} (${sz.w}x${sz.h}, ${png.len()} bytes)")
+    0u8
+}
+
+/// Swaps blue and red in place.
+priv fn rgba_from_bgra(move px: Vec<u8>) -> Vec<u8> {
+    let i: u64 = 0
+    while i + 3u64 < px.len() {
+        let b = px[i]
+        px[i] = px[i + 2u64]
+        px[i + 2u64] = b
+        i += 4u64
+    }
+    px
+}
+
+priv fn report_contrast(w: ui.Scene<transfuse.ui.UiMsg>, pixels: [u8], grid: ui.PixelGrid) needs { std.sys.Stdio } {
+    let found: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast_pixels(w, pixels, grid, ui.ContrastConfig {}, mut found)
+    print_findings("contrast", found)
+}
+
+priv fn report_layout(w: ui.Scene<transfuse.ui.UiMsg>) needs { std.sys.Stdio } {
+    print_findings("layout", ui.lint_layout(w, ui.LayoutLintConfig {}))
+}
+
+priv fn print_findings(what: str, found: Vec<ui.LayoutFinding>) needs { std.sys.Stdio } {
+    say("$what lint: ${found.len()} findings")
+    for f in found {
+        say("  ${f.rule.slug()} ${f.detail} at (${f.rect.x}, ${f.rect.y}, ${f.rect.w}x${f.rect.h}) measured ${f.measured}, limit ${f.limit}")
+    }
+}
+
+/// Choreographed 12-second 24fps (288-frame) showcase rendered natively by Blood `pkg/ui`.
+pub fn record_demo(move state: transfuse.ui.UiState, o: Options) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio, transfuse.core.TransfuseSession }
+{
+    try { std.sys.Fs.make_dir_all(o.record_demo)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("transfuse: could not create ${o.record_demo}: ${e}")
+            return 5u8
+        }
+    }
+    let scale = if o.scale == 2u32 { ui.BackingScale.Retina2x } else { ui.BackingScale.Scale1x }
+    let sh = ui.Window.open(o.width.to_f32(), o.height.to_f32(), "Transfuse demo", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale })
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("transfuse: no GPU surface available for headless demo recording")
+        return 3u8
+    }
+    defer sh.close()
+
+    let w = ui.Scene.open<transfuse.ui.UiMsg>(1024, o.width.to_f32(), o.height.to_f32())
+    // Warm up glyphs and layout on frame 0 before recording.
+    for k in 0u64..2u64 {
+        let at = FRAME_NS + k * 16_666_667u64
+        w.input_with(mut state, ui.Input.Tick { now_ns: at }, transfuse.ui.draw) { mut s, move msg, move cmds =>
+            let _ = transfuse.ui.update(mut s, move msg, mut cmds)
+            cmds
+        }
+        w.invalidate()
+        let kind = w.step_host_with(state, mut sh, transfuse.ui.draw)
+        let _ = sh.present_offscreen(mut w, kind, w.wants_frame())
+    }
+
+    let frames: u64 = 288u64 // 12 seconds at 24 fps
+    let step_ns: u64 = 41_666_667u64
+    let blender_hash = "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3a94a8fe5ccb19ba61c4c0873"
+    let base_ns = FRAME_NS + 100_000_000u64
+
+    for f in 0u64..frames {
+        // Choreographed tour across Transfuse's key views & live swarm states.
+        if f == 84u64 {
+            state.tab = transfuse.ui.Tab.Pieces
+        } else if f == 144u64 {
+            state.tab = transfuse.ui.Tab.Files
+        } else if f == 156u64 {
+            dispatch(mut state, transfuse.core.UiCommand.SetFilePriority { info_hash: blender_hash.clone(), file_index: 2u32, priority: transfuse.core.FilePriority.Normal })
+        } else if f == 168u64 {
+            dispatch(mut state, transfuse.core.UiCommand.SetFilePriority { info_hash: blender_hash.clone(), file_index: 2u32, priority: transfuse.core.FilePriority.High })
+        } else if f == 180u64 {
+            dispatch(mut state, transfuse.core.UiCommand.SetFlowPreset { preset: transfuse.core.FlowPreset.Donor })
+        } else if f == 192u64 {
+            state.tab = transfuse.ui.Tab.Swarm
+            dispatch(mut state, transfuse.core.UiCommand.SwitchHost { host_id: "seedbox-hel1" })
+        } else if f == 240u64 {
+            dispatch(mut state, transfuse.core.UiCommand.SetFlowPreset { preset: transfuse.core.FlowPreset.OpenVein })
+            dispatch(mut state, transfuse.core.UiCommand.SwitchHost { host_id: "local" })
+            state.magnet.open = true
+            state.magnet.uri = transfuse.ui.SAMPLE_MAGNET
+            state.magnet.sequential = true
+        } else if f == 268u64 {
+            state.magnet.open = false
+        }
+
+        // Advance MockSwarm every 6 frames (~250ms) so ECG & SHA verification stay alive.
+        if (f % 6u64) == 0u64 {
+            dispatch(mut state, transfuse.core.UiCommand.Tick { dt_ms: 250u32 })
+        }
+
+        let at = base_ns + f * step_ns
+        w.input_with(mut state, ui.Input.Tick { now_ns: at }, transfuse.ui.draw) { mut s, move msg, move cmds =>
+            let _ = transfuse.ui.update(mut s, move msg, mut cmds)
+            cmds
+        }
+        w.invalidate()
+        let kind = w.step_host_with(state, mut sh, transfuse.ui.draw)
+        let _ = sh.present_offscreen(mut w, kind, w.wants_frame())
+
+        let sz = sh.pixel_size()
+        let total = sz.byte_len()
+        let bgra: Vec<u8> = Vec.filled(total, 0u8)
+        let got = {
+            let dst: [u8] = bgra.view_of_mut()
+            sh.read_pixels(mut dst)
+        }
+        if total == 0u64 || got != total {
+            std.sys.Stdio.eprintln("transfuse: frame $f read back $got of $total bytes")
+            return 4u8
+        }
+        let picture = image.Image { w: sz.w, h: sz.h, pixels: rgba_from_bgra(move bgra) }
+        let png: Vec<u8> = try { image.png.encode(picture)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("transfuse: frame $f PNG encode failed: ${e}")
+                return 5u8
+            }
+        }
+        let pad = if f < 10u64 { "00${f}" } else if f < 100u64 { "0${f}" } else { "${f}" }
+        let path = std.path.join(o.record_demo, "frame-${pad}.png")
+        try { std.sys.Fs.write(path, png)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("transfuse: could not write $path: ${e}")
+                return 5u8
+            }
+        }
+    }
+    say("recorded ${frames} frames into ${o.record_demo}")
+    0u8
+}
+
+/// One line of report. The PNG is the product, so a closed stdout is noted and never fatal.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out("$line\n")? } catch { e => std.sys.Stdio.eprintln("transfuse: stdout: ${e}") }
+}

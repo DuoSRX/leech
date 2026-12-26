@@ -46,21 +46,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check Compose configuration
-        run: LEECH_AUTH_TOKEN=$(openssl rand -hex 32) docker compose config --quiet
+        run: TRANSFUSE_AUTH_TOKEN=$(openssl rand -hex 32) docker compose config --quiet
       - name: Build and test the headless packages
         run: |
-          docker build --target builder -t leech-builder .
-          docker run --rm leech-builder sh -ec '
+          docker build --target builder -t transfuse-builder .
+          docker run --rm transfuse-builder sh -ec '
             export PATH="$HOME/.blood/bin:$PATH"
             blood check
-            blood test --release crates/leech_core crates/leech_proto crates/leech_engine crates/leech_daemon
+            blood test --release crates/transfuse_core crates/transfuse_proto crates/transfuse_engine crates/transfuse_daemon
           '
       - name: Smoke-test the non-root runtime
         run: |
-          docker build -t leech-daemon .
-          export LEECH_AUTH_TOKEN=$(openssl rand -hex 32)
-          id=$(docker run -d -e LEECH_AUTH_TOKEN -p 127.0.0.1:7878:7878 leech-daemon)
+          docker build -t transfuse-daemon .
+          export TRANSFUSE_AUTH_TOKEN=$(openssl rand -hex 32)
+          id=$(docker run -d -e TRANSFUSE_AUTH_TOKEN -p 127.0.0.1:7878:7878 transfuse-daemon)
           trap 'docker rm -fv "$id"' EXIT
-          curl --fail --retry 5 --retry-all-errors -H "Authorization: Bearer $LEECH_AUTH_TOKEN" http://127.0.0.1:7878/api/v1/health
+          curl --fail --retry 5 --retry-all-errors -H "Authorization: Bearer $TRANSFUSE_AUTH_TOKEN" http://127.0.0.1:7878/api/v1/health
           docker stop "$id"
           test "$(docker inspect -f '{{.State.ExitCode}}' "$id")" = 0

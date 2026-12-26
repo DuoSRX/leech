@@ -1,0 +1,256 @@
+namespace transfuse.proto
+
+@derive(Eq, Hash)
+pub struct PeerState {
+    pub id: u32
+    pub have: Bitfield
+    pub peer_choking: bool = true
+    pub am_choking: bool = true
+    pub peer_interested: bool = false
+    pub am_interested: bool = false
+    pub downloaded: u64 = 0
+    pub uploaded: u64 = 0
+    priv recent: u64 = 0
+    // How many pieces this peer has that we still need to download.
+    priv wanted: u32 = 0
+}
+
+@derive(Eq, Hash)
+pub struct TorrentSm {
+    priv picker: Picker
+    priv availability: Availability
+    priv peers: Vec<PeerState>
+    priv states: Vec<transfuse.core.PieceState>
+    priv have: Bitfield
+    priv mode: PickMode = .RarestFirst
+    priv paused: bool = false
+    // Every connected peer id, longest without an upload slot first.
+    priv rotation: Vec<u32>
+}
+
+pub fn TorrentSm.new(files: [transfuse.core.FileMeta], piece_length: u32) -> TorrentSm fails { ProtoError } {
+    let picker = Picker.new(files, piece_length)?
+    let n = picker.piece_count()
+    TorrentSm {
+        picker: move picker, availability: Availability.new(n), peers: [],
+        states: Vec.filled(n.to_u64(), transfuse.core.PieceState.Missing),
+        have: Bitfield.new(n), rotation: [],
+    }
+}
+
+pub fn TorrentSm.is_paused(s: TorrentSm) -> bool { s.paused }
+pub fn TorrentSm.peers(s: TorrentSm) -> [PeerState] from { s } { s.peers.view_of() }
+pub fn TorrentSm.have(s: TorrentSm) -> view Bitfield from { s } { s.have }
+pub fn TorrentSm.states(s: TorrentSm) -> [transfuse.core.PieceState] from { s } { s.states.view_of() }
+pub fn TorrentSm.in_flight(s: TorrentSm) -> [Reservation] from { s } { s.picker.in_flight() }
+pub fn TorrentSm.rarity(s: TorrentSm, piece: u32) -> u32 { s.availability.rarity(piece) }
+
+priv fn TorrentSm.find_peer(s: TorrentSm, peer: u32) -> Option<u64> {
+    for i in 0u64..s.peers.len() {
+        if s.peers[i].id == peer { return .Some(i) }
+    }
+    .None
+}
+
+priv fn wants(have: Bitfield, picker: Picker, piece: u32) -> bool {
+    !have.has(piece) && picker.priority(piece) != .Skip && !picker.downloaded(piece)
+}
+
+priv fn count_wanted(peer_have: Bitfield, have: Bitfield, picker: Picker) -> u32 {
+    let n = 0u32
+    for i in 0u32..have.piece_count() {
+        if peer_have.has(i) && wants(have, picker, i) { n += 1 }
+    }
+    n
+}
+
+// Peers can send Have, Choke and bad pieces at will. Adjusting `wanted` here
+// keeps those O(peers), where a recount would scan the whole torrent.
+priv fn TorrentSm.wanted_changed(mut s: TorrentSm, piece: u32, wanted: bool) {
+    for p in mut s.peers {
+        if p.have.has(piece) {
+            if wanted { p.wanted += 1 } else { p.wanted -= 1 }
+            p.am_interested = !s.paused && p.wanted > 0
+        }
+    }
+}
+
+// Requested represents live reservations, not partial data. Partial blocks
+// survive a peer disconnect or pause and are forgotten on verification.
+priv fn TorrentSm.requests_dropped(mut s: TorrentSm, dropped: Vec<Reservation>) {
+    if dropped.is_empty() { return }
+    for r in dropped { s.states[r.block.piece.to_u64()] = .Missing }
+    for r in s.picker.in_flight() { s.states[r.block.piece.to_u64()] = .Requested }
+}
+
+priv fn TorrentSm.drop_peer_requests(mut s: TorrentSm, peer: u32) {
+    let dropped = Vec.new<Reservation>()
+    for r in s.picker.in_flight() {
+        if r.peer == peer { dropped.push(r) }
+    }
+    s.picker.release_peer(peer)
+    s.requests_dropped(dropped)
+}
+
+pub fn TorrentSm.connect(mut s: TorrentSm, peer: u32, move bits: Bitfield) -> bool {
+    if bits.piece_count() != s.have.piece_count() || s.find_peer(peer).is_some() { return false }
+    s.availability.add_bitfield(bits)
+    let wanted = count_wanted(bits, s.have, s.picker)
+    s.peers.push(PeerState { id: peer, have: move bits, wanted: wanted, am_interested: !s.paused && wanted > 0 })
+    s.rotation.push(peer)
+    true
+}
+
+pub fn TorrentSm.disconnect(mut s: TorrentSm, peer: u32) {
+    let .Some(i) = s.find_peer(peer) else { return }
+    s.availability.remove_bitfield(s.peers[i].have)
+    let _ = s.peers.remove(i) ?? return
+    s.rotation.retain { id => id != peer }
+    s.drop_peer_requests(peer)
+}
+
+pub fn TorrentSm.on_have(mut s: TorrentSm, peer: u32, piece: u32) {
+    let .Some(i) = s.find_peer(peer) else { return }
+    if piece >= s.have.piece_count() || s.peers[i].have.has(piece) { return }
+    s.peers[i].have.set(piece)
+    s.availability.on_have(piece)
+    if wants(s.have, s.picker, piece) {
+        s.peers[i].wanted += 1
+        s.peers[i].am_interested = !s.paused
+    }
+}
+
+pub fn TorrentSm.set_peer_choking(mut s: TorrentSm, peer: u32, choking: bool) {
+    let .Some(i) = s.find_peer(peer) else { return }
+    s.peers[i].peer_choking = choking
+    if choking { s.drop_peer_requests(peer) }
+}
+
+pub fn TorrentSm.set_peer_interested(mut s: TorrentSm, peer: u32, interested: bool) {
+    let .Some(i) = s.find_peer(peer) else { return }
+    s.peers[i].peer_interested = interested
+    if !interested { s.peers[i].am_choking = true }
+}
+
+/// Rank interested peers by accepted download bytes since the last tick, but
+/// keep the final slot for whoever has waited longest. Ties also go to the
+/// longest wait, so slots rotate through every peer while seeding.
+pub fn TorrentSm.recompute_choking(mut s: TorrentSm, slots: u32) {
+    for p in mut s.peers { p.am_choking = true }
+    if !s.paused {
+        let served = Vec.new<u32>()
+        for slot in 0u32..slots {
+            let best: Option<u64> = .None
+            for id in s.rotation {
+                let .Some(i) = s.find_peer(id) else { continue }
+                if !s.peers[i].peer_interested || !s.peers[i].am_choking { continue }
+                if best is .Some(j) && s.peers[j].recent >= s.peers[i].recent { continue }
+                best = .Some(i)
+                if slot + 1 == slots { break }
+            }
+            let .Some(i) = best else { break }
+            s.peers[i].am_choking = false
+            served.push(s.peers[i].id)
+        }
+        s.rotation.retain { id => !served.contains(id) }
+        for id in served { s.rotation.push(id) }
+    }
+    for p in mut s.peers { p.recent = 0 }
+}
+
+pub fn TorrentSm.record_upload(mut s: TorrentSm, peer: u32, bytes: u32) {
+    let .Some(i) = s.find_peer(peer) else { return }
+    if !s.peers[i].am_choking {
+        s.peers[i].uploaded = std.u64.saturating_add(s.peers[i].uploaded, bytes.to_u64())
+    }
+}
+
+pub fn TorrentSm.pause(mut s: TorrentSm) {
+    s.paused = true
+    for r in s.picker.in_flight() { s.states[r.block.piece.to_u64()] = .Missing }
+    s.picker.release_all()
+    for p in mut s.peers {
+        p.am_choking = true
+        p.am_interested = false
+    }
+}
+
+pub fn TorrentSm.resume(mut s: TorrentSm) {
+    s.paused = false
+    for p in mut s.peers { p.am_interested = p.wanted > 0 }
+}
+
+pub fn TorrentSm.set_mode(mut s: TorrentSm, mode: PickMode) { s.mode = mode }
+
+pub fn TorrentSm.set_sequential(mut s: TorrentSm, enabled: bool, playhead_piece: u32, lookahead: u32) {
+    s.mode = if enabled { .Sequential { playhead_piece: playhead_piece, lookahead: lookahead } } else { .RarestFirst }
+}
+
+pub fn TorrentSm.set_file_priority(mut s: TorrentSm, index: u32, priority: transfuse.core.FilePriority) -> Vec<Reservation> {
+    let cancels = s.picker.set_file_priority(index, priority)
+    s.requests_dropped(cancels)
+    for p in mut s.peers {
+        p.wanted = count_wanted(p.have, s.have, s.picker)
+        p.am_interested = !s.paused && p.wanted > 0
+    }
+    cancels
+}
+
+pub fn TorrentSm.request(mut s: TorrentSm, peer: u32) -> Option<transfuse.core.BlockSpec> {
+    let .Some(i) = s.find_peer(peer) else { return .None }
+    if s.paused || s.peers[i].peer_choking || !s.peers[i].am_interested { return .None }
+    let chosen = s.picker.pick(peer, s.have, s.peers[i].have, s.availability, s.mode)
+    if chosen is .Some(b) { s.states[b.piece.to_u64()] = .Requested }
+    chosen
+}
+
+/// A BEP 6 reject or a request timeout: free the block for other peers but
+/// keep the connection. False means the peer did not hold that request.
+pub fn TorrentSm.release_request(mut s: TorrentSm, peer: u32, block: transfuse.core.BlockSpec) -> bool {
+    if !s.picker.release_block(peer, block) { return false }
+    s.requests_dropped([Reservation { peer: peer, block: block }])
+    true
+}
+
+pub fn TorrentSm.receive(mut s: TorrentSm, peer: u32, block: transfuse.core.BlockSpec) -> Option<Vec<Reservation>> {
+    let .Some(i) = s.find_peer(peer) else { return .None }
+    let .Some(cancels) = s.picker.receive(peer, block) else { return .None }
+    let bytes = block.length.to_u64()
+    s.peers[i].downloaded = std.u64.saturating_add(s.peers[i].downloaded, bytes)
+    s.peers[i].recent = std.u64.saturating_add(s.peers[i].recent, bytes)
+    if s.picker.downloaded(block.piece) {
+        s.states[block.piece.to_u64()] = .Downloaded
+        s.wanted_changed(block.piece, false)
+    } else {
+        // Other pieces cannot have changed on this arrival.
+        let state = transfuse.core.PieceState.Missing
+        for r in s.picker.in_flight() {
+            if r.block.piece == block.piece {
+                state = .Requested
+                break
+            }
+        }
+        s.states[block.piece.to_u64()] = state
+    }
+    .Some(move cancels)
+}
+
+pub fn TorrentSm.begin_verification(mut s: TorrentSm, piece: u32) -> bool {
+    if piece >= s.have.piece_count() || s.states[piece.to_u64()] != .Downloaded { return false }
+    s.states[piece.to_u64()] = .Verifying
+    true
+}
+
+/// The caller supplies the result of hashing the assembled piece.
+pub fn TorrentSm.finish_verification(mut s: TorrentSm, piece: u32, valid: bool) {
+    if piece >= s.have.piece_count() || s.states[piece.to_u64()] != .Verifying { return }
+    s.picker.reset_piece(piece)
+    if valid {
+        s.have.set(piece)
+        s.states[piece.to_u64()] = .Verified
+    } else {
+        s.states[piece.to_u64()] = .Corrupt
+        // Its file may have been skipped while the piece was being hashed.
+        if wants(s.have, s.picker, piece) { s.wanted_changed(piece, true) }
+    }
+}

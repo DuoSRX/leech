@@ -1,0 +1,14 @@
+Package {
+    name: "transfuse_wasm"
+    caps: []
+    ffi: Ffi {
+        symbols: ["transfuse_wasm_*"]
+        common: Link { c_sources: ["slot.c"] }
+    }
+    deps: [
+        Dep { name: "transfuse_core" }
+        Dep { name: "transfuse_ui", allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.web", source: .Blood, allow_ffi: true }
+    ]
+}

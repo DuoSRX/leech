@@ -1,0 +1,608 @@
+/// Everything the deck shows, precomputed from one `transfuse.core.UiSnapshot`. A snapshot arrives a
+/// few times a second and a frame is drawn far more often, so strings, runs and chart coordinates
+/// are built once here and `draw` only borrows them.
+namespace transfuse.ui
+
+/// A stretch of equal density in a torrent's micro-bitfield strip.
+@derive(Copy, Eq)
+pub struct StripRun {
+    pub from: u8
+    pub len: u8
+    pub level: u8
+}
+
+/// One queue row.
+pub struct Card {
+    pub key: u64
+    pub info_hash: str
+    pub name: str
+    pub raw_name: str
+    pub name_lower: str
+    pub magnet_uri: str
+    pub status: transfuse.core.TransferStatus
+    pub blood: transfuse.core.BloodType
+    pub code: str
+    pub ratio: str
+    pub ratio_milli: u64
+    pub rate: str
+    pub down_bps: u64
+    pub up_bps: u64
+    pub progress_milli: u64
+    pub uploading: bool
+    pub detail: str
+    pub strip: Vec<StripRun>
+    pub selected: bool
+}
+
+pub struct HostChoice {
+    pub id: str
+    pub label: str
+    pub connected: bool
+    pub active: bool
+}
+
+pub struct FileRow {
+    pub index: u32
+    /// Folder this file sits in, set only on the first row of each folder.
+    pub folder: Option<str>
+    pub nested: bool
+    pub name: str
+    pub raw_path: str
+    pub size: str
+    pub percent: str
+    pub milli: u64
+    pub priority: transfuse.core.FilePriority
+}
+
+pub struct PeerRow {
+    pub addr: str
+    pub client: str
+    pub country: str
+    pub utp: bool
+    pub is_seed: bool
+    pub down_bps: u64
+    pub up_bps: u64
+    pub down: str
+    pub up: str
+    pub percent: str
+    pub milli: u64
+    pub rtt: str
+    pub in_flight: str
+    /// "DE · qBittorrent · µTP", the caption under a vessel's rate.
+    pub caption: str
+}
+
+pub struct TrackerRow {
+    pub url: str
+    pub status: str
+    pub healthy: bool
+    pub seeders: str
+    pub leechers: str
+    pub next: str
+    pub error: Option<str>
+}
+
+/// The selected torrent.
+pub struct Inspector {
+    pub key: u64
+    pub info_hash: str
+    pub name: str
+    /// `name` cut for a window too narrow to give the title its full width.
+    pub name_short: str
+    pub status: transfuse.core.TransferStatus
+    pub blood: transfuse.core.BloodType
+    pub code: str
+    pub blood_label: str
+    pub meta: str
+    pub down: Quantity
+    pub up: Quantity
+    pub givers: str
+    pub takers: str
+    pub percent: str
+    pub milli: u64
+    pub eta: str
+    /// The stat strip: a figure and what qualifies it.
+    pub time_left: Quantity
+    pub verified: Quantity
+    pub pieces: Quantity
+    pub ratio: Quantity
+    pub copies: Quantity
+    pub failures: Quantity
+    pub hash_mode: str
+    pub piece_count: u64
+    /// Display cells, grouped for large maps. Engine commands use piece_count.
+    pub piece_states: Vec<u8>
+    pub seek_levels: Vec<f32>
+    /// How many pieces are in each `transfuse.core.PieceState`, and the same as text.
+    pub counts: [u32; 6]
+    pub count_texts: Vec<str>
+    pub sequential: bool
+    pub playhead_milli: u64
+    pub playhead_text: str
+    pub buffered: u64
+    pub buffered_text: str
+    pub save_dir: str
+    pub raw_save_dir: str
+    pub magnet_uri: str
+    pub files: Vec<FileRow>
+    pub files_summary: str
+    priv roster: Roster
+    priv overflow_notes: Vec<str>
+    pub peers: Vec<PeerRow>
+    pub trackers: Vec<TrackerRow>
+    pub tab_counts: Vec<str>
+}
+
+/// One throughput sample in chart space: `x` runs 0 to 1 over the window, `down` and `up` are
+/// fractions of their own axis, and `beat` marks the sample that completed a beat's worth of pieces.
+@derive(Copy)
+pub struct EcgPoint {
+    pub x: f32
+    pub down: f32
+    pub up: f32
+    pub beat: bool
+}
+
+/// The throughput deck and the footer strip.
+pub struct Deck {
+    pub down: Quantity
+    pub up: Quantity
+    pub ecg: Vec<EcgPoint>
+    pub down_axis: Vec<str>
+    pub up_axis: Vec<str>
+    pub window: str
+    pub legend: str
+    pub verified_rate: Quantity
+    pub connections: Quantity
+    pub transfers: str
+    pub dht: str
+    pub ring: str
+    pub ring_milli: u64
+    pub rss: str
+    pub cpu: str
+    pub engine: str
+    pub link: str
+    pub connected: bool
+}
+
+pub struct Model {
+    pub host_id: str
+    pub remote_host: bool
+    pub seq: u64
+    pub preset: transfuse.core.FlowPreset
+    pub settings: transfuse.core.EngineSettings
+    pub has_active: bool
+    pub has_downloading: bool
+    pub hosts: Vec<HostChoice>
+    pub cards: Vec<Card>
+    pub filter_counts: Vec<str>
+    pub inspector: Option<Inspector>
+    pub deck: Deck
+}
+
+/// Points available to a queue card's name at 13 pt once the tile, rate, menu button and padding are out.
+priv const CARD_NAME_W: f32 = 156.0
+priv const CARD_NAME_ALONE_W: f32 = 232.0
+
+pub fn ascii_lower_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = Vec.with_capacity<u8>(raw.len())
+    for b in raw {
+        out.push(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? s.clone()
+}
+
+priv fn fallback_magnet(info_hash: str) -> str {
+    if info_hash.len() == 64u64 { "magnet:?xt=urn:btmh:1220$info_hash" } else { "magnet:?xt=urn:btih:$info_hash" }
+}
+
+priv fn ratio_to_milli(r: f64) -> u64 {
+    if !(r > 0.0) { return 0u64 }
+    if r >= 1_000_000.0 { return 1_000_000_000u64 }
+    (r * 1000.0).to_u64()
+}
+
+priv fn strip_runs(levels: [u8]) -> Vec<StripRun> {
+    let out: Vec<StripRun> = []
+    let i: u64 = 0
+    let n = std.num.min<u64>(levels.len(), 64u64)
+    while i < n {
+        let level = levels[i]
+        let j = i + 1u64
+        while j < n && levels[j] == level { j += 1u64 }
+        out.push(StripRun { from: i.to_u8(), len: (j - i).to_u8(), level })
+        i = j
+    }
+    out
+}
+
+priv fn card_detail(t: transfuse.core.TorrentSummary) -> str {
+    let done = permille_text(permille(t.done_bytes, t.total_bytes))
+    match t.status {
+        .Seeding => "${size_text(t.total_bytes)} · ${t.connected_peers} peers",
+        .Paused => "$done of ${size_text(t.total_bytes)}",
+        .Error => t.error_message.clone() ?? "Stopped",
+        _ => if t.eta_secs is .Some(_) { "$done · ${eta_text(t.eta_secs)} left" } else { "$done of ${size_text(t.total_bytes)}" },
+    }
+}
+
+priv fn build_card(t: transfuse.core.TorrentSummary, selected_key: Option<u64>) -> Card {
+    let key = torrent_key(t.info_hash)
+    let uploading = t.status is .Seeding
+    let bps = if uploading { t.up_bps } else { t.down_bps }
+    Card {
+        key,
+        info_hash: t.info_hash.clone(),
+        name: fit_text(t.name, 13.0, if bps == 0u64 { CARD_NAME_ALONE_W } else { CARD_NAME_W }),
+        raw_name: t.name.clone(),
+        name_lower: ascii_lower_str(t.name),
+        magnet_uri: fallback_magnet(t.info_hash),
+        status: t.status,
+        blood: t.blood_type,
+        code: blood_code(t.blood_type),
+        ratio: ratio_text(t.ratio),
+        ratio_milli: ratio_to_milli(t.ratio),
+        rate: if bps == 0u64 { "" } else { rate_text(bps) },
+        down_bps: t.down_bps,
+        up_bps: t.up_bps,
+        progress_milli: permille(t.done_bytes, t.total_bytes),
+        uploading,
+        detail: fit_text(card_detail(t), 12.0, 168.0),
+        strip: strip_runs(t.micro_strip.view_of()),
+        selected: selected_key == .Some(key),
+    }
+}
+
+/// Client strings arrive as "qBittorrent/5.0"; the swarm caption only has room for the name.
+priv fn client_name(raw: str) -> str {
+    let cut = std.text.find(raw, "/") ?? std.text.len(raw)
+    raw[0u64..cut].clone()
+}
+
+priv fn build_peer(p: transfuse.core.PeerView) -> PeerRow {
+    let utp = p.transport is .Utp
+    let wire = if utp { "µTP" } else { "TCP" }
+    PeerRow {
+        addr: p.addr.clone(),
+        client: std.text.replace(p.client, "/", " "),
+        country: p.country.clone(),
+        utp,
+        is_seed: p.is_seed,
+        down_bps: p.down_bps,
+        up_bps: p.up_bps,
+        down: if p.down_bps == 0u64 { "–" } else { rate_text(p.down_bps) },
+        up: if p.up_bps == 0u64 { "–" } else { rate_text(p.up_bps) },
+        percent: permille_text(p.progress_milli.to_u64()),
+        milli: std.num.min<u64>(p.progress_milli.to_u64(), 1_000u64),
+        rtt: "${p.rtt_ms} ms",
+        in_flight: "${p.in_flight_blocks}",
+        caption: fit_text("${p.country} · ${client_name(p.client)} · $wire", 11.5, 174.0),
+    }
+}
+
+priv fn build_tracker(t: transfuse.core.TrackerView) -> TrackerRow {
+    let healthy = !(t.last_error is .Some(_))
+    TrackerRow {
+        url: fit_text(t.url, 13.0, 420.0),
+        status: t.status.clone(),
+        healthy,
+        seeders: count_text(t.seeders.to_u64()),
+        leechers: count_text(t.leechers.to_u64()),
+        next: if t.next_announce_secs == 0u32 { "Now" } else { eta_text(.Some(t.next_announce_secs.to_u64())) },
+        error: t.last_error.clone(),
+    }
+}
+
+priv fn build_files(files: Vec<transfuse.core.FileView>) -> Vec<FileRow> {
+    let out: Vec<FileRow> = []
+    let last_folder = ""
+    for f in files {
+        let slash: Option<u64> = .None
+        for i in 0u64..std.text.len(f.path) {
+            if std.text.byte(f.path, i) == '/' { slash = .Some(i) }
+        }
+        let folder = if slash is .Some(at) { f.path[0u64..at].clone() } else { "" }
+        let name = if slash is .Some(at) { f.path[at + 1u64..std.text.len(f.path)].clone() } else { f.path.clone() }
+        let nested = folder != ""
+        let opens = nested && folder != last_folder
+        let milli = permille(f.done_bytes, f.size_bytes)
+        out.push(FileRow {
+            index: f.index,
+            folder: if opens { .Some(fit_text(folder, 13.0, 660.0)) } else { .None },
+            nested,
+            name: fit_text(name, 13.0, 400.0),
+            raw_path: f.path.clone(),
+            size: size_text(f.size_bytes),
+            percent: permille_text(milli),
+            milli,
+            priority: f.priority,
+        })
+        last_folder = move folder
+    }
+    out
+}
+
+priv fn files_summary(files: Vec<transfuse.core.FileView>) -> str {
+    let wanted: u64 = 0
+    let bytes: u64 = 0
+    for f in files {
+        if !(f.priority is .Skip) {
+            wanted += 1u64
+            bytes = bytes.saturating_add(f.size_bytes)
+        }
+    }
+    if wanted == files.len() {
+        let noun = if wanted == 1u64 { "file" } else { "files" }
+        return "$wanted $noun, ${size_text(bytes)}"
+    }
+    "$wanted of ${files.len()} files selected, ${size_text(bytes)}"
+}
+
+/// Verified pieces in an unbroken run from the playhead: what a player can read without waiting.
+priv fn buffered_ahead(states: [u8], playhead: u64) -> u64 {
+    let n: u64 = 0
+    let i = playhead
+    while i < states.len() && states[i] == 4u8 {
+        n += 1u64
+        i += 1u64
+    }
+    n
+}
+
+/// A rate with its direction folded into the unit: "28.4" and "MB/s in".
+priv fn flow_quantity(bps: u64, way: str) -> Quantity {
+    let q = quantity(bps)
+    if bps == 0u64 { return Quantity { num: "0", unit: if way == "" { "MB/s" } else { "MB/s $way" } } }
+    Quantity { num: q.num.clone(), unit: if way == "" { "${q.unit}/s" } else { "${q.unit}/s $way" } }
+}
+
+priv fn peers_phrase(way: str, n: u64) -> str {
+    if n == 0u64 { "no peers" } else if n == 1u64 { "$way 1 peer" } else { "$way $n peers" }
+}
+
+/// Core spells types with an ASCII hyphen; on screen a real minus matches the plus.
+priv fn blood_code(b: transfuse.core.BloodType) -> str { std.text.replace(b.code(), "-", "−") }
+
+priv fn hash_phrase(mode: str) -> str {
+    if mode == "Hybrid" { "Verified with SHA-1 and SHA-256" } else { "Verified with $mode" }
+}
+
+priv fn build_inspector(d: transfuse.core.TorrentDetail, t: transfuse.core.TorrentSummary) -> Inspector {
+    let counts: [u32; 6] = [0u32; 6]
+    for s in d.piece_states {
+        let index = transfuse.core.PieceState.from_u8(s).to_u8().to_u64()
+        counts[index] = counts[index].saturating_add(1u32)
+    }
+    let count_texts: Vec<str> = []
+    for c in counts { count_texts.push(count_text(c.to_u64())) }
+    let pieces = d.piece_count.to_u64()
+    let states = d.piece_states.view_of()
+    let playhead_milli = std.num.min<u64>(t.sequential_playhead_pct.to_u64(), 1_000u64)
+    let playhead = if pieces == 0u64 { 0u64 } else { playhead_milli * (pieces - 1u64) / 1_000u64 }
+    let sampled = pieces != states.len()
+    let buffered = if sampled { 0u64 } else { buffered_ahead(states, playhead) }
+    let peers: Vec<PeerRow> = []
+    let giving: u64 = 0
+    let taking: u64 = 0
+    for p in d.peers {
+        if p.down_bps > 0u64 { giving += 1u64 }
+        if p.up_bps > 0u64 { taking += 1u64 }
+        peers.push(build_peer(p))
+    }
+    let roster = roster_of(peers)
+    let trackers: Vec<TrackerRow> = []
+    for tr in d.trackers { trackers.push(build_tracker(tr)) }
+    let milli = permille(t.done_bytes, t.total_bytes)
+    let done = t.status is .Seeding
+    let eta = if done { "complete" }
+        else if t.eta_secs is .Some(_) { "${eta_text(t.eta_secs)} left" }
+        else { status_label(t.status) }
+    Inspector {
+        key: torrent_key(t.info_hash),
+        info_hash: t.info_hash.clone(),
+        name: fit_text(t.name, 22.0, 560.0),
+        name_short: fit_text(t.name, 22.0, 320.0),
+        status: t.status,
+        blood: t.blood_type,
+        code: blood_code(t.blood_type),
+        blood_label: t.blood_type.label(),
+        meta: "${size_text(t.total_bytes)} · ${count_text(pieces)} pieces of ${mib_text(d.piece_length.to_u64())} · ${d.hash_mode}",
+        down: flow_quantity(t.down_bps, "in"),
+        up: flow_quantity(t.up_bps, "out"),
+        givers: peers_phrase("from", giving),
+        takers: peers_phrase("to", taking),
+        percent: permille_text(milli),
+        milli,
+        eta,
+        time_left: Quantity {
+            num: if done { "Complete" } else if t.eta_secs is .Some(_) { eta_text(t.eta_secs) } else { "Not running" },
+            unit: "",
+        },
+        verified: Quantity { num: size_text(t.done_bytes), unit: "of ${size_text(t.total_bytes)}" },
+        pieces: Quantity { num: count_text(t.verified_pieces.to_u64()), unit: "of ${count_text(t.piece_count.to_u64())}" },
+        ratio: Quantity { num: ratio_text(t.ratio), unit: blood_code(t.blood_type) },
+        copies: Quantity { num: "${t.availability_tenths / 10u32}.${t.availability_tenths % 10u32}", unit: "" },
+        failures: Quantity { num: count_text(counts[5u64].to_u64()), unit: "" },
+        hash_mode: hash_phrase(d.hash_mode),
+        piece_count: pieces,
+        piece_states: map_cells(states),
+        seek_levels: seek_levels(states),
+        counts,
+        count_texts: move count_texts,
+        sequential: t.sequential_enabled,
+        playhead_milli,
+        playhead_text: "Piece ${count_text(playhead)} of ${count_text(pieces)}",
+        buffered,
+        buffered_text: if sampled { "Sampled map" } else if buffered == 1u64 { "1 piece ready ahead" } else { "${count_text(buffered)} pieces ready ahead" },
+        save_dir: fit_text(d.save_dir, 12.0, 260.0),
+        raw_save_dir: d.save_dir.clone(),
+        magnet_uri: if d.magnet_uri != "" { d.magnet_uri.clone() } else { fallback_magnet(t.info_hash) },
+        files: build_files(d.files),
+        files_summary: files_summary(d.files),
+        tab_counts: ["", "$pieces", "${d.files.len()}", "${d.peers.len()}", "${d.trackers.len()}"],
+        overflow_notes: overflow_notes(roster),
+        roster: move roster,
+        peers: move peers,
+        trackers: move trackers,
+    }
+}
+
+/// The smallest round axis maximum at or above `peak`, in units of `unit`.
+priv fn axis_max(peak: u64, unit: u64) -> u64 {
+    let steps: [u64; 10] = [2u64, 3u64, 4u64, 5u64, 6u64, 8u64, 10u64, 12u64, 16u64, 20u64]
+    let scale: u64 = unit / 10u64
+    while scale > 0u64 {
+        for s in steps {
+            let limit = s.saturating_mul(scale)
+            if peak <= limit { return limit }
+        }
+        scale = scale.saturating_mul(10u64)
+    }
+    unit
+}
+
+/// Headroom above the measured peak that leaves room for verification beats.
+priv const DOWN_HEADROOM_PCT: u64 = 140u64
+priv const UP_HEADROOM_PCT: u64 = 115u64
+
+priv fn axis_labels(max: u64) -> Vec<str> {
+    let unit = 1_000u64
+    while max / unit >= 1_000u64 { unit *= 1_000u64 }
+    let half = max / 2u64
+    let half_text = if half % unit == 0u64 { "${half / unit}" } else { "${half / unit}.${half % unit * 10u64 / unit}" }
+    let max_text = if max % unit == 0u64 { "${max / unit}" } else { "${max / unit}.${max % unit * 10u64 / unit}" }
+    [move max_text, move half_text]
+}
+
+/// Beats aimed for across the window; the real count depends on how evenly pieces verify.
+priv const BEATS_WANTED: u64 = 14
+
+/// Verified pieces per beat: like a pulse, the faster the swarm delivers the closer beats sit.
+priv fn pieces_per_beat(samples: [transfuse.core.EcgSample]) -> u64 {
+    let total: u64 = 0
+    for s in samples { total += s.verified_pieces.to_u64() }
+    std.num.max<u64>(1u64, (total + BEATS_WANTED / 2u64) / BEATS_WANTED)
+}
+
+priv fn build_ecg(samples: [transfuse.core.EcgSample], down_max: u64, up_max: u64) -> Vec<EcgPoint> {
+    let out: Vec<EcgPoint> = []
+    let n = samples.len()
+    if n < 2u64 { return out }
+    let quota = pieces_per_beat(samples)
+    let banked: u64 = 0
+    let since: u64 = 2
+    for i in 0u64..n {
+        let s = samples[i]
+        banked += s.verified_pieces.to_u64()
+        let beats = banked >= quota && since >= 2u64 && i > 0u64 && i + 1u64 < n
+        if beats { banked = banked % quota }
+        since = if beats { 1u64 } else { since + 1u64 }
+        out.push(EcgPoint {
+            x: i.to_f32() / (n - 1u64).to_f32(),
+            down: s.down_bps.to_f32() / down_max.to_f32(),
+            up: s.up_bps.to_f32() / up_max.to_f32(),
+            beat: beats,
+        })
+    }
+    out
+}
+
+priv fn build_deck(snap: transfuse.core.UiSnapshot) -> Deck {
+    // One window for the axes, fills, traces, beats and time labels. At most 63
+    // segments, 31 of which can have a four-stroke beat, and 126 triangles per fill.
+    let end = snap.ecg_history.len()
+    let samples = snap.ecg_history.view_of()[end.saturating_sub(MAX_SAMPLES)..end]
+    let peak_down: u64 = 1_000u64
+    let peak_up: u64 = 1_000u64
+    let verified: u64 = 0
+    for s in samples {
+        peak_down = std.num.max<u64>(peak_down, s.down_bps)
+        peak_up = std.num.max<u64>(peak_up, s.up_bps)
+        verified += s.verified_pieces.to_u64()
+    }
+    let down_max = axis_max((peak_down / 100u64).saturating_mul(DOWN_HEADROOM_PCT), 1_000_000u64)
+    let up_max = axis_max((peak_up / 100u64).saturating_mul(UP_HEADROOM_PCT), 1_000_000u64)
+    let down_unit = quantity(down_max).unit
+    let up_unit = quantity(up_max).unit
+    let n = samples.len()
+    let span_ms = if n < 2u64 { 0u64 } else { samples[n - 1u64].t_ms.saturating_sub(samples[0u64].t_ms) }
+    let remote = snap.host.kind is .RemoteSeedbox
+    let ring_milli = permille(snap.disk_ring_used_bytes, snap.disk_ring_cap_bytes)
+    Deck {
+        down: flow_quantity(snap.global_down_bps, ""),
+        up: flow_quantity(snap.global_up_bps, ""),
+        ecg: build_ecg(samples, down_max, up_max),
+        down_axis: axis_labels(down_max),
+        up_axis: axis_labels(up_max),
+        window: "−${span_ms / 1_000u64} s",
+        legend: "Down $down_unit/s · Up $up_unit/s · ${count_text(pieces_per_beat(samples))} verified per beat",
+        verified_rate: Quantity {
+            num: if span_ms == 0u64 { "0" } else { count_text(verified * 60_000u64 / span_ms) },
+            unit: "pieces per min",
+        },
+        connections: Quantity { num: count_text(snap.open_connections.to_u64()), unit: "peers" },
+        transfers: if snap.torrents.len() == 1u64 { "across 1 transfer" } else { "across ${snap.torrents.len()} transfers" },
+        dht: count_text(snap.dht_nodes.to_u64()),
+        ring: "${snap.disk_ring_used_bytes / 1_048_576u64} of ${mib_text(snap.disk_ring_cap_bytes)}",
+        ring_milli,
+        rss: mib_text(snap.rss_bytes),
+        cpu: "${snap.cpu_pct_tenths / 10u16}.${snap.cpu_pct_tenths % 10u16}%",
+        engine: if remote { "Seedbox engine" } else { "Local engine" },
+        link: if remote { "${snap.host.rtt_ms} ms round trip" } else { "in process" },
+        connected: snap.host.connected,
+    }
+}
+
+priv fn build_filter_counts(cards: Vec<Card>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in FILTERS {
+        let n: u64 = 0
+        for c in cards { if f.admits(c.status) { n += 1u64 } }
+        out.push("$n")
+    }
+    out
+}
+
+/// Builds the whole view-model. The only function in the crate that is expected to allocate on
+/// every snapshot.
+pub fn Model.build(snap: transfuse.core.UiSnapshot) -> Model {
+    let selected_key: Option<u64> = if snap.selected is .Some(d) { .Some(torrent_key(d.info_hash)) } else { .None }
+    let cards: Vec<Card> = []
+    let inspector: Option<Inspector> = .None
+    let has_active = false
+    let has_downloading = false
+    for t in snap.torrents {
+        if !(t.status is .Paused | .Error) { has_active = true }
+        if t.status is .Downloading | .Streaming | .Metadata { has_downloading = true }
+        let card = build_card(t, selected_key)
+        if snap.selected is .Some(d) && d.info_hash == t.info_hash {
+            if d.magnet_uri != "" { card.magnet_uri = d.magnet_uri.clone() }
+            inspector = .Some(build_inspector(d, t))
+        }
+        cards.push(move card)
+    }
+    let hosts: Vec<HostChoice> = []
+    for h in snap.available_hosts {
+        hosts.push(HostChoice {
+            id: h.id.clone(),
+            label: h.label.clone(),
+            connected: h.connected,
+            active: h.id == snap.host.id,
+        })
+    }
+    Model {
+        host_id: snap.host.id.clone(),
+        remote_host: snap.host.kind is .RemoteSeedbox,
+        seq: snap.seq,
+        preset: snap.flow_preset,
+        settings: snap.settings.clone(),
+        has_active,
+        has_downloading,
+        hosts: move hosts,
+        filter_counts: build_filter_counts(cards),
+        cards: move cards,
+        inspector: move inspector,
+        deck: build_deck(snap),
+    }
+}

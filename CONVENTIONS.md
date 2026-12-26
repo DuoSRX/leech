@@ -1,4 +1,4 @@
-# Leech — Blood v0.0.19 Conventions & Grounding Guide
+# Transfuse — Blood v0.0.19 Conventions & Grounding Guide
 
 All code in this repository targets **Blood `0.0.19` (`#54f5e63e`)** with **zero `unsafe`** and **zero GC**.
 Always export `PATH="$HOME/.blood/bin:$PATH"` before invoking `blood`.
@@ -13,17 +13,17 @@ blood pkg lock
 
 # Typecheck & ownership check (workspace-wide or single package/path)
 blood check
-blood check crates/leech_core
+blood check crates/transfuse_core
 blood --json check
 
 # Run tests (all workspace or filtered)
 blood test
-blood test crates/leech_proto
+blood test crates/transfuse_proto
 blood test -k bencode --show-output
-blood test --seeds 0:32 crates/leech_proto
+blood test --seeds 0:32 crates/transfuse_proto
 
 # Lint before finishing any task (target workspace crate to skip fetched std/pkg deps)
-blood lint crates/leech_core
+blood lint crates/transfuse_core
 
 # Inspect stdlib / pkg / workspace signatures (NEVER guess API names!)
 blood map --sig 'std.sys.Net.*'
@@ -34,9 +34,9 @@ blood guide ui
 blood guide testing
 
 # Build native & Wasm targets (local rustup provides wasm-ld on this machine)
-blood build leech.app.main --release -o ./leech
+blood build transfuse.app.main --release -o ./transfuse
 BLOOD_WASM_LD="$HOME/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/aarch64-apple-darwin/bin/gcc-ld/wasm-ld" \
-  blood build leech_wasm --target wasm32-unknown-unknown --emit cdylib -o ./web/leech.wasm
+  blood build transfuse_wasm --target wasm32-unknown-unknown --emit cdylib -o ./web/transfuse.wasm
 ```
 
 Full signature indexes are on disk for fast `rg` lookup:
@@ -45,7 +45,7 @@ Full signature indexes are on disk for fast `rg` lookup:
 
 ## 2. Blood Syntax Laws (Do NOT write Rust or Zig syntax!)
 
-- **Namespaces & paths:** Start every file with `namespace leech.core` (dot paths, **never `::`**). There are **no `use`/`import` statements**: write qualified paths (`std.crypto.sha256`, `leech.core.InfoHash`) or bare `@prelude` names (`Vec`, `Option`, `Result`, `Map`, `Set`, `Eq`, `Ord`, `Hash`, `Copy`, `Show`).
+- **Namespaces & paths:** Start every file with `namespace transfuse.core` (dot paths, **never `::`**). There are **no `use`/`import` statements**: write qualified paths (`std.crypto.sha256`, `transfuse.core.InfoHash`) or bare `@prelude` names (`Vec`, `Option`, `Result`, `Map`, `Set`, `Eq`, `Ord`, `Hash`, `Copy`, `Show`).
 - **Comments & semicolons:** Only `//` and `///` (no `/* */`). Omit trailing `;` on statements (except inside `service { fn op(...) -> R; }` declarations).
 - **Bindings & ownership:**
   - `let x = 0u64` is **mutable by default** — **never write `let mut`**.
@@ -92,7 +92,7 @@ Full signature indexes are on disk for fast `rg` lookup:
 ## 4. JSON & Wire Contracts (`@derive(std.Json)`)
 
 - `@derive(std.Json)` supports `bool`, ints (`u8..u64`, `i8..i64`), `f32`, `f64`, `str`, `Vec<T>`, `Option<T>`, `Map<str, T>`, structs, and enums.
-- Fixed arrays like `[u8; 20]` do **not** implement `std.Json`: keep fixed arrays in internal protocol types (`leech.core.InfoHash`, `PeerId`) and serialize hex `str` / `Vec<u8>` in `UiSnapshot` & `UiCommand`.
+- Fixed arrays like `[u8; 20]` do **not** implement `std.Json`: keep fixed arrays in internal protocol types (`transfuse.core.InfoHash`, `PeerId`) and serialize hex `str` / `Vec<u8>` in `UiSnapshot` & `UiCommand`.
 
 ## 5. Concurrency & Verification
 
@@ -104,6 +104,6 @@ Full signature indexes are on disk for fast `rg` lookup:
 
 ## 6. UI & Headless Visual Verification (`pkg/ui`)
 
-- `crates/leech_ui` must stay **100% pure & Wasm-safe** (depend only on `leech_core` and `ui`; no `std.sys.Fs`/`Net`, no FFI).
+- `crates/transfuse_ui` must stay **100% pure & Wasm-safe** (depend only on `transfuse_core` and `ui`; no `std.sys.Fs`/`Net`, no FFI).
 - Use `ui.canvas.Ctx` (`quad_bezier`, `cubic_bezier`, `pulse`, `arc`, `ring`, `tri_solid`, `Drift`) for the pulsing peer-swarm visualizer and dual-axis ECG monitor.
 - Visual verification uses `ui.SurfaceMode.Headless` + `ui.WindowHost.read_pixels` + `image.png.encode` (`--headless-render <out.png>`) and `ui.lint_contrast_pixels`.

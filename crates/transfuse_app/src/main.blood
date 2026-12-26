@@ -1,0 +1,222 @@
+namespace transfuse.app
+
+fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, std.sys.HostTelemetry.Live, ui.WindowHost, MacOpen, std.tasks.Tasks = std.tasks.PoolTasks } {
+        launch()
+    }
+}
+
+priv fn launch() -> u8
+    needs { std.sys.Env, std.sys.HostTelemetry, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.FsSys, std.tasks.Tasks, ui.WindowHost, MacOpen }
+{
+    let home = std.os.env("HOME") ?? ""
+    let downloads = downloads_dir(home)
+    let o = try { parse_options(std.os.args(), downloads)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("transfuse: ${e.message()}\n\n$USAGE")
+            return 2u8
+        }
+    }
+    if o.help {
+        say(USAGE)
+        return 0u8
+    }
+    let desktop_mode = !o.mock && !o.daemon && !o.download && o.out == ""
+    let prefs_file: Option<str> = if desktop_mode { prefs_path(home) } else { .None }
+    let prefs = if prefs_file is .Some(p) { load_prefs(p) } else { DesktopPrefs {} }
+    if desktop_mode {
+        if !o.cli_save_dir && prefs.settings.save_dir != "" {
+            o.config.save_dir = prefs.settings.save_dir.clone()
+            if o.config.state_file.is_some() {
+                o.config.state_file = .Some(std.path.join(o.config.save_dir, ".transfuse-session.json"))
+            }
+        }
+        if !o.cli_peer_port && prefs.settings.listen_port != 0u16 {
+            o.config.peer_port = prefs.settings.listen_port
+        }
+        if !o.cli_remote && prefs.remote_url != "" {
+            o.remote = prefs.remote_url.clone()
+            if o.config.auth_token.is_none() && prefs.remote_token != "" {
+                o.config.auth_token = .Some(prefs.remote_token.clone())
+            }
+        }
+    }
+    if !o.mock {
+        try { o.check_live()? } catch {
+            e => {
+                std.sys.Stdio.eprintln("transfuse: ${e.message()}")
+                return 2
+            }
+        }
+        let loading = ""
+        let engine = try { start_engine(o, mut loading, prefs)? } catch {
+            e => {
+                let why = match e {
+                    .Io => "the file could not be read",
+                    .BadPath => "it names an unsafe path, or the download directory is unusable",
+                    _ => "it is not a valid torrent or magnet link",
+                }
+                std.sys.Stdio.eprintln(if loading == "" { "transfuse: could not start the engine" } else { "transfuse: could not load $loading: $why" })
+                return 1
+            }
+        }
+        if o.daemon {
+            transfuse.engine.run_configured_daemon(o.config, move engine) ?? {
+                std.sys.Stdio.eprintln("Daemon failed to start or serve")
+                return 1
+            }
+            return 0
+        }
+        let state = transfuse.ui.UiState.new()
+        state.set_desktop_prefs(o.remote, o.config.auth_token ?? "")
+        state.ingest(engine.snapshot(std.sys.Clock.now() / 1000000))
+        decorate(mut state, o)
+        if o.out != "" {
+            return render_png(move state, o)
+        }
+        return live(move engine, move state, o, prefs_file)
+    }
+    let shared = std.sync.Shared.new_mutex(transfuse.core.MockSwarm.new())
+    defer std.sync.Shared.release_mutex(move shared)
+    provide { transfuse.core.TransfuseSession.Mock(shared) } {
+        let state = transfuse.ui.UiState.new()
+        state.set_desktop_prefs("", "")
+        prepare(mut state, o)
+        if o.record_demo != "" { record_demo(move state, o) }
+        else if o.out == "" {
+            let meter = std.sync.Mutex.new(transfuse.engine.Meter {})
+            defer { let _ = meter.into_inner() }
+            run_window(move state, o, meter, .None)
+        }
+        else { render_png(move state, o) }
+    }
+}
+
+/// Sends one command and shows the engine's answer: the new snapshot, or why it refused.
+pub fn dispatch(mut state: transfuse.ui.UiState, move cmd: transfuse.core.UiCommand) needs { transfuse.core.TransfuseSession } {
+    if cmd is .Tick { .. } {
+        transfuse.core.TransfuseSession.dispatch(move cmd) ?? ()
+        refresh(mut state)
+        return
+    }
+    let trouble = try {
+        transfuse.core.TransfuseSession.dispatch(move cmd)?
+        ""
+    } catch { e => transfuse.ui.trouble_text(e) }
+    state.report(trouble)
+    refresh(mut state)
+}
+
+/// Pulls the latest snapshot, if the engine has one.
+pub fn refresh(mut state: transfuse.ui.UiState) needs { transfuse.core.TransfuseSession } {
+    let snap: Option<transfuse.core.UiSnapshot> = try { transfuse.core.TransfuseSession.poll_snapshot()? } catch {
+        e => {
+            state.report(transfuse.ui.trouble_text(e))
+            return
+        }
+    }
+    let .Some(s) = snap else { return }
+    let was_live = seedbox_live(state)
+    state.ingest(s)
+    // The outage this notice speaks of is over.
+    if !was_live && seedbox_live(state) && std.text.starts_with(state.notice, "Disconnected: ") { state.report("") }
+}
+
+priv fn seedbox_live(state: transfuse.ui.UiState) -> bool {
+    let .Some(m) = state.model else { return false }
+    for h in m.hosts { if h.active { return h.connected && h.id != "local" } }
+    false
+}
+
+/// Puts the deck in the state the options ask for, through the same commands a person would send.
+priv fn prepare(mut state: transfuse.ui.UiState, o: Options) needs { transfuse.core.TransfuseSession } {
+    if o.host != "" { dispatch(mut state, transfuse.core.UiCommand.SwitchHost { host_id: o.host.clone() }) }
+    if o.preset is .Some(p) { dispatch(mut state, transfuse.core.UiCommand.SetFlowPreset { preset: p }) }
+    // A couple of engine steps, so rates and verification are visibly under way.
+    for _ in 0u64..2u64 { dispatch(mut state, transfuse.core.UiCommand.Tick { dt_ms: TICK_MS }) }
+    if o.select is .Some(ix) {
+        let hash: Option<str> = if state.model is .Some(m) { if ix < m.cards.len() { .Some(m.cards[ix].info_hash.clone()) } else { .None } } else { .None }
+        if hash is .Some(info_hash) { dispatch(mut state, transfuse.core.UiCommand.SelectTorrent { info_hash: info_hash.clone() }) }
+    }
+    decorate(mut state, o)
+}
+
+priv fn decorate(mut state: transfuse.ui.UiState, o: Options) {
+    state.tab = o.tab
+    match o.modal {
+        .None => {},
+        .MagnetEmpty => state.magnet.open = true,
+        .Magnet => {
+            state.magnet.open = true
+            state.magnet.uri = transfuse.ui.SAMPLE_MAGNET
+            state.magnet.sequential = true
+        },
+    }
+}
+
+/// How often the mock engine advances and the deck takes a new snapshot.
+pub const TICK_MS: u32 = 250u32
+
+priv fn live(move engine: transfuse.engine.SwarmEngine, move state: transfuse.ui.UiState, o: Options, prefs_file: Option<str>) -> u8
+    needs { std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll,
+        std.sys.Dns, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, MacOpen }
+{
+    let client = if o.remote == "" { Option<RemoteWsClient>.None } else {
+        Option.Some(RemoteWsClient.new(o.remote, o.config.auth_token) ?? {
+            std.sys.Stdio.eprintln("Expected a ws, wss, http or https seedbox URL")
+            return 2
+        })
+    }
+    let handle = transfuse.engine.EngineHandle.new()
+    defer handle.close()
+    let stop = std.tasks.CancelSource.new()
+    defer stop.close()
+    let outgoing = std.sync.Channel.new<transfuse.core.UiCommand>(128)
+    defer outgoing.release()
+    let bridge = std.sync.Mutex.new(Bridge { start_remote: o.host == "remote" })
+    defer { let _ = bridge.into_inner() }
+    let meter = std.sync.Mutex.new(transfuse.engine.Meter {})
+    defer { let _ = meter.into_inner() }
+    // Transfer ownership once. Retaining a second copy of all piece metadata
+    // for the lifetime of the window would skew the download benchmark.
+    let startup = std.sync.Mutex.new(Option.Some(move engine))
+    defer { let _ = startup.into_inner() }
+    scope {
+        let worker = fork {
+            defer stop.cancel()
+            let .Some(e) = move startup.with({ mut slot => std.mem.replace(mut slot, .None) }) else { fail transfuse.engine.EngineError.Closed }
+            transfuse.engine.run_swarm(move e, o.config, handle)?
+        }
+        let result = if o.download { benchmark(o, handle, stop) }
+            else { desktop(client, handle, o, stop, meter, bridge, outgoing, move state, prefs_file) }
+        handle.shutdown()
+        if worker.join() is .Err(_) {
+            std.sys.Stdio.eprintln("Swarm engine failed")
+            return 1
+        }
+        result
+    }
+}
+
+/// Shows the window, with the seedbox link beside it, until the person closes it.
+priv fn desktop(client: Option<RemoteWsClient>, handle: transfuse.engine.EngineHandle, o: Options, stop: std.tasks.CancelSource,
+    meter: std.sync.Mutex<transfuse.engine.Meter>, bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<transfuse.core.UiCommand>,
+    move state: transfuse.ui.UiState, prefs_file: Option<str>) -> u8
+    needs { std.sys.Clock, std.sys.HostTelemetry, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Random,
+        std.sys.TlsRoots, std.tasks.Tasks, ui.WindowHost, MacOpen }
+{
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let remote = fork {
+            defer done.store(true, .Release)
+            if client is .Some(c) { remote_worker(c, bridge, outgoing) }
+        }
+        let code = provide { Desktop(handle, o.remote, stop, meter, bridge, outgoing) } { run_window(move state, o, meter, prefs_file) }
+        outgoing.close()
+        handle.shutdown()
+        await_flush(done)
+        remote.cancel()
+        code
+    }
+}

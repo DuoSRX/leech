@@ -1,0 +1,28 @@
+/// Interactive window on the mock engine.
+namespace transfuse.preview
+
+priv const MIN_WIDTH: f32 = 1180.0
+priv const MIN_HEIGHT: f32 = 760.0
+
+pub fn run_window(move state: transfuse.ui.UiState, o: Options) -> u8 needs { ui.WindowHost, transfuse.core.TransfuseSession } {
+    let spec = ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(std.num.max<f32>(o.width.to_f32(), MIN_WIDTH), std.num.max<f32>(o.height.to_f32(), MIN_HEIGHT))
+            min: .Some(ui.app.Size.new(MIN_WIDTH, MIN_HEIGHT))
+        }
+    }
+    let r = ui.app.Runner.open<ui.app.Main, transfuse.ui.UiMsg>()
+    defer r.close()
+    while (r.next(
+        mut state,
+        |_s, mut sh| {
+            sh.window_with(ui.app.MAIN, "Transfuse", spec)
+            sh.every("engine", std.time.millis(TICK_MS.to_i64()), transfuse.ui.UiMsg.Tick { dt_ms: TICK_MS })
+        },
+        |_id, s, mut v| { transfuse.ui.draw(s, mut v) },
+        |mut s, move msg, mut cmds| {
+            if transfuse.ui.update(mut s, move msg, mut cmds) is .Some(cmd) { dispatch(mut s, cmd.clone()) }
+        },
+    )) {}
+    0u8
+}

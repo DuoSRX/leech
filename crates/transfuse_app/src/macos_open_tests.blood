@@ -1,0 +1,322 @@
+namespace transfuse.app
+
+priv const MAGNET_HASH: str = "08ada5a7a6183aae1e09d831df6748d566095a10"
+
+/// A torrent of one five-byte file.
+priv fn torrent_doc(name: str) -> str {
+    "d4:infod6:lengthi5e4:name${std.text.len(name)}:${name}12:piece lengthi16384e6:pieces20:aaaaaaaaaaaaaaaaaaaaee"
+}
+
+/// The hash of `torrent_doc(name)`.
+priv fn torrent_hash(name: str) -> str fails { transfuse.proto.ProtoError } {
+    transfuse.proto.parse_torrent(std.bytes.of_str(torrent_doc(name)))?.info_hash.to_hex()
+}
+
+priv fn send(kind: u64, items: str) needs { MacOpen, std.r#test.Asserts } {
+    assert MacOpen.test_send(kind.to_u32(), std.bytes.of_str(items)) == 0
+}
+
+/// One tick after startup dispatches events to the active host, then refreshes the deck.
+priv fn tick(mut state: transfuse.ui.UiState) needs { MacOpen, std.sys.Fs, transfuse.core.TransfuseSession } {
+    let waiting = false
+    take_opens(mut state, Options {}, mut waiting)
+    refresh(mut state)
+}
+
+/// Ticks until the deck selects `hash` among `count` transfers.
+priv fn shows(mut state: transfuse.ui.UiState, hash: str, count: u64) -> bool
+    needs { MacOpen, std.sys.Fs, std.sys.Clock, transfuse.core.TransfuseSession }
+{
+    let deadline = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < deadline {
+        tick(mut state)
+        if state.model is .Some(m) && m.cards.len() == count && m.inspector is .Some(i) && i.info_hash == hash { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// Forgets what an earlier test left in the queue, which belongs to the process.
+priv fn drain() needs { MacOpen } {
+    let buf = [0u8; 8]
+    MacOpen.install()
+    while MacOpen.poll(mut buf) != 0 {}
+}
+
+test "links and files that macOS opens reach the running engine and are selected" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, MacOpen, std.tasks.Tasks = std.tasks.PoolTasks } {
+        drain()
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let one = dir.join("One ünï.torrent")?
+        let two = dir.join("two.TORRENT")?
+        std.sys.Fs.write(one, std.bytes.of_str(torrent_doc("one")))?
+        std.sys.Fs.write(two, std.bytes.of_str(torrent_doc("two")))?
+        let o = parse_options(["--save-dir", dir.path(), "--no-resume"])?
+        let handle = transfuse.engine.EngineHandle.new()
+        defer handle.close()
+        scope {
+            let worker = fork { transfuse.engine.run_swarm(configured(o)?, o.config, handle)? }
+            defer {
+                handle.shutdown()
+                let _ = worker.join()
+            }
+            provide { transfuse.engine.TransfuseSession.Local(handle) } {
+                let state = transfuse.ui.UiState.new()
+                state.filter = .Paused
+                state.report("Not accepted: something older")
+                send(OPEN_URL, transfuse.ui.SAMPLE_MAGNET)
+                assert shows(mut state, MAGNET_HASH, 1)
+                assert state.notice == "" && state.filter is .All
+                // Two files in one event.
+                send(OPEN_FILE, "$one\n$two")
+                assert shows(mut state, torrent_hash("one")?, 3) || shows(mut state, torrent_hash("two")?, 3)
+                assert state.notice == ""
+                // Opening one again selects it.
+                send(OPEN_URL, transfuse.ui.SAMPLE_MAGNET)
+                assert shows(mut state, MAGNET_HASH, 3)
+                send(OPEN_FILE, one)
+                assert shows(mut state, torrent_hash("one")?, 3)
+                assert state.notice == ""
+            }
+        }
+    }
+}
+
+test "what cannot be opened leaves a notice and never reaches the engine" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, MacOpen } {
+        drain()
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let good = torrent_doc("good")
+        std.sys.Fs.write(dir.join("notes.txt")?, std.bytes.of_str(good))?
+        std.sys.Fs.write(dir.join("bad.torrent")?, b"not bencode")?
+        std.sys.Fs.write(dir.join("good.torrent")?, std.bytes.of_str(good))?
+        std.sys.Fs.symlink(dir.join("good.torrent")?, dir.join("link.torrent")?)?
+        std.sys.Fs.make_dir_all(dir.join("dir.torrent")?)?
+        let big: Vec<u8> = Vec.filled(TORRENT_MAX + 1, 0u8)
+        std.sys.Fs.write(dir.join("big.torrent")?, big)?
+        let shared = std.sync.Shared.new_mutex(transfuse.core.MockSwarm.new())
+        defer std.sync.Shared.release_mutex(move shared)
+        provide { transfuse.core.TransfuseSession.Mock(shared) } {
+            let state = transfuse.ui.UiState.new()
+            tick(mut state)
+            let .Some(first) = state.model else { assert false; return }
+            let count = first.cards.len()
+            let cases: Vec<(str, str)> = [
+                ("notes.txt", "Not a .torrent file: notes.txt"),
+                ("missing.torrent", "Could not read missing.torrent"),
+                ("bad.torrent", "Not a valid torrent: bad.torrent"),
+                ("link.torrent", "Could not read link.torrent"),
+                ("dir.torrent", "Could not read dir.torrent"),
+                ("big.torrent", "Not a file of at most 16 MiB: big.torrent"),
+            ]
+            for c in cases {
+                send(OPEN_FILE, dir.join(c.0)?)
+                tick(mut state)
+                std.r#test.assert_eq(c.0, state.notice, c.1)
+            }
+            for link in ["magnet:?dn=nothing", "https://example.com/a.torrent", "${transfuse.ui.SAMPLE_MAGNET}%00bad",
+                "${transfuse.ui.SAMPLE_MAGNET}\nbad", "${transfuse.ui.SAMPLE_MAGNET}%ff"] {
+                send(OPEN_URL, link)
+                tick(mut state)
+                assert state.notice == "That link is not a valid magnet link"
+            }
+            // Nothing new was opened, so the notice stays.
+            tick(mut state)
+            assert state.notice == "That link is not a valid magnet link"
+            assert state.model is .Some(m) && m.cards.len() == count
+            // A failure is not hidden by a success in the same tick.
+            send(OPEN_FILE, dir.join("missing.torrent")?)
+            send(OPEN_FILE, dir.join("good.torrent")?)
+            tick(mut state)
+            assert state.notice == "Could not read missing.torrent"
+            assert state.model is .Some(m) && m.cards.len() == count + 1
+        }
+    }
+}
+
+test "the queue of opened items is bounded and says when it refused some" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { MacOpen } {
+        drain()
+        let buf: Vec<u8> = Vec.filled(OPEN_BYTES, 0u8)
+        let long = std.text.repeat("a", OPEN_BYTES)
+        // Exactly at the limit, then one byte over it.
+        send(OPEN_URL, long)
+        send(OPEN_URL, "${long}a")
+        assert poll_into(mut buf) == ((OPEN_URL << 32u32) | OPEN_BYTES)
+        assert buf[0] == 'a' && buf[OPEN_BYTES - 1] == 'a'
+        assert poll_into(mut buf) == (3u64 << 32u32) && poll_into(mut buf) == 0
+        // NUL cannot truncate an event to a valid prefix. Never split a UTF-8 scalar to fit.
+        send(OPEN_URL, "${transfuse.ui.SAMPLE_MAGNET}\0trailing")
+        assert poll_into(mut buf) == (3u64 << 32u32)
+        let unicode = std.text.repeat("é", OPEN_BYTES / 2)
+        send(OPEN_URL, unicode)
+        send(OPEN_URL, "${unicode}é")
+        assert poll_into(mut buf) == ((OPEN_URL << 32u32) | OPEN_BYTES)
+        assert std.text.from_utf8_slice(buf)? == unicode
+        assert poll_into(mut buf) == (3u64 << 32u32)
+        let short = [42u8; 1]
+        send(OPEN_URL, "é")
+        assert MacOpen.poll(mut short) == (3u64 << 32u32) && short[0] == 42
+        for i in 0u64..OPEN_ITEMS + 6 { send(OPEN_URL, "n$i") }
+        for i in 0u64..OPEN_ITEMS {
+            let want = "n$i"
+            assert poll_into(mut buf) == ((OPEN_URL << 32u32) | want.len())
+            assert std.bytes.starts_with(buf.view_of(), std.bytes.of_str(want))
+        }
+        assert poll_into(mut buf) == (3u64 << 32u32) && poll_into(mut buf) == 0
+    }
+}
+
+priv fn poll_into(mut buf: Vec<u8>) -> u64 needs { MacOpen } {
+    let out: [u8] = buf.view_of_mut()
+    MacOpen.poll(mut out)
+}
+
+test "items go to the seedbox when it is on screen, except torrents it would not take" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, MacOpen } {
+        drain()
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let small = dir.join("small.torrent")?
+        std.sys.Fs.write(small, std.bytes.of_str(torrent_doc("small")))?
+        let large = dir.join("large.torrent")?
+        let filler = std.text.repeat("x", 3500000)
+        std.sys.Fs.write(large, std.bytes.of_str("d7:comment3500000:$filler${std.text.strip_prefix(torrent_doc("large"), "d") ?? ""}"))?
+        let handle = transfuse.engine.EngineHandle.new()
+        defer handle.close()
+        let stop = std.tasks.CancelSource.new()
+        defer stop.close()
+        let meter = std.sync.Mutex.new(transfuse.engine.Meter {})
+        defer { let _ = meter.into_inner() }
+        let outgoing = std.sync.Channel.new<transfuse.core.UiCommand>(8)
+        defer outgoing.release()
+        let bridge = std.sync.Mutex.new(Bridge { start_remote: true })
+        defer { let _ = bridge.into_inner() }
+        let o = parse_options(["--seedbox", "http://127.0.0.1", "--host", "remote", "--no-resume", "--sequential",
+            "--torrent", small.clone(), transfuse.ui.SAMPLE_MAGNET])?
+        let engine = configured(o)?
+        assert engine.snapshot(1).torrents.is_empty()
+        exercise_remote(o, small, large, handle, stop, meter, bridge, outgoing)
+    }
+}
+
+priv fn exercise_remote(o: Options, small: str, large: str, handle: transfuse.engine.EngineHandle, stop: std.tasks.CancelSource,
+    meter: std.sync.Mutex<transfuse.engine.Meter>, bridge: std.sync.Mutex<Bridge>, outgoing: std.sync.Channel<transfuse.core.UiCommand>)
+    needs { MacOpen, std.sys.Fs, std.r#test.Asserts }
+{
+    provide { Desktop(handle, "http://127.0.0.1", stop, meter, bridge, outgoing) } {
+        let state = transfuse.ui.UiState.new()
+        let waiting = true
+        send(OPEN_URL, transfuse.ui.SAMPLE_MAGNET)
+        refresh(mut state)
+        take_opens(mut state, o, mut waiting)
+        assert waiting && outgoing.try_recv() is .Err(_)
+        deliver(bridge, handle.snapshot(), 1)
+        refresh(mut state)
+        take_opens(mut state, o, mut waiting)
+        assert !waiting && state.notice == ""
+        assert outgoing.try_recv() is .Ok(.AddTorrentBytes { save_dir: .None, sequential: true, .. })
+        assert outgoing.try_recv() is .Ok(.AddMagnet { sequential: true, .. })
+        // The same magnet arrived in an AppleEvent before the seedbox could publish a new snapshot.
+        assert outgoing.try_recv() is .Ok(.SelectTorrent { info_hash }) && info_hash == MAGNET_HASH
+        take_opens(mut state, o, mut waiting)
+        assert outgoing.try_recv() is .Err(_)
+        send(OPEN_URL, transfuse.ui.SAMPLE_MAGNET)
+        send(OPEN_FILE, small)
+        tick(mut state)
+        assert state.notice == ""
+        assert outgoing.try_recv() is .Ok(.AddMagnet { uri, save_dir: .None, sequential: false }) && uri == transfuse.ui.SAMPLE_MAGNET
+        assert outgoing.try_recv() is .Ok(.AddTorrentBytes { save_dir: .None, sequential: false, .. })
+        send(OPEN_FILE, large)
+        tick(mut state)
+        assert state.notice == "Too large for a remote seedbox: large.torrent" && outgoing.try_recv() is .Err(_)
+        bridge.with { mut b => b.online = false }
+        send(OPEN_FILE, small)
+        tick(mut state)
+        assert state.notice == "Disconnected: The seedbox is offline"
+        // The local engine takes the large one.
+        bridge.with { mut b => b.remote = false }
+        send(OPEN_FILE, large)
+        tick(mut state)
+        assert state.notice == ""
+    }
+}
+
+test "transfers named at launch load together, and a restored one is selected again" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let file = dir.join("one.torrent")?
+        std.sys.Fs.write(file, std.bytes.of_str(torrent_doc("one")))?
+        let o = parse_options(["-psn_0_1", "--save-dir", dir.path(), transfuse.ui.SAMPLE_MAGNET, file.clone()])?
+        let engine = configured(o)?
+        let snap = engine.snapshot(1)
+        assert snap.torrents.len() == 2
+        assert snap.selected is .Some(d) && d.info_hash == torrent_hash("one")?
+        let handle = transfuse.engine.EngineHandle.new()
+        defer handle.close()
+        handle.shutdown()
+        transfuse.engine.run_swarm(move engine, o.config, handle)?
+        let restored = configured(parse_options(["--save-dir", dir.path(), transfuse.ui.SAMPLE_MAGNET])?)?
+        let again = restored.snapshot(1)
+        assert again.torrents.len() == 2
+        assert again.selected is .Some(d) && d.info_hash == MAGNET_HASH
+        // The name of the one that failed is what `main` prints.
+        let bad = parse_options(["--save-dir", dir.path(), "--no-resume", file.clone(), dir.join("gone.torrent")?])?
+        let loading = ""
+        let why = try { let _ = start_engine(bad, mut loading)?; "loaded" } catch { transfuse.engine.EngineError.Io => "io", _ => ? }
+        assert why == "io" && std.text.ends_with(loading, "gone.torrent")
+    }
+}
+
+test "startup refuses symlinks and oversized files with and without a flag" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let good = dir.join("good.torrent")?
+        let link = dir.join("link.torrent")?
+        let big = dir.join("big.torrent")?
+        std.sys.Fs.write(good, std.bytes.of_str(torrent_doc("good")))?
+        std.sys.Fs.symlink(good, link)?
+        let filler: Vec<u8> = Vec.filled(TORRENT_MAX + 1, 0u8)
+        std.sys.Fs.write(big, filler)?
+        for path in [link, big] {
+            for flagged in [false, true] {
+                let args: Vec<str> = ["--no-resume"]
+                if flagged { args.push("--torrent") }
+                args.push(path.clone())
+                let refused = try { let _ = configured(parse_options(args)?)?; false } catch {
+                    transfuse.engine.EngineError.Io => true, _ => ?,
+                }
+                assert refused
+            }
+        }
+    }
+}
+
+test "a v1 magnet selects the restored hybrid transfer under its v2 key" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let session = dir.join("custom.json")?
+        let v2 = std.text.repeat("b", 64)
+        let hybrid = "${transfuse.ui.SAMPLE_MAGNET}&xt=urn:btmh:1220$v2"
+        let other = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
+        let o = parse_options(["--save-dir", dir.path(), "--state-file", session.clone(), hybrid, other])?
+        let handle = transfuse.engine.EngineHandle.new()
+        defer handle.close()
+        handle.shutdown()
+        transfuse.engine.run_swarm(configured(o)?, o.config, handle)?
+        let again = parse_options(["--save-dir", dir.path(), "--state-file", session, transfuse.ui.SAMPLE_MAGNET])?
+        let engine = configured(again)?
+        let snap = engine.snapshot(1)
+        assert snap.torrents.len() == 2
+        assert snap.selected is .Some(d) && d.info_hash == v2
+    }
+}

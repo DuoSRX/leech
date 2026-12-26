@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/cover.png" alt="Leech — A BitTorrent client written in Blood" width="1184">
+  <img src="docs/cover.png" alt="Transfuse — A BitTorrent client written in Blood" width="1184">
 </p>
 
 <p align="center">
@@ -17,41 +17,41 @@
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/swarm.webp">
-    <img alt="Leech touring its live peer-swarm visualizer, dual-axis download/upload ECG, SHA-1/SHA-256 verifying piece matrix, selective file priorities, Donor flow preset, remote seedbox seeding ring, and Add Magnet dialog." src="docs/preview.webp" width="1184">
+    <img alt="Transfuse touring its live peer-swarm visualizer, dual-axis download/upload ECG, SHA-1/SHA-256 verifying piece matrix, selective file priorities, Donor flow preset, remote seedbox seeding ring, and Add Magnet dialog." src="docs/preview.webp" width="1184">
   </picture><br>
-  <sub>12-second capture rendered natively by Leech’s Blood UI engine (simulated swarm · <a href="docs/leech-demo.mp4">full 1440×900 video</a> · <a href="docs/swarm.webp">still image</a>).</sub>
+  <sub>12-second capture rendered natively by Transfuse’s Blood UI engine (simulated swarm · <a href="docs/transfuse-demo.mp4">full 1440×900 video</a> · <a href="docs/swarm.webp">still image</a>).</sub>
 </p>
 
 ## Try it
 
-**Download:** Grab `Leech-macOS-arm64.dmg` (macOS 14+ on Apple silicon) or the headless `leech-daemon` binary for Linux (`x86_64` / `arm64`) from [GitHub Releases](https://github.com/DuoSRX/leech/releases). Double-clicking `.torrent` files or opening `magnet:` links routes directly into the running macOS app.
+**Download:** Grab `Transfuse-macOS-arm64.dmg` (macOS 14+ on Apple silicon) or the headless `transfuse-daemon` binary for Linux (`x86_64` / `arm64`) from [GitHub Releases](https://github.com/DuoSRX/transfuse/releases). Double-clicking `.torrent` files or opening `magnet:` links routes directly into the running macOS app.
 
 **Or build from source:** Apple silicon · [Blood](https://blood-lang.org/) `0.0.19` (`export PATH="$HOME/.blood/bin:$PATH"`).
 
 ```sh
 make demo       # Interactive tour with simulated transfers (no network)
-make run        # Build and launch Leech.app
-make package    # Build and verify dist/Leech-macOS-arm64.dmg and ZIP
+make run        # Build and launch Transfuse.app
+make package    # Build and verify dist/Transfuse-macOS-arm64.dmg and ZIP
 make test       # Typecheck and run release tests
 ```
 
 CLI download mode:
 
 ```sh
-.build/Leech --download file.torrent --out ~/Downloads --sequential
+.build/Transfuse --download file.torrent --out ~/Downloads --sequential
 ```
 
-**Remote seedbox & Docker:** run the 2.4 MiB headless daemon (`crates/leech_daemon`, includes the 1.3 MiB WebAssembly UI) on Linux or macOS, or boot it in Docker:
+**Remote seedbox & Docker:** run the 2.4 MiB headless daemon (`crates/transfuse_daemon`, includes the 1.3 MiB WebAssembly UI) on Linux or macOS, or boot it in Docker:
 
 ```sh
-# Local or headless server (also supports LEECH_AUTH_TOKEN env var)
-leech-daemon --bind 127.0.0.1:7878 --web-dir ./web --save-dir ~/seedbox --auth-token "$LEECH_TOKEN"
+# Local or headless server (also supports TRANSFUSE_AUTH_TOKEN env var)
+transfuse-daemon --bind 127.0.0.1:7878 --web-dir ./web --save-dir ~/seedbox --auth-token "$TRANSFUSE_TOKEN"
 
 # Or via Docker Compose (create ./downloads first)
-mkdir -p downloads && LEECH_AUTH_TOKEN="$LEECH_TOKEN" docker compose up -d
+mkdir -p downloads && TRANSFUSE_AUTH_TOKEN="$TRANSFUSE_TOKEN" docker compose up -d
 ```
 
-Open `http://127.0.0.1:7878` in any browser to control the daemon over WebSockets, or connect the desktop app with `--seedbox <url> --auth-token "$LEECH_TOKEN"`. Active torrents, piece bitfields, and file priorities persist atomically across restarts for instant fast-resume.
+Open `http://127.0.0.1:7878` in any browser to control the daemon over WebSockets, or connect the desktop app with `--seedbox <url> --auth-token "$TRANSFUSE_TOKEN"`. Active torrents, piece bitfields, and file priorities persist atomically across restarts for instant fast-resume.
 
 ## What it does
 
@@ -98,15 +98,15 @@ Measured on macOS `arm64` (`--release`) against real public swarms; every downlo
 
 | Client | Binary | Time | Avg speed | Peak memory | CPU |
 | --- | --- | --- | --- | --- | --- |
-| **Leech** (Blood) | 4.7 MiB (GUI + daemon + engine) | **27.4 s** | **4.74 MB/s** | 14.8 MiB | 5.1% |
+| **Transfuse** (Blood) | 4.7 MiB (GUI + daemon + engine) | **27.4 s** | **4.74 MB/s** | 14.8 MiB | 5.1% |
 | **`aria2c` 1.37.0** (C++) | 3.2 MiB (headless CLI) | 44.2 s | 2.93 MB/s | 9.6 MiB | 1.6% |
 
-<sub>Public swarm speeds vary with peer unchoking. Core protocol microbenchmarks (`blood bench crates/leech_proto`, `-O3`): **3.01 GB/s** SHA-1 piece verify · **2.54 GB/s** BEP 52 SHA-256 Merkle · **735 ns** bencode `.torrent` decode · **213 ns** 16 KiB wire frame decode.</sub>
+<sub>Public swarm speeds vary with peer unchoking. Core protocol microbenchmarks (`blood bench crates/transfuse_proto`, `-O3`): **3.01 GB/s** SHA-1 piece verify · **2.54 GB/s** BEP 52 SHA-256 Merkle · **735 ns** bencode `.torrent` decode · **213 ns** 16 KiB wire frame decode.</sub>
 
 ## Built in Blood
 
-Leech is written in [Blood](https://blood-lang.org/) with zero `unsafe` and zero garbage collection — from the bencode and BEP 52 Merkle verifiers to the µTP congestion controller, bounded disk ring buffer, and GPU-rendered UI. The UI layer compiles untouched to both native macOS and `wasm32-unknown-unknown`.
+Transfuse is written in [Blood](https://blood-lang.org/) with zero `unsafe` and zero garbage collection — from the bencode and BEP 52 Merkle verifiers to the µTP congestion controller, bounded disk ring buffer, and GPU-rendered UI. The UI layer compiles untouched to both native macOS and `wasm32-unknown-unknown`.
 
-See [Inside Leech](docs/architecture.md) for the workspace architecture, protocol verification notes, and roadmap, or [CONVENTIONS.md](CONVENTIONS.md) for build and test commands.
+See [Inside Transfuse](docs/architecture.md) for the workspace architecture, protocol verification notes, and roadmap, or [CONVENTIONS.md](CONVENTIONS.md) for build and test commands.
 
 [MIT License](LICENSE)

@@ -28,6 +28,6 @@ text_size = 13
 icon_size = 128
 
 icon_locations = {
-    "Leech.app": (175, 200),
+    "Transfuse.app": (175, 200),
     "Applications": (485, 200),
 }
