@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/duosrx/transfuse.svg)](https://bloodpkg.org/pkg/duosrx/transfuse/)
+
 <p align="center">
   <img src="docs/cover.png" alt="Transfuse — A BitTorrent client written in Blood" width="1184">
 </p>
